@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 pub const MISSING_DELAY: Duration = Duration::from_secs(2);
 /// How long a save's backup copy may stay hidden.
 pub const SETTLE_TIME: Duration = Duration::from_secs(15);
+/// How long items dragged out to another app stay shown after the drag, counted from the
+/// last change to them: that app may still be copying them on a thread of its own.
+pub const HANDOFF_SETTLE: Duration = Duration::from_secs(10);
 /// How long "Keep tidy" waits before sorting a new item.
 pub const SORT_DELAY: Duration = Duration::from_secs(8);
 
@@ -77,6 +80,9 @@ pub struct DesktopEngine {
     /// Shown on their way to the Recycle Bin or a folder; not hidden again until the caller
     /// says they've left ([`DesktopEngine::finish_leaving`]).
     leaving: PathSet,
+    /// Dragged out to another app (also in `leaving`), with their last change: shown until
+    /// they leave the desktop or [`HANDOFF_SETTLE`] passes.
+    handed_off: PathMap<Instant>,
     still_showing: PathSet,
 }
 
@@ -94,6 +100,7 @@ impl DesktopEngine {
             settling: PathMap::new(),
             dragging: PathSet::new(),
             leaving: PathSet::new(),
+            handed_off: PathMap::new(),
             still_showing: PathSet::new(),
         }
     }
@@ -130,7 +137,10 @@ impl DesktopEngine {
 
     /// Something is waiting for `tick`.
     pub fn has_pending_work(&self) -> bool {
-        !self.missing.is_empty() || !self.settling.is_empty() || !self.sort_queue.is_empty()
+        !self.missing.is_empty()
+            || !self.settling.is_empty()
+            || !self.sort_queue.is_empty()
+            || !self.handed_off.is_empty()
     }
 
     /// Desktop items not in any nook.
@@ -326,7 +336,13 @@ impl DesktopEngine {
 
         // A save's backup copy that's still here: show it rather than leave it hidden.
         let settled = take_due(&mut self.settling, now, SETTLE_TIME);
-        if !settled.is_empty() {
+        // Dragged out to another app, and nothing has happened to them for a while: whatever
+        // is still in a nook is hidden again.
+        let handed = take_due(&mut self.handed_off, now, HANDOFF_SETTLE);
+        for p in &handed {
+            self.leaving.shift_remove(&PathKey::from(p.as_str()));
+        }
+        if !settled.is_empty() || !handed.is_empty() {
             self.refresh(false);
         }
 
@@ -341,6 +357,16 @@ impl DesktopEngine {
     pub fn on_desktop_change(&mut self, change: DesktopChange) {
         let path = change.path.as_str();
         let now = self.now();
+        let key = PathKey::from(path);
+        if self.handed_off.contains_key(&key) {
+            if change.kind == DesktopChangeKind::Deleted {
+                // Moved away by the app it was dragged to: it left, visible.
+                self.handed_off.shift_remove(&key);
+                self.leaving.shift_remove(&key);
+            } else {
+                self.handed_off.insert(key, now);
+            }
+        }
         let claimed = self.layout.claimed();
         match change.kind {
             DesktopChangeKind::Created => {
@@ -403,6 +429,9 @@ impl DesktopEngine {
             if set.shift_remove(&PathKey::from(old)) {
                 set.insert(PathKey::from(new));
             }
+        }
+        if self.handed_off.shift_remove(&PathKey::from(old)).is_some() {
+            self.handed_off.insert(PathKey::from(new), now);
         }
 
         if let Some(nook) = claimed.get(&PathKey::from(old)) {
@@ -474,13 +503,31 @@ impl DesktopEngine {
         true
     }
 
-    /// After a drag: dropped on the bare desktop, the items go back on the desktop; otherwise
-    /// anything still in a nook is hidden again.
-    pub fn finish_drag_out(&mut self, paths: &[String], dropped_on_desktop: bool) {
+    /// After a drag: dropped on the bare desktop, the items go back on the desktop. Handed
+    /// to another app (`handed_off`), they stay shown until each leaves the desktop or nothing
+    /// has happened to it for [`HANDOFF_SETTLE`] (the app may still be copying or moving them
+    /// after the drag ends, and a copy must arrive visible). Otherwise anything still in a
+    /// nook is hidden again at once.
+    pub fn finish_drag_out(
+        &mut self,
+        paths: &[String],
+        dropped_on_desktop: bool,
+        handed_off: bool,
+    ) {
         self.dragging.clear();
         if dropped_on_desktop && !paths.iter().any(|p| self.folders.is_shared(p)) {
             self.change(|l| l.remove_items(paths), false);
             return;
+        }
+        if handed_off {
+            let now = self.now();
+            for p in paths.iter().filter(|p| !self.folders.is_shared(p)) {
+                self.leaving.insert(PathKey::from(p.as_str()));
+                self.handed_off.insert(PathKey::from(p.as_str()), now);
+            }
+            if !self.handed_off.is_empty() {
+                self.emit(EngineEvent::WorkQueued);
+            }
         }
         self.refresh(false);
     }

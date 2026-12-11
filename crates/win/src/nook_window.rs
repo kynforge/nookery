@@ -159,8 +159,8 @@ pub trait NookHost {
     fn prepare_drag_out(&mut self, _paths: &[String]) -> bool {
         false
     }
-    /// The drag out of the nook is over (`FinishDragOut`).
-    fn finish_drag_out(&mut self, _paths: &[String]) {}
+    /// The drag out of the nook is over (`FinishDragOut`), ended as `outcome` says.
+    fn finish_drag_out(&mut self, _paths: &[String], _outcome: dragdrop::DragOutcome) {}
     /// A sandbox run: a drag out that is released over the real desktop cancels itself.
     fn sandboxed(&self) -> bool {
         false
@@ -787,10 +787,15 @@ impl NookWindow {
 
 impl Drop for NookWindow {
     fn drop(&mut self) {
-        // Revoked while the window is still there.
-        self.drops = None;
-        // A window destroyed elsewhere is gone already, and its handle may be reused.
+        // A window destroyed elsewhere is gone already (its WM_DESTROY revoked it), and its
+        // handle may be reused: only a live one is revoked, while it's still there.
         let alive = alive(self.hwnd);
+        if let Some(drops) = &mut self.drops
+            && !alive
+        {
+            drops.disarm();
+        }
+        self.drops = None;
         forget(self.hwnd);
         if alive {
             unsafe { DestroyWindow(self.hwnd) };
@@ -860,7 +865,7 @@ enum Effect {
         image: Option<Arc<IconPixels>>,
     },
     /// A drag out ended while the host was busy: tell it once it's free.
-    FinishDragOut(Vec<String>),
+    FinishDragOut(Vec<String>, dragdrop::DragOutcome),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2425,13 +2430,13 @@ fn run_effects(state: &Rc<RefCell<State>>, effects: Vec<Effect>) {
             Effect::RenameItem { path, label } => h.rename_item(&id, &path, &label),
             Effect::RenameNook(title) => h.rename_nook(&id, &title),
             Effect::Dropped { data, index, ctrl } => h.dropped(&id, data, index, ctrl),
-            Effect::FinishDragOut(paths) => h.finish_drag_out(&paths),
+            Effect::FinishDragOut(paths, outcome) => h.finish_drag_out(&paths, outcome),
             Effect::DragOut { paths, image } => {
                 let with_files = h.prepare_drag_out(&paths);
                 let sandboxed = h.sandboxed();
                 drop(h);
                 // Neither the window nor the host is borrowed: DoDragDrop pumps messages.
-                dragdrop::drag_out(
+                let outcome = dragdrop::drag_out(
                     &paths,
                     with_files,
                     image.as_deref(),
@@ -2440,8 +2445,8 @@ fn run_effects(state: &Rc<RefCell<State>>, effects: Vec<Effect>) {
                     }),
                 );
                 match host.try_borrow_mut() {
-                    Ok(mut h) => h.finish_drag_out(&paths),
-                    Err(_) => queue.push_front(Effect::FinishDragOut(paths)),
+                    Ok(mut h) => h.finish_drag_out(&paths, outcome),
+                    Err(_) => queue.push_front(Effect::FinishDragOut(paths, outcome)),
                 }
                 // The drag's loop took the pointer's messages.
                 if let Ok(mut s) = state.try_borrow_mut() {

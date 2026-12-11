@@ -12,7 +12,7 @@ use nookery_core::items::ItemInfo;
 use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Placement, Rect, SortOrder};
 use nookery_core::view::{NookView, Notice, ViewItem};
 use nookery_win::desktop_layer;
-use nookery_win::dragdrop::{self, DropData};
+use nookery_win::dragdrop::{self, DragOutcome, DropData};
 use nookery_win::nook_window::{NookHost, NookWindow};
 use nookery_win::render::IconPixels;
 use std::cell::{Cell, RefCell};
@@ -228,7 +228,7 @@ fn drop_data_prefers_the_internal_format() {
 enum Call {
     Dropped(String, Vec<String>, Option<usize>, bool),
     Prepare(Vec<String>),
-    Finish(Vec<String>),
+    Finish(Vec<String>, DragOutcome),
 }
 
 /// A host that decides effects with the core rules, as the app does, and records the rest.
@@ -288,8 +288,8 @@ impl NookHost for Host {
         self.calls.push(Call::Prepare(paths.to_vec()));
         true
     }
-    fn finish_drag_out(&mut self, paths: &[String]) {
-        self.calls.push(Call::Finish(paths.to_vec()));
+    fn finish_drag_out(&mut self, paths: &[String], outcome: DragOutcome) {
+        self.calls.push(Call::Finish(paths.to_vec(), outcome));
     }
     fn sandboxed(&self) -> bool {
         self.sandboxed
@@ -688,7 +688,7 @@ fn during_a_drag_out_other_nooks_icon_replies_and_watcher_changes_are_handled() 
             pump(Duration::from_millis(50));
             // Dropped on the other nook.
             assert_eq!(drop_on(&b_target, data, MODIFIERKEYS_FLAGS(0), b_point), 0);
-            0
+            Some(0)
         })));
     }
 
@@ -700,7 +700,14 @@ fn during_a_drag_out_other_nooks_icon_replies_and_watcher_changes_are_handled() 
         a.calls(),
         vec![
             Call::Prepare(vec![dragged.clone()]),
-            Call::Finish(vec![dragged.clone()])
+            Call::Finish(
+                vec![dragged.clone()],
+                DragOutcome {
+                    dropped: true,
+                    on_nook: true,
+                    effect: 0
+                }
+            )
         ]
     );
     pump(Duration::from_millis(100));
@@ -721,7 +728,7 @@ fn a_drag_carries_the_pressed_item_and_closes_the_rename_editor() {
         let carried = carried.clone();
         dragdrop::set_drag_hook(Some(Box::new(move |data, _| {
             carried.borrow_mut().push(DropData::read(data).paths);
-            0
+            Some(0)
         })));
     }
     f.window.borrow_mut().start_item_rename(&path(0));
@@ -774,10 +781,49 @@ fn a_drag_out_released_over_the_desktop_cancels_itself_only_in_a_sandbox() {
                 x: -32000,
                 y: -32000,
             })));
-            0
+            None
         })));
     }
     start_drag(&f, 0);
     dragdrop::set_drag_hook(None);
     assert_eq!(asked.get(), Some(false));
+}
+
+#[test]
+fn a_drag_out_reports_how_it_ended_with_any_effect_the_target_wrote_back() {
+    let f = window(nook("group", 2, false, PLACE));
+    // Another app's target: a reported "none" (an optimised move), with the effect it
+    // performed written back on the data object.
+    dragdrop::set_drag_hook(Some(Box::new(|data, _| {
+        let performed = registered(w!("Performed DropEffect"));
+        set(data, performed, &DROPEFFECT_MOVE.0.to_le_bytes());
+        Some(0)
+    })));
+    start_drag(&f, 0);
+    // Cancelled (Esc, or released where it may not drop).
+    dragdrop::set_drag_hook(Some(Box::new(|_, _| None)));
+    start_drag(&f, 1);
+    dragdrop::set_drag_hook(None);
+
+    let finished: Vec<DragOutcome> = f
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Finish(_, outcome) => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        finished,
+        vec![
+            DragOutcome {
+                dropped: true,
+                on_nook: false,
+                effect: DROPEFFECT_MOVE.0
+            },
+            DragOutcome::default()
+        ]
+    );
+    assert!(finished[0].handed_off());
+    assert!(!finished[1].handed_off());
 }

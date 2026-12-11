@@ -42,7 +42,7 @@ use nookery_core::view::{Notice, ViewItem};
 use nookery_win::collate::natural_names;
 use nookery_win::desktop_layer;
 use nookery_win::displays;
-use nookery_win::dragdrop::DropData;
+use nookery_win::dragdrop::{DragOutcome, DropData};
 use nookery_win::elevated::{self, Outcome};
 use nookery_win::engine::{DesktopEngine, EngineDeps, EngineEvent};
 use nookery_win::hider;
@@ -1365,12 +1365,16 @@ impl App {
         match nookery_win::path::rename(path, &target) {
             Ok(()) => {
                 self.engine.on_renamed(path, &target, true);
-                // A delete waiting for its answer follows the item too.
+                // A delete or drop waiting for its answer follows the item too.
                 for waiting in self.waiting.values_mut() {
-                    if let Waiting::Recycle { paths, .. } = waiting {
-                        for p in paths.iter_mut().filter(|p| fold(p) == fold(path)) {
-                            *p = target.clone();
-                        }
+                    let paths = match waiting {
+                        Waiting::Recycle { paths, .. } => paths,
+                        Waiting::DropOnGroup { claim, .. } => claim,
+                        Waiting::DropOnFolder { sources } => sources,
+                        _ => continue,
+                    };
+                    for p in paths.iter_mut().filter(|p| fold(p) == fold(path)) {
+                        *p = target.clone();
                     }
                 }
                 self.after_engine();
@@ -1853,14 +1857,19 @@ impl NookHost for App {
         self.engine.prepare_drag_out(paths)
     }
 
-    /// `FinishDragOut`: dropped on the bare desktop, the items go back on it. Never in a
-    /// sandbox, whose drags can't land on the real desktop.
-    fn finish_drag_out(&mut self, paths: &[String]) {
+    /// `FinishDragOut`: dropped on the bare desktop, the items go back on it (never in a
+    /// sandbox, whose drags can't land on the real desktop, and never for a cancelled drag).
+    /// Dropped on another app, they stay shown while it may still be copying or moving them.
+    fn finish_drag_out(&mut self, paths: &[String], outcome: DragOutcome) {
         if self.closed {
             return;
         }
-        let on_desktop = !self.sandbox && desktop_layer::pointer_over_desktop();
-        self.engine.finish_drag_out(paths, on_desktop);
+        let on_desktop = outcome.handed_off()
+            && outcome.effect != 0
+            && !self.sandbox
+            && desktop_layer::pointer_over_desktop();
+        self.engine
+            .finish_drag_out(paths, on_desktop, outcome.handed_off());
         self.after_engine();
     }
 

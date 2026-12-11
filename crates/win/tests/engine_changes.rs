@@ -235,7 +235,7 @@ fn a_dragged_item_stays_visible_until_the_drag_ends() {
     assert!(!hidden(&a));
     assert!(hidden(&b));
 
-    engine.finish_drag_out(&v(&a), false);
+    engine.finish_drag_out(&v(&a), false, false);
     assert!(hidden(&a));
 }
 
@@ -246,7 +246,7 @@ fn dropping_a_dragged_item_on_the_desktop_puts_it_back_there() {
     let mut engine = h.started(vec![nook("n", None, &[&a])]);
 
     engine.prepare_drag_out(&v(&a));
-    engine.finish_drag_out(&v(&a), true);
+    engine.finish_drag_out(&v(&a), true, true);
 
     assert!(!hidden(&a));
     assert!(items(&engine, "n").is_empty());
@@ -354,4 +354,119 @@ fn nookerys_own_rename_to_a_temporary_looking_name_keeps_its_place() {
     engine.on_renamed(&a, &renamed, false);
     engine.tick();
     assert_eq!(engine.layout().nooks[0].items, vec![renamed.clone(), b]);
+}
+
+/// Another app's drop target that does its work on a thread of its own after the drag has
+/// ended (as Explorer can): it reads the files off the data object, as any target would, and
+/// copies or moves them into `folder` a moment later.
+fn drop_later(paths: &[String], folder: &str, copy: bool) -> std::thread::JoinHandle<Vec<String>> {
+    let data = nookery_win::dragdrop::data_object(paths, true);
+    let files = nookery_win::dragdrop::files(&data);
+    assert_eq!(files, paths);
+    let folder = folder.to_owned();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        files
+            .iter()
+            .map(|f| {
+                let to = join(&folder, Path::new(f).file_name().unwrap().to_str().unwrap());
+                if copy {
+                    fs::copy(f, &to).unwrap(); // copies the attributes too, hidden included
+                } else {
+                    fs::rename(f, &to).unwrap();
+                }
+                to
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn a_copy_dragged_to_another_app_arrives_visible_and_the_item_stays_in_its_nook() {
+    let h = Harness::new();
+    let a = h.new_file("a.txt", None);
+    let mut engine = h.started(vec![nook("n", None, &[&a])]);
+
+    assert!(engine.prepare_drag_out(&v(&a)));
+    let work = drop_later(&v(&a), &h.elsewhere(), true);
+    // The drag has ended; the other app is still working.
+    engine.finish_drag_out(&v(&a), false, true);
+    assert!(
+        !hidden(&a),
+        "still shown while the other app may be copying it"
+    );
+    assert!(engine.has_pending_work());
+
+    let copies = work.join().unwrap();
+    assert!(!hidden(&copies[0]), "the copy arrived visible");
+
+    h.later(5.0);
+    engine.tick();
+    assert!(!hidden(&a));
+    h.later(6.0);
+    engine.tick();
+    assert!(hidden(&a), "hidden again once things settled");
+    assert_eq!(items(&engine, "n"), v(&a));
+    assert!(journal_has(&engine, &a));
+    assert!(!hidden(&copies[0]));
+    assert!(!engine.has_pending_work());
+}
+
+#[test]
+fn a_change_to_a_handed_off_item_waits_longer_before_it_is_hidden_again() {
+    let h = Harness::new();
+    let a = h.new_file("a.txt", None);
+    let mut engine = h.started(vec![nook("n", None, &[&a])]);
+    engine.prepare_drag_out(&v(&a));
+    engine.finish_drag_out(&v(&a), false, true);
+
+    h.later(8.0);
+    engine.on_desktop_change(change(DesktopChangeKind::Created, &a, None));
+    h.later(8.0);
+    engine.tick();
+    assert!(!hidden(&a), "the settle time counts from the last change");
+    h.later(3.0);
+    engine.tick();
+    assert!(hidden(&a));
+    assert_eq!(items(&engine, "n"), v(&a));
+}
+
+#[test]
+fn a_move_dragged_to_another_app_leaves_visible_and_leaves_its_nook() {
+    let h = Harness::new();
+    let a = h.new_file("a.txt", None);
+    let b = h.new_file("b.txt", None);
+    let mut engine = h.started(vec![nook("n", None, &[&a, &b])]);
+
+    engine.prepare_drag_out(&v(&a));
+    let work = drop_later(&v(&a), &h.elsewhere(), false);
+    engine.finish_drag_out(&v(&a), false, true);
+    assert!(!hidden(&a));
+    assert!(hidden(&b), "only the dragged item stays shown");
+
+    let moved = work.join().unwrap();
+    assert!(!hidden(&moved[0]), "it arrived visible");
+    engine.on_desktop_change(change(DesktopChangeKind::Deleted, &a, None));
+    h.later(3.0);
+    engine.tick();
+    h.later(20.0);
+    engine.tick();
+
+    assert_eq!(items(&engine, "n"), v(&b));
+    assert!(!journal_has(&engine, &a));
+    assert!(!hidden(&moved[0]));
+    assert!(hidden(&b));
+    assert!(!engine.has_pending_work());
+}
+
+#[test]
+fn a_cancelled_drag_hides_its_items_again_at_once() {
+    let h = Harness::new();
+    let a = h.new_file("a.txt", None);
+    let mut engine = h.started(vec![nook("n", None, &[&a])]);
+    engine.prepare_drag_out(&v(&a));
+    engine.finish_drag_out(&v(&a), false, false);
+    assert!(hidden(&a));
+    assert_eq!(items(&engine, "n"), v(&a));
+    assert!(!engine.has_pending_work());
 }

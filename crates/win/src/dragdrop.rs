@@ -19,6 +19,7 @@
 //!   (another nook's `DragOver`, icon replies, watcher changes).
 
 use crate::render::IconPixels;
+use std::cell::OnceCell;
 #[cfg(debug_assertions)]
 use std::cell::RefCell;
 use std::io;
@@ -117,13 +118,21 @@ pub trait DropHandler {
     fn drop(&self, data: DropData, pt: POINT, keys: u32);
 }
 
-/// A window registered as a drop target; revoked when dropped.
+/// A window registered as a drop target; revoked when dropped, unless
+/// [`disarm`](Registration::disarm)ed.
 pub struct Registration {
     hwnd: HWND,
     target: IDropTarget,
+    armed: bool,
 }
 
 impl Registration {
+    /// The window was destroyed (which revoked it): dropping this mustn't revoke again, as
+    /// the handle may already belong to another window.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
     /// The registered target, so tests can drive its `IDropTarget` methods directly
     /// (development builds only).
     #[cfg(debug_assertions)]
@@ -135,9 +144,9 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        // Already revoked if the window was destroyed first (see the nook window's
-        // WM_DESTROY); that fails harmlessly.
-        let _ = unsafe { RevokeDragDrop(WinHwnd(self.hwnd)) };
+        if self.armed {
+            let _ = unsafe { RevokeDragDrop(WinHwnd(self.hwnd)) };
+        }
         let _ = &self.target;
     }
 }
@@ -163,18 +172,19 @@ pub fn ole() -> io::Result<Ole> {
 /// Makes `hwnd` a drop target handled by `handler`. The thread must have called
 /// `OleInitialize`.
 pub fn register(hwnd: HWND, handler: Rc<dyn DropHandler>) -> io::Result<Registration> {
-    // Optional: without it the drag image just doesn't show over the nook.
-    let helper: Option<IDropTargetHelper> =
-        unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok();
     let target: IDropTarget = Target {
         hwnd: hwnd as isize,
         handler: ThreadBound::new(handler),
-        helper: ThreadBound::new(helper),
+        helper: ThreadBound::new(OnceCell::new()),
     }
     .into();
     unsafe { RegisterDragDrop(WinHwnd(hwnd), &target) }
         .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
-    Ok(Registration { hwnd, target })
+    Ok(Registration {
+        hwnd,
+        target,
+        armed: true,
+    })
 }
 
 // ---- the drop target ---------------------------------------------------------------------------
@@ -219,13 +229,22 @@ impl<T> Drop for ThreadBound<T> {
 struct Target {
     hwnd: isize,
     handler: ThreadBound<Rc<dyn DropHandler>>,
-    helper: ThreadBound<Option<IDropTargetHelper>>,
+    /// The drag image helper, made on the first `DragEnter` (not for every nook at start).
+    /// Optional: without it the drag image just doesn't show over the nook.
+    helper: ThreadBound<OnceCell<Option<IDropTargetHelper>>>,
 }
 
 impl Target {
     fn parts(&self) -> windows::core::Result<(&Rc<dyn DropHandler>, Option<&IDropTargetHelper>)> {
         match (self.handler.get(), self.helper.get()) {
-            (Some(handler), Some(helper)) => Ok((handler, helper.as_ref())),
+            (Some(handler), Some(helper)) => Ok((
+                handler,
+                helper
+                    .get_or_init(|| unsafe {
+                        CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok()
+                    })
+                    .as_ref(),
+            )),
             _ => Err(RPC_E_WRONG_THREAD.into()),
         }
     }
@@ -309,6 +328,7 @@ impl IDropTarget_Impl for Target_Impl {
             let _ = unsafe { helper.Drop(data, &p, DROPEFFECT_NONE) };
         }
         let read = data.as_ref().map(DropData::read).unwrap_or_default();
+        DROPPED_ON_NOOK.with(|d| d.set(true));
         DropHandler::drop(&**handler, read, point(pt), keys.0);
         Ok(())
     }
@@ -717,10 +737,37 @@ pub fn release_cancelled(sandboxed: bool, under: HWND) -> bool {
     sandboxed && crate::desktop_layer::is_desktop_surface(under)
 }
 
+thread_local! {
+    /// Set by a nook's `Drop`, so a drag out can tell a drop on a nook from one elsewhere.
+    static DROPPED_ON_NOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How a drag out ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DragOutcome {
+    /// Released over a target (not cancelled with Esc, or by `cancel_over`).
+    pub dropped: bool,
+    /// Dropped on one of Nookery's own nooks (which does its own file work).
+    pub on_nook: bool,
+    /// The effect `DoDragDrop` reported, with any performed effect the target set on the
+    /// data object (`Performed DropEffect`, `Logical Performed DropEffect`).
+    pub effect: u32,
+}
+
+impl DragOutcome {
+    /// The items were handed to something other than a nook, which may still be copying or
+    /// moving them after the drag has ended (Explorer can finish on a thread of its own, and
+    /// an optimised move reports no effect at all): they must stay shown a while. Decided on
+    /// "dropped elsewhere" rather than on the effect, which can't be trusted for that.
+    pub fn handed_off(&self) -> bool {
+        self.dropped && !self.on_nook
+    }
+}
+
 /// The test seam for [`drag_out`]: called in place of `DoDragDrop` with the data object and
-/// the drop source's `cancel_over`, returning the effect.
+/// the drop source's `cancel_over`. `Some(effect)` for a drop, `None` for a cancel.
 #[cfg(debug_assertions)]
-pub type DragHook = Box<dyn FnMut(&IDataObject, &dyn Fn(POINT) -> bool) -> u32>;
+pub type DragHook = Box<dyn FnMut(&IDataObject, &dyn Fn(POINT) -> bool) -> Option<u32>>;
 
 #[cfg(debug_assertions)]
 thread_local! {
@@ -738,7 +785,7 @@ pub fn set_drag_hook(hook: Option<DragHook>) {
 /// Drags `paths` out of a nook with `DoDragDrop` (0.1.4's `OnListMouseMove`): Nookery's own
 /// format always, `CF_HDROP` when `with_files`, and Move, Copy and Link allowed. `image` (the
 /// item's icon) is the drag image. A release where `cancel_over` says so cancels the drag.
-/// Returns the effect the target reported (a nook always reports none).
+/// Returns how it ended (a nook always reports no effect).
 ///
 /// `DoDragDrop` pumps messages until the drag ends: the caller must hold nothing borrowed.
 pub fn drag_out(
@@ -746,24 +793,37 @@ pub fn drag_out(
     with_files: bool,
     image: Option<&IconPixels>,
     cancel_over: Box<dyn Fn(POINT) -> bool + Send + Sync>,
-) -> u32 {
+) -> DragOutcome {
     let data = data_object(paths, with_files);
     if let Some(image) = image {
         set_drag_image(&data, image);
     }
+    DROPPED_ON_NOOK.with(|d| d.set(false));
+    let (dropped, effect) = run_drag(&data, cancel_over);
+    DragOutcome {
+        dropped,
+        on_nook: DROPPED_ON_NOOK.with(|d| d.replace(false)),
+        effect: effect | performed(&data),
+    }
+}
 
+/// `DoDragDrop` (or, in tests, the hook): whether it dropped, and the effect.
+fn run_drag(
+    data: &IDataObject,
+    cancel_over: Box<dyn Fn(POINT) -> bool + Send + Sync>,
+) -> (bool, u32) {
     #[cfg(debug_assertions)]
     {
         let hook = DRAG_HOOK.with(|h| h.borrow_mut().take());
         if let Some(mut hook) = hook {
-            let effect = hook(&data, &*cancel_over);
+            let result = hook(data, &*cancel_over);
             DRAG_HOOK.with(|h| {
                 let mut h = h.borrow_mut();
                 if h.is_none() {
                     *h = Some(hook);
                 }
             });
-            return effect;
+            return (result.is_some(), result.unwrap_or(0));
         }
     }
 
@@ -771,8 +831,31 @@ pub fn drag_out(
     let mut effect = DROPEFFECT_NONE;
     let allowed = DROPEFFECT(DROPEFFECT_MOVE.0 | DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0);
     // SAFETY: plain OLE call on this thread, which has called OleInitialize.
-    let _ = unsafe { DoDragDrop(&data, &source, allowed, &mut effect) };
-    effect.0
+    let hr = unsafe { DoDragDrop(data, &source, allowed, &mut effect) };
+    (hr == DRAGDROP_S_DROP, effect.0)
+}
+
+/// The effects a target wrote back on the data object (`CFSTR_PERFORMEDDROPEFFECT`,
+/// `CFSTR_LOGICALPERFORMEDDROPEFFECT`), OR'd; 0 if none.
+fn performed(data: &IDataObject) -> u32 {
+    let read = |name: windows::core::PCWSTR| {
+        let format = unsafe { RegisterClipboardFormatW(name) } as u16;
+        get_bytes(data, format)
+            .and_then(|b| {
+                b.get(..4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            })
+            .unwrap_or(0)
+    };
+    read(w!("Performed DropEffect")) | read(w!("Logical Performed DropEffect"))
+}
+
+/// The paths a data object carries as `CF_HDROP` only, as another app's drop target reads
+/// them.
+pub fn files(data: &IDataObject) -> Vec<String> {
+    get_bytes(data, CF_HDROP.0)
+        .map(|b| read_drop_files(&b))
+        .unwrap_or_default()
 }
 
 /// Puts `image` on `data` as the drag image, with `IDragSourceHelper`. Without it the drag
