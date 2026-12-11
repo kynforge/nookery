@@ -253,8 +253,15 @@ fn the_clear_looks_take_a_halo_on_the_worst_wallpaper() {
         let s = style(&nook(look, NookTint::None, None, 0), true);
         assert_eq!(s.text_halo, Some(argb(0xB300_0000)), "{look:?}");
     }
-    let s = style(&nook(Look::Minimal, NookTint::None, None, 0), false);
-    assert_eq!(s.text_halo, Some(argb(0xB3FF_FFFF)));
+    // Light, their frost carries dark text alone; faded, the white halo takes over.
+    for look in [Look::Glass, Look::Minimal] {
+        for (tint, gradient) in colours() {
+            let s = style(&nook(look, tint, gradient, 0), false);
+            assert_eq!(s.text_halo, None, "{look:?} {tint:?} {gradient:?}");
+        }
+        let s = style(&nook(look, NookTint::None, None, 45), false);
+        assert_eq!(s.text_halo, Some(argb(0xB3FF_FFFF)), "{look:?}");
+    }
 }
 
 #[test]

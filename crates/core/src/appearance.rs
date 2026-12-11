@@ -14,7 +14,7 @@
 //! as Explorer shadows desktop icon labels. With no halo drawn, the guarantee is only that of
 //! the panel: at 0 transparency Fluent and Neon reach 4.5:1 alone (save Fluent's Amber in the
 //! dark theme, 4.46:1, which is 0.1.4's colour and gets the halo); Glass and Minimal, the clear
-//! looks, take the halo. At 45, and at 90 where the panel is barely there, the panel alone
+//! looks, take the halo in the dark theme, and in the light one their frost carries it alone. At 45, and at 90 where the panel is barely there, the panel alone
 //! guarantees nothing on a white or black wallpaper: there the halo carries the 4.5:1 (the
 //! halo alone gives about 8:1 under white text over white, and the title at Minimal's 0.75
 //! still clears 4.5:1). The tests check 0, 25, 45, 70 and 90.
@@ -258,7 +258,8 @@ pub fn style_for(
         Look::Glass => NookStyle {
             radius: 12.0,
             item_radius: 10.0,
-            body: body(if dark { 0x66 } else { 0x80 }, None),
+            // Light: a firmer frost, so dark text reads on a dark wallpaper without a halo.
+            body: body(if dark { 0x66 } else { 0xA6 }, None),
             title: None,
             title_rule: Some(Rule {
                 fill: Fill::Solid(pick(0x26FF_FFFF, 0x1A00_0000)),
@@ -325,7 +326,9 @@ pub fn style_for(
         Look::Minimal => NookStyle {
             radius: 6.0,
             item_radius: 6.0,
-            body: body(if dark { 0x59 } else { 0x66 }, None),
+            // Light: enough panel that dark text reads on a dark wallpaper without a halo,
+            // whose white rim on a dim panel outlines the words instead of lifting them.
+            body: body(if dark { 0x59 } else { 0x99 }, None),
             title: None,
             edge: Stroke::None,
             edge_width: 0.0,
