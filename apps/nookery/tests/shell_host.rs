@@ -589,4 +589,364 @@ mod switches {
             "it goes once its window has closed"
         );
     }
+
+    // ---- file operations and the folder picker ------------------------------------------------
+    //
+    // Sandbox files only, in temporary folders. `NOOKERY_TEST_NO_UI` keeps Explorer's progress,
+    // conflict and confirmation dialogs off screen. The one Recycle Bin test sends a single
+    // uniquely named, tiny sandbox file to the real Recycle Bin, then deletes that one item from
+    // the bin for good.
+
+    /// A shell host whose helpers run with `NOOKERY_TEST_NO_UI` and `sandbox` as
+    /// `NOOKERY_SANDBOX`, plus `more`.
+    fn file_ops_host(
+        sandbox: &std::path::Path,
+        more: &[(&str, &str)],
+    ) -> (ShellHost, Receiver<()>, Logged) {
+        let (host, woken, logged) = shell_host();
+        let mut vars = vec![
+            ("NOOKERY_TEST_NO_UI", "1"),
+            ("NOOKERY_SANDBOX", sandbox.to_str().unwrap()),
+        ];
+        vars.extend_from_slice(more);
+        host.set_helper_env(&vars);
+        (host, woken, logged)
+    }
+
+    fn s(p: &std::path::Path) -> String {
+        p.to_str().unwrap().to_owned()
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort_by_key(|p| p.to_lowercase());
+        v
+    }
+
+    fn transferred(got: &[(Ticket, Reply)], ticket: Ticket) -> Vec<String> {
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, ticket);
+        match &got[0].1 {
+            Reply::Transferred(Ok(arrived)) => arrived.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn copying_two_files_and_a_folder_lists_all_three_as_arrived_and_the_originals_stay() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let from = sandbox.path().join("from");
+        let to = sandbox.path().join("to");
+        std::fs::create_dir_all(from.join("Folder")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("a.txt"), "a").unwrap();
+        std::fs::write(from.join("b.txt"), "b").unwrap();
+        std::fs::write(from.join("Folder").join("inner.txt"), "inner").unwrap();
+        let sources = vec![
+            s(&from.join("a.txt")),
+            s(&from.join("b.txt")),
+            s(&from.join("Folder")),
+        ];
+
+        let (host, woken, _) = file_ops_host(sandbox.path(), &[]);
+        let ticket = host.transfer(&sources, &s(&to), true);
+        let arrived = transferred(&shell_replies(&host, &woken, 1), ticket);
+
+        assert_eq!(
+            sorted(arrived),
+            sorted(vec![
+                s(&to.join("a.txt")),
+                s(&to.join("b.txt")),
+                s(&to.join("Folder")),
+            ])
+        );
+        assert_eq!(std::fs::read_to_string(to.join("a.txt")).unwrap(), "a");
+        assert_eq!(
+            std::fs::read_to_string(to.join("Folder").join("inner.txt")).unwrap(),
+            "inner"
+        );
+        for source in &sources {
+            assert!(std::path::Path::new(source).exists(), "the original stays");
+        }
+    }
+
+    #[test]
+    fn copying_onto_a_file_of_the_same_name_reports_the_renamed_copy_as_arrived() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let from = sandbox.path().join("from");
+        let to = sandbox.path().join("to");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("a.txt"), "new").unwrap();
+        std::fs::write(to.join("a.txt"), "old").unwrap();
+
+        let (host, woken, _) = file_ops_host(sandbox.path(), &[]);
+        let ticket = host.transfer(&[s(&from.join("a.txt"))], &s(&to), true);
+        let arrived = transferred(&shell_replies(&host, &woken, 1), ticket);
+
+        assert_eq!(arrived.len(), 1, "{arrived:?}");
+        let copy = std::path::Path::new(&arrived[0]);
+        assert_eq!(copy.parent(), Some(to.as_path()));
+        assert_ne!(copy, to.join("a.txt"), "kept both, under a new name");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(to.join("a.txt")).unwrap(), "old");
+    }
+
+    #[test]
+    fn moving_on_one_drive_removes_the_sources() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let from = sandbox.path().join("from");
+        let to = sandbox.path().join("to");
+        std::fs::create_dir_all(from.join("Folder")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("a.txt"), "a").unwrap();
+        let sources = vec![s(&from.join("a.txt")), s(&from.join("Folder"))];
+
+        let (host, woken, _) = file_ops_host(sandbox.path(), &[]);
+        let ticket = host.transfer(&sources, &s(&to), false);
+        let arrived = transferred(&shell_replies(&host, &woken, 1), ticket);
+
+        assert_eq!(
+            sorted(arrived),
+            sorted(vec![s(&to.join("a.txt")), s(&to.join("Folder"))])
+        );
+        for source in &sources {
+            assert!(!std::path::Path::new(source).exists(), "the source moved");
+        }
+        assert_eq!(std::fs::read_to_string(to.join("a.txt")).unwrap(), "a");
+    }
+
+    #[test]
+    fn a_source_already_in_the_target_folder_is_skipped() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let from = sandbox.path().join("from");
+        let to = sandbox.path().join("to");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("here.txt"), "here").unwrap();
+        std::fs::write(from.join("a.txt"), "a").unwrap();
+
+        let (host, woken, _) = file_ops_host(sandbox.path(), &[]);
+        let ticket = host.transfer(
+            &[s(&to.join("here.txt")), s(&from.join("a.txt"))],
+            &s(&to),
+            true,
+        );
+        let arrived = transferred(&shell_replies(&host, &woken, 1), ticket);
+
+        assert_eq!(arrived, [s(&to.join("a.txt"))]);
+        let names: Vec<_> = std::fs::read_dir(&to)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "no copy of here.txt: {names:?}");
+    }
+
+    /// Where the Recycle Bin keeps the item deleted from `original`: its `$I` (record) and `$R`
+    /// (content) entries, in this user's folder of the bin on `original`'s drive.
+    fn in_recycle_bin(original: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
+        let wanted: Vec<u16> = original.to_str()?.encode_utf16().collect();
+        let drive = original.to_str()?.get(..2)?;
+        let bin = PathBuf::from(format!(r"{drive}\$Recycle.Bin"));
+        for folder in std::fs::read_dir(bin).ok()?.flatten() {
+            // Other users' folders can't be read; they're skipped.
+            let Ok(entries) = std::fs::read_dir(folder.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(rest) = name.strip_prefix("$I") else {
+                    continue;
+                };
+                let Ok(record) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                // Version 2: 8-byte version, 8-byte size, 8-byte time, a u32 length in UTF-16
+                // units (with its NUL), then the path. Version 1: the path in 520 bytes.
+                let units: Vec<u16> = match record.get(..8).map(|v| v[0]) {
+                    Some(2) if record.len() >= 28 => record[28..]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect(),
+                    Some(1) if record.len() >= 24 => record[24..]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect(),
+                    _ => continue,
+                };
+                let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                let path = String::from_utf16_lossy(&units[..len]);
+                if path.eq_ignore_ascii_case(&String::from_utf16_lossy(&wanted)) {
+                    return Some((entry.path(), folder.path().join(format!("$R{rest}"))));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn recycling_a_sandbox_file_sends_it_to_the_recycle_bin() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let unique = format!(
+            "nookery-test-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let file = sandbox.path().join(&unique);
+        std::fs::write(&file, "x").unwrap();
+
+        let (host, woken, _) = file_ops_host(sandbox.path(), &[]);
+        let ticket = host.recycle(&[s(&file)]);
+        let got = shell_replies(&host, &woken, 1);
+        assert_eq!(got, [(ticket, Reply::Recycled(Ok(true)))]);
+        assert!(!file.exists(), "it left the sandbox");
+
+        // Leave the bin as it was: delete that one item from it for good.
+        match in_recycle_bin(&file) {
+            Some((record, content)) => {
+                assert_eq!(std::fs::read_to_string(&content).unwrap(), "x");
+                std::fs::remove_file(&content).unwrap();
+                std::fs::remove_file(&record).unwrap();
+            }
+            None => eprintln!(
+                "Couldn't find {unique} in the Recycle Bin; left the bin alone. Empty it by hand \
+                 if it's there."
+            ),
+        }
+    }
+
+    #[test]
+    fn with_the_test_switch_recycling_refuses_a_path_outside_the_sandbox() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let inside = sandbox.path().join("inside.txt");
+        let elsewhere = outside.path().join("outside.txt");
+        std::fs::write(&inside, "in").unwrap();
+        std::fs::write(&elsewhere, "out").unwrap();
+        // A path that only looks inside, by way of `..`.
+        let sneaky = sandbox.path().join("..").join(
+            outside
+                .path()
+                .strip_prefix(sandbox.path().parent().unwrap())
+                .unwrap_or(outside.path())
+                .join("outside.txt"),
+        );
+
+        let (host, woken, _) = file_ops_host(sandbox.path(), &[]);
+        let a = host.recycle(&[s(&inside), s(&elsewhere)]);
+        let b = host.recycle(&[s(&sneaky)]);
+        let got = shell_replies(&host, &woken, 2);
+        assert_eq!(got[0].0, a);
+        assert_eq!(got[1].0, b);
+        for (_, reply) in &got {
+            assert!(matches!(reply, Reply::Recycled(Err(_))), "{reply:?}");
+        }
+        assert!(inside.exists() && elsewhere.exists(), "nothing was deleted");
+    }
+
+    #[test]
+    fn the_cancel_switch_answers_no_and_deletes_nothing() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let file = sandbox.path().join("keep.txt");
+        std::fs::write(&file, "keep").unwrap();
+
+        let (host, woken, _) = file_ops_host(sandbox.path(), &[("NOOKERY_TEST_RECYCLE", "cancel")]);
+        let ticket = host.recycle(&[s(&file)]);
+        assert_eq!(
+            shell_replies(&host, &woken, 1),
+            [(ticket, Reply::Recycled(Ok(false)))]
+        );
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn pick_folder_with_the_test_switch_returns_that_folder_without_ui() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let folder = sandbox.path().join("Picked ✓");
+        std::fs::create_dir_all(&folder).unwrap();
+        let log = tempfile::tempdir().unwrap();
+
+        let (host, woken, _) = file_ops_host(
+            sandbox.path(),
+            &[
+                ("NOOKERY_TEST_PICK", folder.to_str().unwrap()),
+                ("NOOKERY_TEST_LOG", log.path().to_str().unwrap()),
+            ],
+        );
+        let ticket = host.pick_folder("Choose a folder to show in a nook");
+        assert_eq!(
+            shell_replies(&host, &woken, 1),
+            [(ticket, Reply::Picked(Some(s(&folder))))]
+        );
+        let pid = host.shell_helper_pid().unwrap();
+        assert!(
+            !test_log(log.path(), pid)
+                .iter()
+                .any(|l| l.starts_with("picker shown")),
+            "no dialog"
+        );
+    }
+
+    #[test]
+    fn the_real_folder_picker_closed_as_soon_as_it_shows_gives_nothing() {
+        let log = tempfile::tempdir().unwrap();
+        let (host, woken, _) = shell_host();
+        host.set_helper_env(&[
+            // Closed (as Cancel) as soon as it is seen on screen.
+            ("NOOKERY_TEST_PICK_CLOSE", "1"),
+            ("NOOKERY_TEST_LOG", log.path().to_str().unwrap()),
+        ]);
+        let ticket = host.pick_folder("Choose a folder to show in a nook");
+        assert_eq!(
+            shell_replies(&host, &woken, 1),
+            [(ticket, Reply::Picked(None))]
+        );
+        let pid = host.shell_helper_pid().unwrap();
+        let lines = test_log(log.path(), pid);
+        assert!(lines.iter().any(|l| l == "picker shown"), "{lines:?}");
+    }
+
+    #[test]
+    fn killing_the_helper_mid_transfer_gives_an_error_and_claims_nothing() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let log = tempfile::tempdir().unwrap();
+        let from = sandbox.path().join("from");
+        let to = sandbox.path().join("to");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("a.txt"), "a").unwrap();
+
+        let (host, woken, _) = file_ops_host(
+            sandbox.path(),
+            &[
+                // A safety net only: the test kills the helper long before.
+                ("NOOKERY_TEST_TRANSFER_PAUSE_MS", "20000"),
+                ("NOOKERY_TEST_LOG", log.path().to_str().unwrap()),
+            ],
+        );
+        let ticket = host.transfer(&[s(&from.join("a.txt"))], &s(&to), false);
+        let deadline = Instant::now() + WAIT;
+        let pid = loop {
+            if let Some(pid) = host.shell_helper_pid() {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "no shell helper");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        wait_for_line(log.path(), pid, "transfer started");
+        kill(pid);
+
+        assert_eq!(
+            shell_replies(&host, &woken, 1),
+            [(ticket, Reply::Transferred(Err(HELPER_GONE)))]
+        );
+        assert!(from.join("a.txt").exists());
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0);
+    }
 }

@@ -133,7 +133,9 @@ unsafe extern "system" fn owner_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     #[cfg(debug_assertions)]
-    if let Some(result) = test::on_message(hwnd, msg, wparam) {
+    if let Some(result) = test::on_message(hwnd, msg, wparam)
+        .or_else(|| super::file_ops::test::on_message(msg, wparam))
+    {
         return result;
     }
     if let Some(result) = forward(hwnd, msg, wparam, lparam) {
@@ -616,7 +618,7 @@ fn execute(path: &str, verb: &str) -> Result<(), u32> {
 }
 
 /// An absolute path that exists, or why not.
-fn check(path: &str) -> Result<(), u32> {
+pub(super) fn check(path: &str) -> Result<(), u32> {
     if path.contains('\0') || !Path::new(path).is_absolute() {
         return Err(ERROR_INVALID_NAME);
     }
@@ -627,7 +629,7 @@ fn check(path: &str) -> Result<(), u32> {
 }
 
 /// A COM error as a Win32 error code where it wraps one, else the HRESULT's bits.
-fn code(e: &windows::core::Error) -> u32 {
+pub(super) fn code(e: &windows::core::Error) -> u32 {
     let hr = e.code().0 as u32;
     if hr & 0xFFFF_0000 == 0x8007_0000 {
         hr & 0xFFFF

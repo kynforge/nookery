@@ -22,6 +22,12 @@
 //! | `5`, `0` / `5`, `1`, Win32 error `u32`        | `Reply::Verb(..)`             |
 //! | `6`, `0`, strings / `6`, `1`, error `u32`     | `Reply::Verbs(..)` (debug)    |
 //! | `7`, `0`                                      | `Reply::TestWindow` (debug)   |
+//! | `8`, copy `u8`, folder, sources               | `Request::Transfer`           |
+//! | `9`, paths                                    | `Request::Recycle`            |
+//! | `10`, title (UTF-8, the rest)                 | `Request::PickFolder`         |
+//! | `8`, `0`, strings / `8`, `1`, error `u32`     | `Reply::Transferred(..)`      |
+//! | `9`, `0`, deleted `u8` / `9`, `1`, error `u32` | `Reply::Recycled(..)`        |
+//! | `10`, `0` / `10`, `1`, path (the rest)        | `Reply::Picked(None / Some)`  |
 //!
 //! A string inside a body is its UTF-8 length as a `u32`, then its bytes; a list of them
 //! (`paths`, `strings`) is their count as a `u32`, then each. `extras` is a count `u32`, then
@@ -47,6 +53,9 @@ const VERB: u8 = 5;
 const VERBS: u8 = 6;
 #[cfg(debug_assertions)]
 const TEST_WINDOW: u8 = 7;
+const TRANSFER: u8 = 8;
+const RECYCLE: u8 = 9;
+const PICK_FOLDER: u8 = 10;
 
 /// What the client asks the helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +85,17 @@ pub enum Request {
     /// (1 by 1 pixel, off screen) that closes itself after `ms`.
     #[cfg(debug_assertions)]
     TestWindow { ms: u32 },
+    /// Copies (`copy`) or moves `sources` into `folder` with Explorer's progress and conflict
+    /// dialogs. A source already in `folder` is skipped.
+    Transfer {
+        sources: Vec<String>,
+        folder: String,
+        copy: bool,
+    },
+    /// Sends `paths` to the Recycle Bin, with Windows' confirmation.
+    Recycle { paths: Vec<String> },
+    /// Windows' folder picker, with `title`.
+    PickFolder { title: String },
 }
 
 /// One of Nookery's own lines on top of Explorer's menu. `id` is 1 to
@@ -129,6 +149,13 @@ pub enum Reply {
     Verbs(Result<Vec<String>, u32>),
     #[cfg(debug_assertions)]
     TestWindow,
+    /// What arrived in the folder, under its final name ("Keep both" renames the newcomer;
+    /// skipped items aren't listed).
+    Transferred(Result<Vec<String>, u32>),
+    /// `Ok(false)`: the user said no, and nothing was deleted.
+    Recycled(Result<bool, u32>),
+    /// The folder picked, or None when cancelled.
+    Picked(Option<String>),
 }
 
 impl Verb {
@@ -201,6 +228,24 @@ pub fn write_request(w: &mut impl Write, request: &Request) -> io::Result<()> {
             body.push(TEST_WINDOW);
             body.extend(ms.to_le_bytes());
         }
+        Request::Transfer {
+            sources,
+            folder,
+            copy,
+        } => {
+            body.push(TRANSFER);
+            body.push(u8::from(*copy));
+            put_str(&mut body, folder)?;
+            put_strs(&mut body, sources)?;
+        }
+        Request::Recycle { paths } => {
+            body.push(RECYCLE);
+            put_strs(&mut body, paths)?;
+        }
+        Request::PickFolder { title } => {
+            body.push(PICK_FOLDER);
+            body.extend(title.as_bytes());
+        }
     }
     write_frame(w, body)
 }
@@ -256,6 +301,19 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<Request>> {
         VERBS => Request::Verbs { paths: b.strs()? },
         #[cfg(debug_assertions)]
         TEST_WINDOW => Request::TestWindow { ms: b.u32()? },
+        TRANSFER => {
+            let copy = b.bool()?;
+            let folder = b.str()?;
+            Request::Transfer {
+                sources: b.strs()?,
+                folder,
+                copy,
+            }
+        }
+        RECYCLE => Request::Recycle { paths: b.strs()? },
+        PICK_FOLDER => Request::PickFolder {
+            title: b.rest_str()?,
+        },
         _ => return Err(invalid("an unknown request")),
     };
     if !b.0.is_empty() {
@@ -320,6 +378,24 @@ pub fn write_reply(w: &mut impl Write, reply: &Reply) -> io::Result<()> {
         }
         #[cfg(debug_assertions)]
         Reply::TestWindow => body.extend([TEST_WINDOW, 0]),
+        Reply::Transferred(Ok(arrived)) => {
+            body.extend([TRANSFER, 0]);
+            put_strs(&mut body, arrived)?;
+        }
+        Reply::Transferred(Err(code)) => {
+            body.extend([TRANSFER, 1]);
+            body.extend(code.to_le_bytes());
+        }
+        Reply::Recycled(Ok(deleted)) => body.extend([RECYCLE, 0, u8::from(*deleted)]),
+        Reply::Recycled(Err(code)) => {
+            body.extend([RECYCLE, 1]);
+            body.extend(code.to_le_bytes());
+        }
+        Reply::Picked(None) => body.extend([PICK_FOLDER, 0]),
+        Reply::Picked(Some(folder)) => {
+            body.extend([PICK_FOLDER, 1]);
+            body.extend(folder.as_bytes());
+        }
     }
     write_frame(w, body)
 }
@@ -363,6 +439,12 @@ pub fn read_reply(r: &mut impl Read) -> io::Result<Option<Reply>> {
         (VERBS, 1) => Reply::Verbs(Err(b.u32()?)),
         #[cfg(debug_assertions)]
         (TEST_WINDOW, 0) => Reply::TestWindow,
+        (TRANSFER, 0) => Reply::Transferred(Ok(b.strs()?)),
+        (TRANSFER, 1) => Reply::Transferred(Err(b.u32()?)),
+        (RECYCLE, 0) => Reply::Recycled(Ok(b.bool()?)),
+        (RECYCLE, 1) => Reply::Recycled(Err(b.u32()?)),
+        (PICK_FOLDER, 0) => Reply::Picked(None),
+        (PICK_FOLDER, 1) => Reply::Picked(Some(b.rest_str()?)),
         _ => return Err(invalid("an unknown reply")),
     };
     if !b.0.is_empty() {

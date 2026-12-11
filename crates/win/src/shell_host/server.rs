@@ -1,10 +1,11 @@
 //! The helper's side: `nookery.exe --shell-host` reads requests on stdin and answers on
-//! stdout. Shell imaging, opening files, Explorer's menus and verbs happen here, never in the
+//! stdout. Shell imaging, opening files, Explorer's menus and verbs, copies, moves, the
+//! Recycle Bin and the folder picker happen here, never in the
 //! main process, which keeps the shell's imaging code, thumbnail providers and other apps'
 //! shell add-ons out of the process that stays running.
 
-use super::menu;
 use super::protocol::{Reply, Request, read_request, write_reply};
+use super::{file_ops, menu};
 use crate::render::IconPixels;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
@@ -253,6 +254,13 @@ fn answer(request: Request) -> Reply {
             menu::test::test_window(ms);
             Reply::TestWindow
         }
+        Request::Transfer {
+            sources,
+            folder,
+            copy,
+        } => Reply::Transferred(file_ops::transfer(&sources, &folder, copy)),
+        Request::Recycle { paths } => Reply::Recycled(file_ops::recycle(&paths)),
+        Request::PickFolder { title } => Reply::Picked(file_ops::pick_folder(&title)),
     }
 }
 

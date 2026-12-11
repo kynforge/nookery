@@ -3,7 +3,7 @@
 //! bytes.
 //!
 //! Three lanes, each with its own helper: one for icons, one for opens, and the shell lane for
-//! menus and verbs. A double-click never waits behind a slow thumbnail or a hung icon helper,
+//! menus, verbs, copies, moves, the Recycle Bin and the folder picker. A double-click never waits behind a slow thumbnail or a hung icon helper,
 //! and a menu or a long copy never holds up icons or opens. The open and shell lanes' helpers
 //! start at their first request and go, like the icon one, after a minute without work.
 //!
@@ -18,7 +18,8 @@
 //! helper. A request whose own write failed is tried once more on a new helper. While an icon,
 //! `Prepare` or test request is first in line, the dispatcher watches it: one unanswered for
 //! [`HANG`] means the helper is stuck, and it is ended the same way. Requests that wait for
-//! the user (a menu, a verb, an open) have no limit. With nothing in flight no timer runs. A
+//! the user (a menu, a verb, an open, a copy or move, a delete, the folder picker) have no
+//! limit. With nothing in flight no timer runs. A
 //! helper idle almost as long as its own idle exit is let go before it is used again, so a
 //! request never races its exit.
 //!
@@ -293,6 +294,39 @@ impl ShellHost {
         ticket
     }
 
+    /// Copies (`copy`) or moves `sources` into `folder` in the shell helper, with Explorer's
+    /// progress and conflict dialogs. A source already in `folder` is skipped. The answer,
+    /// [`Reply::Transferred`], lists what arrived under its final name.
+    pub fn transfer(&self, sources: &[String], folder: &str, copy: bool) -> Ticket {
+        self.shell_job(Request::Transfer {
+            sources: sources.to_vec(),
+            folder: folder.to_owned(),
+            copy,
+        })
+    }
+
+    /// Sends `paths` to the Recycle Bin in the shell helper, with Windows' confirmation. The
+    /// answer is [`Reply::Recycled`]: `Ok(false)` when the user said no.
+    pub fn recycle(&self, paths: &[String]) -> Ticket {
+        self.shell_job(Request::Recycle {
+            paths: paths.to_vec(),
+        })
+    }
+
+    /// Windows' folder picker, shown by the shell helper with `title`. The answer is
+    /// [`Reply::Picked`].
+    pub fn pick_folder(&self, title: &str) -> Ticket {
+        self.shell_job(Request::PickFolder {
+            title: title.to_owned(),
+        })
+    }
+
+    fn shell_job(&self, request: Request) -> Ticket {
+        let ticket = self.ticket();
+        self.shell.send(Job { request, ticket });
+        ticket
+    }
+
     /// Development builds only, for tests: the canonical verbs Explorer's menu offers.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
@@ -522,6 +556,9 @@ enum Kind {
     Verbs(Ticket),
     #[cfg(debug_assertions)]
     TestWindow(Ticket),
+    Transfer(Ticket),
+    Recycle(Ticket),
+    PickFolder(Ticket),
 }
 
 impl Kind {
@@ -540,6 +577,9 @@ impl Kind {
             Request::Verbs { .. } => Kind::Verbs(t),
             #[cfg(debug_assertions)]
             Request::TestWindow { .. } => Kind::TestWindow(t),
+            Request::Transfer { .. } => Kind::Transfer(t),
+            Request::Recycle { .. } => Kind::Recycle(t),
+            Request::PickFolder { .. } => Kind::PickFolder(t),
         }
     }
 
@@ -549,13 +589,26 @@ impl Kind {
             Kind::Icon { .. } | Kind::Prepare => true,
             #[cfg(debug_assertions)]
             Kind::Verbs(_) | Kind::TestWindow(_) => true,
-            Kind::Open(_) | Kind::Menu(_) | Kind::Verb(_) => false,
+            Kind::Open(_)
+            | Kind::Menu(_)
+            | Kind::Verb(_)
+            | Kind::Transfer(_)
+            | Kind::Recycle(_)
+            | Kind::PickFolder(_) => false,
         }
     }
 
     /// Whether the request shows UI, so its helper may need to come to the front.
     fn shows_ui(&self) -> bool {
-        matches!(self, Kind::Open(_) | Kind::Menu(_) | Kind::Verb(_))
+        matches!(
+            self,
+            Kind::Open(_)
+                | Kind::Menu(_)
+                | Kind::Verb(_)
+                | Kind::Transfer(_)
+                | Kind::Recycle(_)
+                | Kind::PickFolder(_)
+        )
     }
 }
 
@@ -664,6 +717,9 @@ impl Shared {
             (Kind::Verbs(t), reply @ Reply::Verbs(_)) => out = Some((t, reply)),
             #[cfg(debug_assertions)]
             (Kind::TestWindow(t), reply @ Reply::TestWindow) => out = Some((t, reply)),
+            (Kind::Transfer(t), reply @ Reply::Transferred(_)) => out = Some((t, reply)),
+            (Kind::Recycle(t), reply @ Reply::Recycled(_)) => out = Some((t, reply)),
+            (Kind::PickFolder(t), reply @ Reply::Picked(_)) => out = Some((t, reply)),
             _ => return Err(()),
         }
         let woke = was_empty && !book.replies.is_empty();
@@ -685,6 +741,12 @@ impl Shared {
                 (self.log)("The shell helper stopped before opening an item.", None)
             }
             Reply::Opened(Err(code)) => (self.log)("Couldn't open an item.", Some(*code)),
+            Reply::Transferred(Err(code)) => {
+                (self.log)("Couldn't copy or move items.", Some(*code))
+            }
+            Reply::Recycled(Err(code)) => {
+                (self.log)("Couldn't send items to the Recycle Bin.", Some(*code))
+            }
             Reply::Menu(_) => self.out.menu_open.store(false, Ordering::SeqCst),
             _ => {}
         }
@@ -703,6 +765,9 @@ impl Shared {
             Kind::Verbs(t) => (t, Reply::Verbs(Err(HELPER_GONE))),
             #[cfg(debug_assertions)]
             Kind::TestWindow(_) => return None,
+            Kind::Transfer(t) => (t, Reply::Transferred(Err(HELPER_GONE))),
+            Kind::Recycle(t) => (t, Reply::Recycled(Err(HELPER_GONE))),
+            Kind::PickFolder(t) => (t, Reply::Picked(None)),
         })
     }
 

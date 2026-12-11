@@ -267,6 +267,51 @@ fn every_shell_reply_round_trips() {
 }
 
 #[test]
+fn every_file_operation_request_round_trips() {
+    let several = vec![
+        "C:\\Users\\Zoë\\Desktop\\日本語 ✓ 🦀.txt".to_string(),
+        r"C:\Users\Test\Desktop\Folder".to_string(),
+    ];
+    for copy in [true, false] {
+        request_round_trip(Request::Transfer {
+            sources: several.clone(),
+            folder: "C:\\Users\\Zoë\\Ünïcödé folder".into(),
+            copy,
+        });
+    }
+    request_round_trip(Request::Transfer {
+        sources: vec![],
+        folder: String::new(),
+        copy: true,
+    });
+    request_round_trip(Request::Recycle {
+        paths: several.clone(),
+    });
+    request_round_trip(Request::Recycle { paths: vec![] });
+    for title in ["Choose a folder to show in a nook", "Wählen ✓ 🦀", ""] {
+        request_round_trip(Request::PickFolder {
+            title: title.into(),
+        });
+    }
+}
+
+#[test]
+fn every_file_operation_reply_round_trips() {
+    reply_round_trip(Reply::Transferred(Ok(vec![
+        "C:\\Users\\Zoë\\Desktop\\日本語 (2).txt".into(),
+        r"C:\Users\Test\Desktop\Folder".into(),
+    ])));
+    reply_round_trip(Reply::Transferred(Ok(vec![])));
+    reply_round_trip(Reply::Transferred(Err(0x8027_0000)));
+    reply_round_trip(Reply::Recycled(Ok(true)));
+    reply_round_trip(Reply::Recycled(Ok(false)));
+    reply_round_trip(Reply::Recycled(Err(5)));
+    reply_round_trip(Reply::Picked(None));
+    reply_round_trip(Reply::Picked(Some("C:\\Users\\Zoë\\Ünïcödé".into())));
+    reply_round_trip(Reply::Picked(Some(String::new())));
+}
+
+#[test]
 fn a_list_count_past_the_bytes_left_is_refused() {
     let mut body = vec![3u8];
     body.extend(u32::MAX.to_le_bytes());
@@ -301,7 +346,7 @@ fn malformed_frames_are_refused() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
     // An unknown message.
-    let frame = [1u8, 0, 0, 0, 9];
+    let frame = [1u8, 0, 0, 0, 0xEE];
     assert_eq!(
         read_request(&mut Cursor::new(frame)).unwrap_err().kind(),
         io::ErrorKind::InvalidData
