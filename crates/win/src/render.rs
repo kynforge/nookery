@@ -9,8 +9,9 @@
 
 use nookery_core::model::Rect;
 use nookery_core::view::{Argb, NookView, tints};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Foundation::Numerics::Vector2;
@@ -41,7 +42,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{BOOL, HSTRING, w};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
+    DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ, SelectObject,
 };
 
 /// An icon's pixels from the shell helper: premultiplied BGRA, top row first, `width * 4`
@@ -197,7 +198,28 @@ fn io_err(e: windows::core::Error) -> io::Error {
 
 // ---- renderer ----------------------------------------------------------------------------------
 
-/// The factories and text formats, shared by every nook on one thread.
+/// Not `Send` or `Sync`: the marker below keeps a value on the thread that made it.
+type ThreadBound = PhantomData<*const ()>;
+
+/// The factories and text formats, shared by every nook on one thread. The Direct2D factory
+/// is single-threaded, so a renderer (and its surfaces and icons) stays on its thread:
+///
+/// ```compile_fail
+/// fn send<T: Send>() {}
+/// send::<nookery_win::render::Renderer>();
+/// ```
+/// ```compile_fail
+/// fn sync<T: Sync>() {}
+/// sync::<nookery_win::render::Renderer>();
+/// ```
+/// ```compile_fail
+/// fn send<T: Send>() {}
+/// send::<nookery_win::render::Surface>();
+/// ```
+/// ```compile_fail
+/// fn send<T: Send>() {}
+/// send::<nookery_win::render::Icons>();
+/// ```
 pub struct Renderer {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -209,6 +231,7 @@ pub struct Renderer {
     badge: IDWriteTextFormat,
     folder_glyph: IDWriteTextFormat,
     chevron: IDWriteTextFormat,
+    _thread: ThreadBound,
 }
 
 struct FormatSpec {
@@ -307,7 +330,12 @@ impl Renderer {
                 ellipsis: true,
                 ..spec(&ui, LABEL_SIZE, DWRITE_FONT_WEIGHT_NORMAL)
             })?;
-            let empty = make(spec(&ui, LABEL_SIZE, DWRITE_FONT_WEIGHT_NORMAL))?;
+            // The empty text wraps and ends in an ellipsis inside the list.
+            let empty = make(FormatSpec {
+                wrapping: DWRITE_WORD_WRAPPING_WRAP,
+                ellipsis: true,
+                ..spec(&ui, LABEL_SIZE, DWRITE_FONT_WEIGHT_NORMAL)
+            })?;
             let badge = make(spec(&ui, BADGE_TEXT_SIZE, DWRITE_FONT_WEIGHT_BOLD))?;
             let folder_glyph = make(spec(&icons, FOLDER_GLYPH_SIZE, DWRITE_FONT_WEIGHT_NORMAL))?;
             let chevron = make(spec(&icons, CHEVRON_SIZE, DWRITE_FONT_WEIGHT_NORMAL))?;
@@ -322,6 +350,7 @@ impl Renderer {
                 badge,
                 folder_glyph,
                 chevron,
+                _thread: PhantomData,
             })
         }
     }
@@ -356,6 +385,9 @@ impl Renderer {
 
     /// Draws `view` into `s`. Icons come from `icons` (bitmaps already made for this surface)
     /// or else from `icon_source`; an icon that isn't there yet draws nothing.
+    ///
+    /// Any `Err` (including Direct2D's `D2DERR_RECREATE_TARGET`) means the surface can't be
+    /// trusted: drop the `Surface` and the `Icons` and make new ones before drawing again.
     pub fn draw(
         &self,
         s: &mut Surface,
@@ -367,11 +399,13 @@ impl Renderer {
             return Ok(()); // a zero-size surface
         };
         icons.bind(s.id);
-        let mut used: Vec<(String, u32)> = Vec::new();
+        let mut used: HashSet<(String, u32)> = HashSet::new();
         let result = unsafe {
             target.BeginDraw();
             let drawn = self.draw_nook(s, &target, &brush, view, icons, icon_source, &mut used);
             let ended = target.EndDraw(None, None).map_err(io_err);
+            // The DIB is read straight from memory: make sure GDI has finished with it.
+            GdiFlush();
             drawn.and(ended)
         };
         // Keep the bitmaps of the icons on show; the rest are made again if they come back.
@@ -388,7 +422,7 @@ impl Renderer {
         view: &NookView,
         icons: &mut Icons,
         icon_source: IconSource,
-        used: &mut Vec<(String, u32)>,
+        used: &mut HashSet<(String, u32)>,
     ) -> io::Result<()> {
         let theme = if view.dark() { &DARK } else { &LIGHT };
         let nook = view.nook();
@@ -397,6 +431,7 @@ impl Renderer {
             brush.SetOpacity(opacity);
         };
         let (w, h) = (view.width() as f32, view.height() as f32);
+        let mut failed = Ok(());
         unsafe {
             t.Clear(Some(&color(argb(0))));
             let drawable = w > 0.0 && h > 0.0; // false for NaN too
@@ -439,7 +474,8 @@ impl Renderer {
             let viewport = d2d(view.viewport());
             if viewport.right > viewport.left && viewport.bottom > viewport.top {
                 t.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED);
-                self.draw_items(s, t, brush, view, theme, icons, icon_source, used)?;
+                // An error doesn't leave early: the clips are popped and the frame ended first.
+                failed = self.draw_items(s, t, brush, view, theme, icons, icon_source, used);
                 t.PopAxisAlignedClip();
             }
             if let Some(text) = view.empty_text()
@@ -504,7 +540,7 @@ impl Renderer {
             );
             t.PopAxisAlignedClip();
         }
-        Ok(())
+        failed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -517,12 +553,13 @@ impl Renderer {
         theme: &Theme,
         icons: &mut Icons,
         icon_source: IconSource,
-        used: &mut Vec<(String, u32)>,
+        used: &mut HashSet<(String, u32)>,
     ) -> io::Result<()> {
         let paint = |c: Argb, opacity: f32| unsafe {
             brush.SetColor(&color(c));
             brush.SetOpacity(opacity);
         };
+        let mut failed = Ok(());
         let viewport = d2d(view.viewport());
         let scale = s.dpi as f32 / 96.0;
         let icon_px = (view.metrics().icon_pixels as f32 * scale).round().max(1.0) as u32;
@@ -577,7 +614,7 @@ impl Renderer {
                         }),
                 };
                 if let Some(bitmap) = bitmap {
-                    used.push(key);
+                    used.insert(key);
                     let r = view.icon_rect(i);
                     let size = bitmap.GetPixelSize();
                     let box_px = icon_px as f32;
@@ -619,15 +656,19 @@ impl Renderer {
 
                 paint(theme.text, 1.0);
                 let label = d2d(view.label_rect(i));
-                let layout = self
-                    .dwrite
-                    .CreateTextLayout(
-                        &wide(&item.info.name),
-                        &self.label,
-                        label.right - label.left,
-                        label.bottom - label.top,
-                    )
-                    .map_err(io_err)?;
+                let layout = match self.dwrite.CreateTextLayout(
+                    &wide(&item.info.name),
+                    &self.label,
+                    label.right - label.left,
+                    label.bottom - label.top,
+                ) {
+                    Ok(layout) => layout,
+                    Err(e) => {
+                        // Keep drawing; the caller pops the clips and ends the frame.
+                        failed = Err(io_err(e));
+                        continue;
+                    }
+                };
                 t.DrawTextLayout(
                     Vector2 {
                         x: label.left,
@@ -639,7 +680,7 @@ impl Renderer {
                 );
             }
         }
-        Ok(())
+        failed
     }
 
     unsafe fn text(
@@ -891,6 +932,7 @@ impl Surface {
 pub struct Icons {
     surface: u64,
     bitmaps: HashMap<(String, u32), ID2D1Bitmap>,
+    _thread: ThreadBound,
 }
 
 impl Icons {

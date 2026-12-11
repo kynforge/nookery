@@ -92,8 +92,30 @@ fn no_icons(_: &str, _: u32) -> Option<Arc<IconPixels>> {
 /// Draws `v` at `dpi` with no icons.
 fn draw(r: &Renderer, v: &NookView, dpi: u32) -> Surface {
     let mut s = surface(r, v, dpi);
-    r.draw(&mut s, v, &mut Icons::new(), &no_icons).unwrap();
+    paint(r, &mut s, v, &mut Icons::new(), &no_icons);
     s
+}
+
+/// Draws, and checks the result is valid premultiplied BGRA.
+fn paint(
+    r: &Renderer,
+    s: &mut Surface,
+    v: &NookView,
+    icons: &mut Icons,
+    source: &dyn Fn(&str, u32) -> Option<Arc<IconPixels>>,
+) {
+    r.draw(s, v, icons, source).unwrap();
+    assert_premultiplied(s);
+}
+
+/// No colour channel is above its pixel's alpha.
+fn assert_premultiplied(s: &Surface) {
+    for (i, p) in s.pixels().as_chunks::<4>().0.iter().enumerate() {
+        assert!(
+            p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3],
+            "pixel {i} BGRA {p:?} is not premultiplied"
+        );
+    }
 }
 
 /// The pixel (B, G, R, A) under a DIP point.
@@ -348,7 +370,7 @@ fn icons_come_from_the_source_at_the_monitor_s_pixels_and_missing_ones_draw_noth
             asked.borrow_mut().push((p.to_owned(), px));
             (p == path(0)).then(|| solid(px, red))
         };
-        r.draw(&mut s, &v, &mut icons, &source).unwrap();
+        paint(&r, &mut s, &v, &mut icons, &source);
         let want_px = 48 * dpi / 96;
         assert_eq!(
             *asked.borrow(),
@@ -376,13 +398,13 @@ fn icons_come_from_the_source_at_the_monitor_s_pixels_and_missing_ones_draw_noth
 
         // The bitmap is kept: the next draw doesn't ask for icon 0 again.
         asked.borrow_mut().clear();
-        r.draw(&mut s, &v, &mut icons, &source).unwrap();
+        paint(&r, &mut s, &v, &mut icons, &source);
         assert_eq!(*asked.borrow(), vec![(path(1), want_px)]);
 
         // A new surface starts again.
         let mut s2 = surface(&r, &v, dpi);
         asked.borrow_mut().clear();
-        r.draw(&mut s2, &v, &mut icons, &source).unwrap();
+        paint(&r, &mut s2, &v, &mut icons, &source);
         assert_eq!(asked.borrow().len(), 2);
 
         // Malformed pixels are treated as missing.
@@ -394,7 +416,7 @@ fn icons_come_from_the_source_at_the_monitor_s_pixels_and_missing_ones_draw_noth
             }))
         };
         let mut s3 = surface(&r, &v, dpi);
-        r.draw(&mut s3, &v, &mut Icons::new(), &short).unwrap();
+        paint(&r, &mut s3, &v, &mut Icons::new(), &short);
     }
 }
 
@@ -417,7 +439,7 @@ fn empty_nooks_show_their_text_and_rolled_up_nooks_only_the_title() {
         let mut v = NookView::new(&n, items(2, &[]), true, W, H);
         let mut s = surface(&r, &v, dpi); // the full height, as during the roll
         v.set_size(W, 34.0);
-        r.draw(&mut s, &v, &mut Icons::new(), &no_icons).unwrap();
+        paint(&r, &mut s, &v, &mut Icons::new(), &no_icons);
         assert_ne!(px(&s, W / 2.0, 20.0)[3], 0, "title shows at {dpi} DPI");
         assert_eq!(
             px(&s, W / 2.0, 40.0),
@@ -456,7 +478,7 @@ fn tiny_and_empty_surfaces_draw_without_error() {
     let v = view(NookTint::None, true, 2, &[1]);
     for (w, h) in [(0, 0), (1, 1), (0, 10), (10, 0), (1, 300)] {
         let mut s = r.surface(w, h, 144).unwrap();
-        r.draw(&mut s, &v, &mut Icons::new(), &no_icons).unwrap();
+        paint(&r, &mut s, &v, &mut Icons::new(), &no_icons);
         assert_eq!(s.pixels().len(), (w * h * 4) as usize);
         assert!(!s.hdc().is_null());
     }
@@ -464,8 +486,168 @@ fn tiny_and_empty_surfaces_draw_without_error() {
     let mut zero = view(NookTint::None, true, 2, &[]);
     zero.set_size(0.0, 0.0);
     let mut s = r.surface(100, 100, 96).unwrap();
-    r.draw(&mut s, &zero, &mut Icons::new(), &no_icons).unwrap();
+    paint(&r, &mut s, &zero, &mut Icons::new(), &no_icons);
     assert!(s.pixels().iter().all(|b| *b == 0));
+}
+
+#[test]
+fn a_hovered_item_has_the_hover_fill() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        for (tint, dark) in THEMES {
+            let mut v = view(tint, dark, 2, &[]);
+            v.set_hover(Some(0));
+            let s = draw(&r, &v, dpi);
+            let case = format!("{tint:?}, dark {dark}, {dpi} DPI");
+            let body = premul(tints::body(tint, dark));
+            let hover = if dark { 0x0FFF_FFFF } else { 0x0900_0000u32 };
+            let hover = Argb {
+                a: (hover >> 24) as u8,
+                r: (hover >> 16) as u8,
+                g: (hover >> 8) as u8,
+                b: hover as u8,
+            };
+            let at = |i: usize| {
+                let it = v.item_rect(i);
+                px(&s, it.x + 4.0, it.y + it.height / 2.0)
+            };
+            assert_near(
+                at(0),
+                over(premul(hover), body),
+                1.5,
+                &format!("hovered, {case}"),
+            );
+            assert!(distance(at(0), body) >= 3.0, "hover shows, {case}");
+            assert_near(at(1), body, 2.0, &format!("not hovered, {case}"));
+        }
+    }
+}
+
+#[test]
+fn the_focus_ring_shows_only_while_asked_to() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        for (tint, dark) in THEMES {
+            let mut v = view(tint, dark, 2, &[]);
+            // Ctrl+click twice: item 0 has the focus and isn't selected.
+            v.click(Some(0), true, false);
+            v.click(Some(0), true, false);
+            assert_eq!((v.focused(), v.is_selected(0)), (Some(0), false));
+            let case = format!("{tint:?}, dark {dark}, {dpi} DPI");
+            let body = premul(tints::body(tint, dark));
+            let it = v.item_rect(0);
+            let (x, y) = (it.x + 1.0, it.y + it.height / 2.0);
+
+            let off = draw(&r, &v, dpi);
+            assert_near(px(&off, x, y), body, 2.0, &format!("no ring, {case}"));
+
+            let mut on = surface(&r, &v, dpi);
+            on.set_focus_visible(true);
+            paint(&r, &mut on, &v, &mut Icons::new(), &no_icons);
+            assert!(distance(px(&on, x, y), body) > 50.0, "ring, {case}");
+        }
+    }
+}
+
+#[test]
+fn the_chevron_points_down_when_rolled_up_and_up_when_open() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        let open = view(NookTint::None, true, 2, &[]);
+        let mut n = nook(NookKind::Group, NookTint::None, 2);
+        n.rolled_up = true;
+        let rolled = NookView::new(&n, items(2, &[]), true, W, H);
+        let title = over(
+            premul(tints::title(NookTint::None, true)),
+            premul(tints::body(NookTint::None, true)),
+        );
+        let a = pixels_in(&draw(&r, &open, dpi), open.chevron_rect());
+        let b = pixels_in(&draw(&r, &rolled, dpi), rolled.chevron_rect());
+        for (name, p) in [("open", &a), ("rolled up", &b)] {
+            let ink = p.iter().filter(|p| distance(**p, title) > 30.0).count();
+            assert!(ink > 4, "chevron drawn {name} at {dpi} DPI ({ink})");
+        }
+        assert_ne!(a, b, "the two chevrons differ at {dpi} DPI");
+    }
+}
+
+#[test]
+fn a_long_label_stops_after_two_lines() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        let n = nook(NookKind::Group, NookTint::None, 1);
+        let mut it = items(1, &[]);
+        it[0].info.name = "A very long file name that goes on and on and on.txt".into();
+        let v = NookView::new(&n, it, true, W, H);
+        let s = draw(&r, &v, dpi);
+        let body = premul(tints::body(NookTint::None, true));
+        let label = v.label_rect(0);
+        let text = pixels_in(&s, label)
+            .into_iter()
+            .filter(|p| distance(*p, body) > 30.0)
+            .count();
+        assert!(text > 40, "two lines of text at {dpi} DPI");
+        let below = Rect {
+            x: label.x,
+            y: label.y + label.height + 0.7,
+            width: label.width,
+            height: 20.0,
+        };
+        let stray = pixels_in(&s, below)
+            .into_iter()
+            .filter(|p| distance(*p, body) > 2.0)
+            .count();
+        assert_eq!(stray, 0, "nothing past two lines at {dpi} DPI");
+    }
+}
+
+#[test]
+fn a_view_with_no_real_size_draws_safely() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for (w, h) in [
+        (f64::NAN, f64::NAN),
+        (f64::NAN, 100.0),
+        (100.0, f64::INFINITY),
+        (-5.0, 10.0),
+    ] {
+        let mut v = view(NookTint::None, true, 2, &[1]);
+        v.set_size(w, h);
+        let mut s = r.surface(200, 200, 96).unwrap();
+        paint(&r, &mut s, &v, &mut Icons::new(), &no_icons);
+        if w.is_nan() || h.is_nan() || w <= 0.0 {
+            assert!(s.pixels().iter().all(|b| *b == 0), "{w} x {h}");
+        }
+    }
+}
+
+#[test]
+fn one_icons_cache_follows_a_dpi_change() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let v = view(NookTint::None, true, 1, &[]);
+    let red = [0, 0, 255, 255];
+    let asked = std::cell::RefCell::new(Vec::new());
+    let source = |_: &str, px: u32| {
+        asked.borrow_mut().push(px);
+        Some(solid(px, red))
+    };
+    let mut icons = Icons::new();
+    let mut s = surface(&r, &v, 96);
+    paint(&r, &mut s, &v, &mut icons, &source);
+    s = surface(&r, &v, 144);
+    paint(&r, &mut s, &v, &mut icons, &source);
+    assert_eq!(*asked.borrow(), vec![48, 72]);
+    assert_eq!(icons.len(), 1);
+    let ir = v.icon_rect(0);
+    assert!(
+        pixels_in(&s, ir).iter().all(|p| *p == red),
+        "72 px icon fills its square"
+    );
 }
 
 fn gdi_objects() -> u32 {
@@ -512,6 +694,10 @@ fn drawing_a_thousand_times_leaks_nothing() {
             icons.forget(&path(k % 12));
         }
         r.draw(s, &v, icons, &source).unwrap();
+        // Checking every pixel of 2,000 frames is slow in a debug build; every 100th will do.
+        if k.is_multiple_of(100) {
+            assert_premultiplied(s);
+        }
     };
     // Warm up over one whole cycle; the heap settles to a level that wobbles by about a
     // megabyte, so "flat" is measured from the warm-up's peak.
@@ -544,7 +730,7 @@ fn making_surfaces_again_and_again_leaks_nothing() {
     let mut icons = Icons::new();
     let mut cycle = |k: usize| {
         let mut s = surface(&r, &v, if k.is_multiple_of(2) { 144 } else { 96 });
-        r.draw(&mut s, &v, &mut icons, &source).unwrap();
+        paint(&r, &mut s, &v, &mut icons, &source);
     };
     let mut private = 0;
     for k in 0..100 {
@@ -596,7 +782,7 @@ fn pictures_of_a_dark_and_a_light_nook() {
         v.set_hover(Some(4));
         r.measure_banner(&mut v).unwrap();
         let mut s = surface(&r, &v, 144);
-        r.draw(&mut s, &v, &mut Icons::new(), &source).unwrap();
+        paint(&r, &mut s, &v, &mut Icons::new(), &source);
         let file = std::path::Path::new(&dir).join(format!("nook-{name}.png"));
         std::fs::write(&file, png(&s)).unwrap();
     }
