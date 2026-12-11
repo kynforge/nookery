@@ -475,9 +475,13 @@ fn each_look_has_its_own_shape() {
     assert_eq!((minimal.edge, minimal.edge_width), (Stroke::None, 0.0));
     assert_eq!((minimal.title, minimal.title_rule), (None, None));
     assert_eq!(minimal.title_font, TitleFont::SegoeSemiBold12);
+    assert_eq!((minimal.title_opacity, minimal.chevron_opacity), (0.9, 0.5));
+    let light = |look| style(&nook(look, NookTint::None, None, 0), false);
+    assert_eq!(light(Look::Minimal).text, argb(0xFF00_0000));
+    let glass = light(Look::Glass);
     assert_eq!(
-        (minimal.title_opacity, minimal.chevron_opacity),
-        (0.75, 0.35)
+        (glass.hover, glass.selected),
+        (argb(0x40FF_FFFF), argb(0x66FF_FFFF))
     );
 }
 

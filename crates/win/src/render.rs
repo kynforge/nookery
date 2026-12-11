@@ -92,6 +92,10 @@ const HALO_OFFSETS: [(f32, f32); 4] = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.
 const HALO_OPACITY: f32 = 0.5;
 const TITLE_SIZE: f32 = 13.0;
 const MONO_TITLE_SIZE: f32 = 12.5;
+const MONO_FAMILY: &str = "Cascadia Mono";
+/// A monospaced space is as wide as a letter, so a mono title's words look two spaces apart:
+/// they are drawn with a four-per-em space instead (from the font fallback if need be).
+const NARROW_SPACE: &str = "\u{2005}";
 const SMALL_TITLE_SIZE: f32 = 12.0;
 const LABEL_SIZE: f32 = 12.0;
 const LABEL_LINE: f32 = nookery_core::view::LABEL_LINE_HEIGHT as f32;
@@ -183,6 +187,8 @@ pub struct Renderer {
     dwrite: IDWriteFactory,
     title: IDWriteTextFormat,
     title_mono: IDWriteTextFormat,
+    /// The family `title_mono` uses: Cascadia Mono, or Segoe UI where it isn't installed.
+    mono_family: String,
     title_small: IDWriteTextFormat,
     label: IDWriteTextFormat,
     banner: IDWriteTextFormat,
@@ -208,6 +214,13 @@ struct FormatSpec {
 
 impl Renderer {
     pub fn new() -> io::Result<Renderer> {
+        Renderer::with_mono_family(MONO_FAMILY)
+    }
+
+    /// As [`new`](Self::new), with `family` in place of Cascadia Mono for the monospaced
+    /// title, so tests can check the fallback (development use only).
+    #[doc(hidden)]
+    pub fn with_mono_family(family: &str) -> io::Result<Renderer> {
         unsafe {
             let factory: ID2D1Factory =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(io_err)?;
@@ -223,11 +236,12 @@ impl Renderer {
             let ui = HSTRING::from("Segoe UI");
             let icons = HSTRING::from(icon_font);
             // Neon's title: Cascadia Mono, which Windows 11 ships with Terminal; else Segoe UI.
-            let mono = if has_family(&dwrite, "Cascadia Mono") {
-                HSTRING::from("Cascadia Mono")
+            let mono_family = if has_family(&dwrite, family) {
+                family
             } else {
-                ui.clone()
+                "Segoe UI"
             };
+            let mono = HSTRING::from(mono_family);
             let make = |spec: FormatSpec| -> io::Result<IDWriteTextFormat> {
                 let f = dwrite
                     .CreateTextFormat(
@@ -338,6 +352,7 @@ impl Renderer {
                 title,
                 title_mono,
                 title_small,
+                mono_family: mono_family.to_owned(),
                 label,
                 banner,
                 button,
@@ -350,6 +365,11 @@ impl Renderer {
                 _thread: PhantomData,
             })
         }
+    }
+
+    /// The family Neon's monospaced title is drawn in.
+    pub fn mono_family(&self) -> &str {
+        &self.mono_family
     }
 
     /// A surface of `width_px` x `height_px` physical pixels at `dpi`. Make a new one when the
@@ -439,9 +459,9 @@ impl Renderer {
     ) -> io::Result<()> {
         let t = p.target;
         let nook = view.nook();
-        // The banner's and notices' words keep Fluent's colour in every look.
-        let fluent_text =
-            appearance::style_for(Look::Fluent, NookTint::None, None, 0, view.dark()).text;
+        // The banner and notices keep Fluent's colours and buttons in every look.
+        let fluent = appearance::style_for(Look::Fluent, NookTint::None, None, 0, view.dark());
+        let fluent_text = fluent.text;
         let (w, h) = (view.width() as f32, view.height() as f32);
         let mut failed = Ok(());
         unsafe {
@@ -478,6 +498,16 @@ impl Renderer {
                 TitleFont::SegoeSemiBold12 => &self.title_small,
             };
             let title_text = d2d(view.title_text_rect());
+            let narrowed;
+            let words: &str = if style.title_font == TitleFont::MonoSemiBold12_5
+                && self.mono_family == MONO_FAMILY
+                && nook.title.contains(' ')
+            {
+                narrowed = nook.title.replace(' ', NARROW_SPACE);
+                &narrowed
+            } else {
+                &nook.title
+            };
             if let Some(halo) = style.text_halo {
                 let b = p.solid(halo, HALO_OPACITY);
                 for (dx, dy) in HALO_OFFSETS {
@@ -487,11 +517,11 @@ impl Renderer {
                         title_text.right + dx,
                         title_text.bottom + dy,
                     );
-                    self.text(t, &nook.title, format, r, &b);
+                    self.text(t, words, format, r, &b);
                 }
             }
             let b = p.solid(style.text, style.title_opacity);
-            self.text(t, &nook.title, format, title_text, &b);
+            self.text(t, words, format, title_text, &b);
             let b = p.solid(style.text, style.chevron_opacity);
             let chevron = view.chevron_glyph().to_string();
             self.text(t, &chevron, &self.chevron, d2d(view.chevron_rect()), &b);
@@ -557,7 +587,7 @@ impl Renderer {
                 }
                 if let Some(r) = view.banner_button_rect() {
                     let r = d2d(r);
-                    self.button(p, style, r);
+                    self.button(p, &fluent, r);
                     let label = nookery_core::view::BANNER_BUTTON_TEXT;
                     self.text(t, label, &self.button, r, &p.solid(fluent_text, 1.0));
                 }
@@ -594,7 +624,7 @@ impl Renderer {
                             );
                             tints::on_accent(view.dark())
                         } else {
-                            self.button(p, style, r);
+                            self.button(p, &fluent, r);
                             fluent_text
                         };
                         self.clipped_text(t, label, &self.button, r, &p.solid(ink, 1.0));
@@ -625,14 +655,15 @@ impl Renderer {
         failed
     }
 
-    /// A Fluent button's fill and border (the banner's, and a notice's plain ones).
-    unsafe fn button(&self, p: &Paint, style: &NookStyle, r: D2D_RECT_F) {
+    /// A Fluent button's fill and border (the banner's, and a notice's plain ones): `fluent`
+    /// is the Fluent look's style.
+    unsafe fn button(&self, p: &Paint, fluent: &NookStyle, r: D2D_RECT_F) {
         unsafe {
             p.target
-                .FillRoundedRectangle(&rounded(r, BUTTON_RADIUS), &p.solid(style.button, 1.0));
+                .FillRoundedRectangle(&rounded(r, BUTTON_RADIUS), &p.solid(fluent.button, 1.0));
             p.target.DrawRoundedRectangle(
                 &rounded(inset(r, 0.5), BUTTON_RADIUS - 0.5),
-                &p.solid(style.button_border, 1.0),
+                &p.solid(fluent.button_border, 1.0),
                 1.0,
                 None,
             );
@@ -1120,6 +1151,12 @@ impl Surface {
         let len = self.width as usize * self.height as usize * 4;
         // SAFETY: the DIB section holds at least `len` bytes and lives as long as `self`.
         unsafe { std::slice::from_raw_parts(self.dib.bits, len) }
+    }
+
+    /// How many gradient brushes the surface holds (only those its last draw used).
+    #[doc(hidden)]
+    pub fn gradients_held(&self) -> usize {
+        self.gradients.borrow().len()
     }
 
     /// The memory DC with the DIB selected, for `UpdateLayeredWindow`.

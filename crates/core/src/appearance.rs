@@ -276,8 +276,8 @@ pub fn style_for(
                     bottom: argb(0x2600_0000),
                 }
             },
-            hover: pick(0x14FF_FFFF, 0x66FF_FFFF),
-            selected: pick(0x24FF_FFFF, 0x99FF_FFFF),
+            hover: pick(0x14FF_FFFF, 0x40FF_FFFF),
+            selected: pick(0x24FF_FFFF, 0x66FF_FFFF),
             selected_border: None,
             accent: AccentMode::Blur,
             ..fluent
@@ -329,8 +329,10 @@ pub fn style_for(
             title: None,
             edge: Stroke::None,
             edge_width: 0.0,
-            title_opacity: 0.75,
-            chevron_opacity: 0.35,
+            title_opacity: 0.9,
+            chevron_opacity: 0.5,
+            // Light: the clear panel washes Fluent's #E4000000 out; full black reads firmer.
+            text: pick(0xFFFF_FFFF, 0xFF00_0000),
             title_font: TitleFont::SegoeSemiBold12,
             hover: pick(0x0FFF_FFFF, 0x0D00_0000),
             selected: pick(0x1AFF_FFFF, 0x1400_0000),

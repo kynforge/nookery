@@ -1095,8 +1095,8 @@ fn reference_scenes(r: &Renderer, n: &Nook, dark: bool, dpi: u32) -> [Surface; 2
 }
 
 /// Fingerprints of the Fluent nook as drawn before looks existed (taken from `bca22c5` on the
-/// development PC: they depend on its fonts). By (tint, dark, DPI), then the plain scene and
-/// the notice.
+/// development PC: they depend on its fonts, so the test is ignored elsewhere). By (tint,
+/// dark, DPI), then the plain scene and the notice.
 const FLUENT_REFERENCE: &[(NookTint, bool, u32, [u64; 2])] = &[
     (
         NookTint::None,
@@ -1149,7 +1149,8 @@ const FLUENT_REFERENCE: &[(NookTint, bool, u32, [u64; 2])] = &[
 ];
 
 #[test]
-fn fluent_at_defaults_draws_exactly_as_before() {
+#[ignore = "the development PC's fonts only: run with --ignored there"]
+fn fluent_at_defaults_draws_exactly_as_before_words_and_all() {
     let _g = serial();
     let r = Renderer::new().unwrap();
     let mut got = Vec::new();
@@ -1564,4 +1565,256 @@ fn pictures_of_the_looks() {
         }
     }
     std::fs::write(dir.join("looks-sheet.png"), png_rgba(w, h, &rgba)).unwrap();
+}
+
+/// Items with no names, so nothing in them is text.
+fn blank_items(n: usize) -> Vec<ViewItem> {
+    items(n, &[])
+        .into_iter()
+        .map(|mut i| {
+            i.info.name = String::new();
+            i
+        })
+        .collect()
+}
+
+/// A nook with no words: no title, nameless items with icons, a selection, a hover and a
+/// scrollbar. The chevron (a glyph) is masked out of its fingerprint, so it depends on no font.
+fn wordless_scene(r: &Renderer, tint: NookTint, dark: bool, dpi: u32) -> (Surface, Rect) {
+    let n = Nook {
+        title: String::new(),
+        ..nook(NookKind::Group, tint, 40)
+    };
+    let mut v = NookView::new(&n, blank_items(40), dark, 380.0, 330.0);
+    v.set_size(380.0, 330.0);
+    v.click(Some(1), false, false);
+    v.set_hover(Some(4));
+    let mut s = surface(r, &v, dpi);
+    paint(r, &mut s, &v, &mut Icons::new(), &icon_colours);
+    (s, v.chevron_rect())
+}
+
+/// FNV-1a over a surface's pixels, those inside `mask` (DIPs, widened a pixel) left out.
+fn masked_fingerprint(s: &Surface, mask: Rect) -> u64 {
+    let scale = f64::from(s.dpi()) / 96.0;
+    let (x0, y0) = (
+        (mask.x * scale).floor() - 1.0,
+        (mask.y * scale).floor() - 1.0,
+    );
+    let (x1, y1) = (
+        ((mask.x + mask.width) * scale).ceil() + 1.0,
+        ((mask.y + mask.height) * scale).ceil() + 1.0,
+    );
+    let w = s.width() as usize;
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for (i, p) in s.pixels().chunks(4).enumerate() {
+        let (x, y) = ((i % w) as f64, (i / w) as f64);
+        if x >= x0 && x < x1 && y >= y0 && y < y1 {
+            continue;
+        }
+        for &b in p {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+    h
+}
+
+/// [`wordless_scene`]'s masked fingerprints, drawn by `bca22c5` (before looks existed). They
+/// hold no text, so no font: only Direct2D's software rasterizer.
+const WORDLESS_REFERENCE: &[(NookTint, bool, u32, u64)] = &[
+    (NookTint::None, true, 96, 0xA13577540BCBA295),
+    (NookTint::None, false, 96, 0xC54520CBCC966BED),
+    (NookTint::Blue, true, 96, 0x706B29DCC99437FF),
+    (NookTint::Rose, false, 96, 0xAAECF1D8C5B7C268),
+    (NookTint::None, true, 144, 0x036AE7D6CCB4AAAF),
+    (NookTint::None, false, 144, 0xC8A64C0BF69E1538),
+    (NookTint::Blue, true, 144, 0x0E4C9C6660C3C2A0),
+    (NookTint::Rose, false, 144, 0x6DA7F2386F70CD92),
+];
+
+#[test]
+fn fluent_at_defaults_draws_exactly_as_before() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let mut got = Vec::new();
+    for dpi in DPIS {
+        for (tint, dark) in THEMES {
+            let (s, mask) = wordless_scene(&r, tint, dark, dpi);
+            got.push((tint, dark, dpi, masked_fingerprint(&s, mask)));
+        }
+    }
+    assert_eq!(got, WORDLESS_REFERENCE);
+}
+
+/// How far `p` is from the line of blends between `bg` and `fg` (premultiplied), and where on
+/// it (0 at `bg`, 1 at `fg`) it lies nearest.
+fn off_blend(p: [u8; 4], bg: [f64; 4], fg: [f64; 4]) -> (f64, f64) {
+    let d: Vec<f64> = (0..4).map(|i| fg[i] - bg[i]).collect();
+    let len: f64 = d.iter().map(|v| v * v).sum();
+    let t = ((0..4)
+        .map(|i| (f64::from(p[i]) - bg[i]) * d[i])
+        .sum::<f64>()
+        / len)
+        .clamp(0.0, 1.0);
+    let off = (0..4)
+        .map(|i| (f64::from(p[i]) - (bg[i] + d[i] * t)).abs())
+        .fold(0.0, f64::max);
+    (off, t)
+}
+
+#[test]
+fn fluent_at_defaults_draws_its_words_in_fluents_colours() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        for (tint, dark) in THEMES {
+            let n = nook(NookKind::Group, tint, 8);
+            let mut v = NookView::new(&n, items(8, &[]), dark, 380.0, 330.0);
+            v.set_size(380.0, 330.0);
+            let s = draw(&r, &v, dpi);
+            let body = premul(tints::body(tint, dark));
+            let ink = appearance::style(&n, dark).text;
+            let strip = over(premul(tints::title(tint, dark)), body);
+            let case = format!("{tint:?}, dark {dark}, {dpi} DPI");
+            for (what, area, bg) in [
+                ("title", v.title_text_rect(), strip),
+                ("label 0", v.label_rect(0), body),
+                ("label 3", v.label_rect(3), body),
+            ] {
+                let fg = over(premul(ink), bg);
+                let mut deepest: f64 = 0.0;
+                for p in pixels_in(&s, area) {
+                    let (off, t) = off_blend(p, bg, fg);
+                    assert!(off <= 3.0, "{what}: {p:?} is no blend of the text, {case}");
+                    deepest = deepest.max(t);
+                }
+                assert!(deepest > 0.7, "{what} drawn ({deepest}), {case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cycling_looks_and_gradients_leaks_nothing() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let source = |_: &str, px: u32| Some(solid(px, [0, 128, 0, 255]));
+    let colours = [
+        None,
+        Some(Gradient::Aurora),
+        Some(Gradient::Cyber),
+        Some(Gradient::Matrix),
+    ];
+    let looks = [Look::Fluent, Look::Neon, Look::Glass, Look::Minimal];
+    let view_for = |k: usize| {
+        let n = styled(
+            looks[k % looks.len()],
+            NookTint::Blue,
+            colours[(k / looks.len()) % colours.len()],
+            ((k % 3) * 45) as u8,
+            12,
+        );
+        let mut v = NookView::new(&n, items(12, &[3]), k.is_multiple_of(2), W, H);
+        v.set_hover(Some(k % 12));
+        r.measure_banner(&mut v).unwrap();
+        v
+    };
+    let mut icons = Icons::new();
+    let mut s = surface(&r, &view_for(0), 144);
+    let round = |k: usize, s: &mut Surface, icons: &mut Icons| {
+        // Now and then a fresh surface, as an idle nook makes one for each draw.
+        if k.is_multiple_of(7) {
+            *s = surface(&r, &view_for(k), 144);
+        }
+        r.draw(s, &view_for(k), icons, &source).unwrap();
+        assert!(
+            s.gradients_held() <= 4,
+            "gradients kept: {}",
+            s.gradients_held()
+        );
+        if k.is_multiple_of(100) {
+            assert_premultiplied(s);
+        }
+    };
+    let mut private = 0;
+    for k in 0..1000 {
+        round(k, &mut s, &mut icons);
+        if k % 50 == 49 {
+            private = private.max(private_bytes());
+        }
+    }
+    let gdi = gdi_objects();
+    for k in 0..1000 {
+        round(k, &mut s, &mut icons);
+    }
+    let (gdi_after, private_after) = (gdi_objects(), private_bytes());
+    assert_eq!(gdi_after, gdi, "GDI objects");
+    assert!(
+        private_after <= private + 1024 * 1024,
+        "private bytes grew from {private} to {private_after}"
+    );
+}
+
+#[test]
+fn neons_title_falls_back_to_segoe_without_cascadia() {
+    let _g = serial();
+    let missing = Renderer::with_mono_family("No Such Family Nookery").unwrap();
+    assert_eq!(missing.mono_family(), "Segoe UI");
+    let n = Nook {
+        title: "Two words".into(),
+        ..styled(Look::Neon, NookTint::None, None, 0, 2)
+    };
+    let v = NookView::new(&n, items(2, &[]), true, W, H);
+    let s = draw(&missing, &v, 96);
+    let Some(Fill::Solid(strip)) = style_of(&v).title else {
+        panic!("Neon's title strip");
+    };
+    let Fill::Solid(body) = style_of(&v).body else {
+        panic!("Neon's body");
+    };
+    let bg = over(premul(strip), premul(body));
+    let words = pixels_in(&s, v.title_text_rect())
+        .into_iter()
+        .filter(|p| distance(*p, bg) > 60.0)
+        .count();
+    assert!(words > 30, "the title is drawn ({words})");
+    let r = Renderer::new().unwrap();
+    assert_eq!(
+        r.mono_family(),
+        "Cascadia Mono",
+        "this PC has Cascadia Mono"
+    );
+}
+
+/// With `--ignored` in a release build: how long a draw takes, at the 95th percentile, for a
+/// busy Fluent nook and for a haloed Minimal one at 50% (each 36 items, 144 DPI).
+#[test]
+#[ignore = "a timing, not a check: run by hand in release"]
+fn draw_times() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let source = |p: &str, px: u32| icon_colours(p, px);
+    for (name, look, t) in [
+        ("Fluent", Look::Fluent, 0),
+        ("Minimal 50%", Look::Minimal, 50),
+    ] {
+        let n = styled(look, NookTint::None, None, t, 36);
+        let mut v = NookView::new(&n, items(36, &[]), true, 380.0, 520.0);
+        v.set_size(380.0, 520.0);
+        assert_eq!(style_of(&v).text_halo.is_some(), look == Look::Minimal);
+        let mut s = surface(&r, &v, 144);
+        let mut icons = Icons::new();
+        let mut times = Vec::new();
+        for k in 0..400 {
+            v.set_hover(Some(k % 36));
+            let at = std::time::Instant::now();
+            r.draw(&mut s, &v, &mut icons, &source).unwrap();
+            if k >= 50 {
+                times.push(at.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        let p = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+        println!("{name}: p50 {:.2} ms, p95 {:.2} ms", p(0.5), p(0.95));
+    }
 }

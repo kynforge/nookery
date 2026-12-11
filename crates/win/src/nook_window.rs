@@ -87,6 +87,7 @@ use std::sync::Arc;
 use std::sync::Once;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE;
 use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -332,6 +333,8 @@ pub struct Probe {
     pub drag_over: bool,
     /// The blur DWM was last given for the nook's look.
     pub accent: AccentMode,
+    /// DWM's corner, as last given.
+    pub corner: DWM_WINDOW_CORNER_PREFERENCE,
     /// How many times the glass was applied.
     pub glass_applied: u64,
 }
@@ -452,8 +455,9 @@ impl NookWindow {
         }
 
         // 0.1.4's order: glass, then the desktop layer.
-        let accent = appearance::style(nook, dark).accent;
-        desktop_layer::apply_glass(hwnd, dark, GLASS_TINT, accent, false);
+        let style = appearance::style(nook, dark);
+        let (accent, corner) = (style.accent, desktop_layer::corner_for(style.radius));
+        desktop_layer::apply_glass(hwnd, dark, GLASS_TINT, accent, corner, false);
         if floating {
             unsafe {
                 SetWindowPos(
@@ -528,6 +532,7 @@ impl NookWindow {
             pointer_for_tests: None,
             draws: 0,
             accent,
+            corner,
             glass_applied: 1,
         }));
         state.borrow_mut().me = Rc::downgrade(&state);
@@ -565,9 +570,11 @@ impl NookWindow {
     pub fn update(&mut self, nook: &Nook, items: Vec<ViewItem>) {
         self.with(|s| {
             s.view.update(nook, items);
-            let accent = appearance::style(nook, s.view.dark()).accent;
-            if accent != s.accent {
-                s.accent = accent;
+            let style = appearance::style(nook, s.view.dark());
+            let corner = desktop_layer::corner_for(style.radius);
+            if style.accent != s.accent || corner != s.corner {
+                s.accent = style.accent;
+                s.corner = corner;
                 s.apply_glass();
             }
             s.id = nook.id.clone();
@@ -699,6 +706,7 @@ impl NookWindow {
             }),
             drag_over: s.drag.is_some(),
             accent: s.accent,
+            corner: s.corner,
             glass_applied: s.glass_applied,
         }
     }
@@ -1005,6 +1013,8 @@ struct State {
     draws: u64,
     /// The blur DWM was last given for the nook's look.
     accent: AccentMode,
+    /// DWM's corner for the look's radius.
+    corner: DWM_WINDOW_CORNER_PREFERENCE,
     /// How many times the glass was applied (for tests).
     glass_applied: u64,
 }
@@ -1013,7 +1023,14 @@ impl State {
     /// The look's blur, or the plain blur while the window is being moved or sized.
     fn apply_glass(&mut self) {
         let moving = self.in_size_move && self.moved;
-        desktop_layer::apply_glass(self.hwnd, self.view.dark(), GLASS_TINT, self.accent, moving);
+        desktop_layer::apply_glass(
+            self.hwnd,
+            self.view.dark(),
+            GLASS_TINT,
+            self.accent,
+            self.corner,
+            moving,
+        );
         self.glass_applied += 1;
     }
 

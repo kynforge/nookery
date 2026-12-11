@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWCP_ROUND, DWMWCP_ROUNDSMALL};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
@@ -464,14 +465,16 @@ fn changing_to_or_from_glass_applies_the_accent_mode_again() {
     assert_eq!(p.accent, AccentMode::Acrylic);
     let applied = p.glass_applied;
 
-    // Between looks that blur alike, nothing is applied again.
+    // Between looks that blur alike with the same corners, nothing is applied again.
     f.window.update(
         &Nook {
-            look: Look::Neon,
+            look: Look::Minimal,
             ..nook(6, false)
         },
         items(6, false),
     );
+    assert_eq!(f.window.probe().glass_applied, applied);
+    f.window.update(&nook(6, false), items(6, false));
     assert_eq!(f.window.probe().glass_applied, applied);
 
     f.window.update(
@@ -504,6 +507,49 @@ fn changing_to_or_from_glass_applies_the_accent_mode_again() {
     // Explorer restarting applies it again.
     f.window.reattach();
     assert_eq!(f.window.probe().glass_applied, applied + 3);
+}
+
+#[test]
+fn neons_sharp_corners_take_dwms_small_corner() {
+    let mut f = window();
+    assert_eq!(f.window.probe().corner, DWMWCP_ROUND);
+    let applied = f.window.probe().glass_applied;
+    f.window.update(
+        &Nook {
+            look: Look::Neon,
+            ..nook(6, false)
+        },
+        items(6, false),
+    );
+    let p = f.window.probe();
+    assert_eq!(
+        (p.corner, p.accent),
+        (DWMWCP_ROUNDSMALL, AccentMode::Acrylic)
+    );
+    assert_eq!(p.glass_applied, applied + 1);
+    f.window.update(&nook(6, false), items(6, false));
+    let p = f.window.probe();
+    assert_eq!((p.corner, p.glass_applied), (DWMWCP_ROUND, applied + 2));
+}
+
+#[test]
+fn reattaching_applies_the_glass_again_with_the_looks_mode() {
+    let mut f = window();
+    f.window.update(
+        &Nook {
+            look: Look::Glass,
+            ..nook(6, false)
+        },
+        items(6, false),
+    );
+    let before = f.window.probe();
+    f.window.reattach();
+    let after = f.window.probe();
+    assert_eq!(after.glass_applied, before.glass_applied + 1);
+    assert_eq!(
+        (after.accent, after.corner),
+        (AccentMode::Blur, DWMWCP_ROUND)
+    );
 }
 
 #[test]

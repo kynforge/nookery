@@ -11,8 +11,9 @@ use nookery_core::appearance::AccentMode;
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -209,10 +210,30 @@ const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
 /// The tint 0.1.4 lays over the blur: almost-transparent black. The nook draws its own tint.
 pub const GLASS_TINT: u32 = 0x0100_0000;
 
+/// DWM's corner for a nook whose look rounds by `radius` DIPs: the small one (4 px) for a
+/// look sharper than 6, else the usual (8 px). DWM clips the blur to its corner, so a look
+/// rounder than it (Glass, 12) shows a sliver of blur past its corners, and one a little
+/// sharper (Minimal, 6) a sliver of unblurred wallpaper inside them.
+pub fn corner_for(radius: f32) -> DWM_WINDOW_CORNER_PREFERENCE {
+    if radius < 6.0 {
+        DWMWCP_ROUNDSMALL
+    } else {
+        DWMWCP_ROUND
+    }
+}
+
 /// Frosted glass, rounded corners and a frame that matches light or dark mode (0.1.4's
 /// `ApplyGlass`): the look's `accent`, or the plain blur while the window is `moving` (acrylic
-/// makes a dragged window trail behind the pointer). `tint` (ARGB) is laid over the blur.
-pub fn apply_glass(hwnd: HWND, dark: bool, tint: u32, accent: AccentMode, moving: bool) {
+/// makes a dragged window trail behind the pointer), with DWM's `corner` (see
+/// [`corner_for`]). `tint` (ARGB) is laid over the blur.
+pub fn apply_glass(
+    hwnd: HWND,
+    dark: bool,
+    tint: u32,
+    accent: AccentMode,
+    corner: DWM_WINDOW_CORNER_PREFERENCE,
+    moving: bool,
+) {
     let acrylic = accent == AccentMode::Acrylic && !moving;
     unsafe {
         let d = i32::from(dark);
@@ -222,7 +243,6 @@ pub fn apply_glass(hwnd: HWND, dark: bool, tint: u32, accent: AccentMode, moving
             (&raw const d).cast(),
             4,
         );
-        let corner = DWMWCP_ROUND;
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
