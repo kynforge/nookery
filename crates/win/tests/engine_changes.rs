@@ -325,7 +325,7 @@ fn an_item_renamed_on_its_way_out_stays_shown_under_its_new_name() {
     engine.show_before_leaving(&v(&a));
     let renamed = a.replace("a.txt", "renamed.txt");
     std::fs::rename(&a, &renamed).unwrap();
-    engine.on_renamed(&a, &renamed);
+    engine.on_renamed(&a, &renamed, true);
     assert_eq!(engine.layout().nooks[0].items, v(&renamed));
     assert!(journal_has(&engine, &renamed));
 
@@ -334,4 +334,24 @@ fn an_item_renamed_on_its_way_out_stays_shown_under_its_new_name() {
     engine.finish_leaving(&v(&renamed));
     engine.refresh(false);
     assert!(hidden(&renamed));
+}
+
+#[test]
+fn nookerys_own_rename_to_a_temporary_looking_name_keeps_its_place() {
+    let h = Harness::new();
+    let a = h.new_file("a.txt", None);
+    let b = h.new_file("b.txt", None);
+    let mut engine = h.started(vec![nook("n", None, &[&a, &b])]);
+    let renamed = a.replace("a.txt", "~draft.txt");
+    std::fs::rename(&a, &renamed).unwrap();
+    engine.on_renamed(&a, &renamed, true);
+    assert_eq!(
+        engine.layout().nooks[0].items,
+        vec![renamed.clone(), b.clone()]
+    );
+    assert!(journal_has(&engine, &renamed) && hidden(&renamed));
+    // The watcher's report of the same rename changes nothing.
+    engine.on_renamed(&a, &renamed, false);
+    engine.tick();
+    assert_eq!(engine.layout().nooks[0].items, vec![renamed.clone(), b]);
 }

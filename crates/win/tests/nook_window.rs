@@ -1866,3 +1866,45 @@ fn f2_renames_the_focused_selected_item_and_nothing_starts_while_a_notice_shows(
         [Call::RenameNook("nook-1".into(), "Asked".into())]
     );
 }
+
+#[test]
+fn the_editor_limits_its_text_takes_ctrl_keys_and_drops_line_breaks_from_a_name() {
+    use windows_sys::Win32::UI::Controls::{EM_GETLIMITTEXT, EM_SETSEL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_CHAR;
+    let mut f = window();
+    let char_in_editor =
+        |f: &Fixture, c: WPARAM| unsafe { SendMessageW(editor(f).edit, WM_CHAR, c, 0) };
+
+    f.window.start_title_rename();
+    assert_eq!(
+        unsafe { SendMessageW(editor(&f).edit, EM_GETLIMITTEXT, 0, 0) },
+        128
+    );
+    key_in_editor(&f, VK_ESCAPE);
+    pump(Duration::from_millis(50));
+
+    f.window.start_item_rename(&path(1));
+    let e = editor(&f);
+    assert_eq!(unsafe { SendMessageW(e.edit, EM_GETLIMITTEXT, 0, 0) }, 255);
+
+    // Ctrl+Backspace deletes the word before the caret; nothing is typed.
+    type_in_editor(&f, "Old plans  draft");
+    unsafe { SendMessageW(e.edit, EM_SETSEL, 16, 16) };
+    char_in_editor(&f, 0x7F);
+    assert_eq!(editor(&f).text, "Old plans  ");
+    char_in_editor(&f, 0x7F);
+    assert_eq!(editor(&f).text, "Old ");
+
+    // Ctrl+A selects everything; nothing is typed.
+    type_in_editor(&f, "Plans");
+    unsafe { SendMessageW(e.edit, EM_SETSEL, 0, 0) };
+    char_in_editor(&f, 0x01);
+    let e = editor(&f);
+    assert_eq!((e.text.as_str(), e.selection), ("Plans", (0, 5)));
+
+    // A pasted line break never reaches the name.
+    type_in_editor(&f, "Pl\r\nans\n");
+    key_in_editor(&f, VK_RETURN);
+    pump(Duration::from_millis(50));
+    assert_eq!(renames(&f), [renamed_item("Plans")]);
+}

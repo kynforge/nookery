@@ -384,7 +384,7 @@ impl DesktopEngine {
             }
             DesktopChangeKind::Renamed => {
                 if let Some(old) = &change.old_path {
-                    self.on_renamed(old, path);
+                    self.on_renamed(old, path, false);
                 }
             }
             // The watcher missed changes: look at everything again.
@@ -392,8 +392,9 @@ impl DesktopEngine {
         }
     }
 
-    /// An item was renamed, by Nookery or by anything else.
-    pub fn on_renamed(&mut self, old: &str, new: &str) {
+    /// An item was renamed, by Nookery (`ours`) or by anything else. Nookery's own renames
+    /// are never an app's "safe save", whatever the new name looks like.
+    pub fn on_renamed(&mut self, old: &str, new: &str, ours: bool) {
         let now = self.now();
         let claimed = self.layout.claimed();
         // An item shown for the moment (on its way out, or being dragged) stays shown under
@@ -407,7 +408,7 @@ impl DesktopEngine {
         if let Some(nook) = claimed.get(&PathKey::from(old)) {
             self.journal = self.journal.moved(old, new); // only items Nookery hid are carried
             let journal = self.journal.clone();
-            if is_temporary(new) {
+            if is_temporary(new) && !ours {
                 // An app saving "safely": the original is renamed to a backup and a new file
                 // will take its name. Keep the place for the new file, and leave the backup
                 // hidden for a moment (it's usually deleted straight away).

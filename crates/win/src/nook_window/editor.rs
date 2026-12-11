@@ -15,17 +15,18 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EN_KILLFOCUS, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
-    ES_CENTER, ES_LEFT, ES_MULTILINE, GW_OWNER, GWLP_USERDATA, GetClientRect, GetWindow,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, IsWindowVisible, MoveWindow,
-    PostMessageW, RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CHAR, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_BORDER,
-    WS_CHILD, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    ES_CENTER, ES_LEFT, ES_MULTILINE, GW_OWNER, GWLP_USERDATA, GetClientRect, GetForegroundWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HWND_TOPMOST, IsWindow,
+    IsWindowVisible, MoveWindow, PostMessageW, RegisterClassExW, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_KEYDOWN,
+    WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::core::w;
 
@@ -38,6 +39,9 @@ const EDIT_ID: usize = 1;
 const SUBCLASS_ID: usize = 1;
 const VK_RETURN: WPARAM = 0x0D;
 const VK_ESCAPE: WPARAM = 0x1B;
+/// The most a name may hold (a file name's 255), and a title.
+pub(super) const NAME_LIMIT: usize = 255;
+pub(super) const TITLE_LIMIT: usize = 128;
 
 /// What is being renamed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +114,8 @@ impl Editor {
         let title = target == Target::Title;
         let popup = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                // Above everything, so the nook pinned to the bottom can't pull it down.
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 CLASS,
                 std::ptr::null(),
                 WS_POPUP | WS_BORDER,
@@ -202,6 +207,8 @@ impl Editor {
         unsafe {
             SetWindowSubclass(edit, Some(edit_proc), SUBCLASS_ID, 0);
             SendMessageW(edit, WM_SETFONT, font as WPARAM, 0);
+            let limit = if title { TITLE_LIMIT } else { NAME_LIMIT };
+            SendMessageW(edit, EM_SETLIMITTEXT, limit, 0);
             SendMessageW(edit, EM_SETSEL, 0, -1);
             if show {
                 ShowWindow(popup, SW_SHOW);
@@ -215,14 +222,11 @@ impl Editor {
         })
     }
 
-    /// Brings the editor forward and gives it the keyboard focus (only one on screen).
-    pub(super) fn focus(&self) {
-        if unsafe { IsWindowVisible(self.popup) } != 0 {
-            unsafe {
-                SetForegroundWindow(self.popup);
-                SetFocus(self.edit);
-            }
-        }
+    /// Brings the editor forward and gives it the keyboard focus (only one on screen). False
+    /// when Windows wouldn't make it the foreground window: an editor that can't be typed in
+    /// should go, unsaved.
+    pub(super) fn focus(&self) -> bool {
+        focus(self.popup, self.edit)
     }
 
     pub(super) fn has_focus(&self) -> bool {
@@ -290,6 +294,27 @@ impl Editor {
             data.closing = true;
         }
         unsafe { DestroyWindow(self.popup) };
+    }
+}
+
+/// See [`Editor::focus`]: true for a hidden editor, which has nothing to focus.
+pub(super) fn focus(popup: HWND, edit: HWND) -> bool {
+    if unsafe { IsWindowVisible(popup) } == 0 {
+        return true;
+    }
+    unsafe {
+        SetWindowPos(
+            popup,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        SetForegroundWindow(popup);
+        SetFocus(edit);
+        GetForegroundWindow() == popup
     }
 }
 
@@ -373,10 +398,51 @@ unsafe extern "system" fn edit_proc(
             return 0;
         }
         WM_CHAR if matches!(wparam, 0x0A | 0x0D | 0x1B) => return 0,
+        // Ctrl+A selects everything (a multi-line edit control only beeps).
+        WM_CHAR if wparam == 0x01 => {
+            unsafe { SendMessageW(hwnd, EM_SETSEL, 0, -1) };
+            return 0;
+        }
+        // Ctrl+Backspace deletes the word before the caret, as in Explorer.
+        WM_CHAR if wparam == 0x7F => {
+            delete_word_before(hwnd);
+            return 0;
+        }
         WM_NCDESTROY => {
             unsafe { RemoveWindowSubclass(hwnd, Some(edit_proc), id) };
         }
         _ => {}
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// Deletes the selection, or else the word before the caret with the spaces after it.
+fn delete_word_before(edit: HWND) {
+    let (mut from, mut to) = (0u32, 0u32);
+    unsafe {
+        SendMessageW(
+            edit,
+            EM_GETSEL,
+            &mut from as *mut u32 as WPARAM,
+            &mut to as *mut u32 as LPARAM,
+        )
+    };
+    if from == to {
+        let n = unsafe { GetWindowTextLengthW(edit) }.max(0) as usize;
+        let mut text = vec![0u16; n + 1];
+        let got = unsafe { GetWindowTextW(edit, text.as_mut_ptr(), text.len() as i32) };
+        text.truncate(got.max(0) as usize);
+        let caret = (to as usize).min(text.len());
+        let space = |c: u16| char::from_u32(u32::from(c)).is_some_and(char::is_whitespace);
+        let mut start = caret;
+        while start > 0 && space(text[start - 1]) {
+            start -= 1;
+        }
+        while start > 0 && !space(text[start - 1]) {
+            start -= 1;
+        }
+        unsafe { SendMessageW(edit, EM_SETSEL, start, caret as LPARAM) };
+    }
+    let nothing = [0u16];
+    unsafe { SendMessageW(edit, EM_REPLACESEL, 1, nothing.as_ptr() as LPARAM) };
 }

@@ -81,7 +81,8 @@ pub fn rename_target(
         return None;
     }
     let stem = &name[..name.len() - extension(&name).len()];
-    if in_set_ignoring_case(&RESERVED, stem) {
+    // Windows drops trailing spaces and dots from a name's stem: "CON .txt" is CON too.
+    if in_set_ignoring_case(&RESERVED, stem.trim_end_matches([' ', '.'])) {
         return None;
     }
 

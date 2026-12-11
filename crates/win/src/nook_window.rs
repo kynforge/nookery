@@ -633,17 +633,21 @@ impl NookWindow {
     fn start_editor(&mut self, path: Option<&str>) {
         let mut started = false;
         self.with(|s| started = s.start_editor(path));
-        // The focus moves with the window free, so the nook sees its own focus change.
-        if started && let Ok(s) = self.state.try_borrow() {
-            let editor = s.editor.as_ref().map(|e| (e.popup, e.edit));
-            drop(s);
-            if let Some((popup, edit)) = editor
-                && unsafe { IsWindowVisible(popup) } != 0
+        // The focus moves with the window free, so the nook sees its own focus change. An
+        // editor Windows wouldn't bring forward can't be typed in: it goes, unsaved.
+        let editor = match self.state.try_borrow() {
+            Ok(s) if started => s.editor.as_ref().map(|e| (e.popup, e.edit, e.serial)),
+            _ => None,
+        };
+        {
+            if let Some((popup, edit, serial)) = editor
+                && !editor::focus(popup, edit)
             {
-                unsafe {
-                    SetForegroundWindow(popup);
-                    SetFocus(edit);
-                }
+                self.with(|s| {
+                    if s.editor.as_ref().is_some_and(|e| e.serial == serial) {
+                        s.finish_editor(false);
+                    }
+                });
             }
         }
     }
@@ -1506,7 +1510,9 @@ impl State {
         }
         let effect = match target {
             Target::Item { path, shown } => {
-                (text.trim() != shown).then_some(Effect::RenameItem { path, label: text })
+                // A name is one line: a pasted line break goes.
+                let label: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                (label.trim() != shown).then_some(Effect::RenameItem { path, label })
             }
             Target::Title => {
                 let title = text.trim();
@@ -1740,10 +1746,13 @@ impl State {
                         if self.start_editor(Some(&path))
                             && let Some(e) = &self.editor
                         {
-                            e.focus();
-                            // The nook's own focus messages came while it was busy.
-                            self.focused = false;
-                            self.paint();
+                            if e.focus() {
+                                // The nook's own focus messages came while it was busy.
+                                self.focused = false;
+                                self.paint();
+                            } else {
+                                self.finish_editor(false);
+                            }
                         }
                         Handled::with(0)
                     }

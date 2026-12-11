@@ -95,7 +95,9 @@ const BAD_NAME: (&str, &str) = (
     "File names can't be empty, end with a dot, or contain any of these: \\ / : * ? \" < > |",
 );
 
-/// 0.1.4's words for a shared shortcut Windows won't let the user rename.
+/// The failure Windows gives a rename of a shared shortcut without admin rights.
+const ERROR_ACCESS_DENIED: u32 = 5;
+/// 0.1.4's words for that failure.
 const SHARED_RENAME: &str = "It's a shortcut shared with everyone on this PC, so Windows only lets an administrator rename it.";
 
 /// The layout is saved this long after the last change (0.1.4's `_saveTimer`).
@@ -1335,7 +1337,7 @@ impl App {
         }
         match nookery_win::path::rename(path, &target) {
             Ok(()) => {
-                self.engine.on_renamed(path, &target);
+                self.engine.on_renamed(path, &target, true);
                 // A delete waiting for its answer follows the item too.
                 for waiting in self.waiting.values_mut() {
                     if let Waiting::Recycle { paths, .. } = waiting {
@@ -1357,11 +1359,12 @@ impl App {
             Err(e) => {
                 let code = e.raw_os_error().map(|c| c as u32);
                 log::report("Couldn't rename an item.", code);
-                let body = if self.engine.folders().is_shared(path) {
-                    SHARED_RENAME.to_owned()
-                } else {
-                    code.map_or_else(|| e.to_string(), tray::error_text)
-                };
+                let body =
+                    if code == Some(ERROR_ACCESS_DENIED) && self.engine.folders().is_shared(path) {
+                        SHARED_RENAME.to_owned()
+                    } else {
+                        code.map_or_else(|| e.to_string(), tray::error_text)
+                    };
                 self.tell(id, "Couldn't rename that", &body);
             }
         }

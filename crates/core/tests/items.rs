@@ -117,7 +117,17 @@ fn a_new_label_becomes_a_new_path() {
 
 #[test]
 fn names_windows_wont_accept_are_refused() {
-    for label in ["", "   ", "a/b", "what?", "CON", "dots."] {
+    for label in [
+        "",
+        "   ",
+        "a/b",
+        "what?",
+        "CON",
+        "dots.",
+        "CON .txt",
+        "nul..txt",
+        "Com1 . .log",
+    ] {
         assert_eq!(
             rename_target(r"C:\D\a.txt", label, false, false),
             None,
