@@ -110,7 +110,11 @@ mod test_messages {
     pub const ICON_SIZE: u32 = WM_APP + 26;
     /// Measurement builds: the theme (wParam 0 light, 1 dark).
     pub const THEME: u32 = WM_APP + 27;
-    pub const LAST: u32 = THEME;
+    /// "New nook", as the tray does.
+    pub const NEW_NOOK: u32 = WM_APP + 28;
+    /// Commits the first nook where its window is, as the end of a move does.
+    pub const COMMIT: u32 = WM_APP + 29;
+    pub const LAST: u32 = COMMIT;
 }
 
 /// Measurement builds: the theme set by `test_messages::THEME` (0 none, 1 light, 2 dark).
@@ -731,7 +735,7 @@ impl App {
         if self.closed {
             return;
         }
-        let displays = displays::current(displays::system_scale());
+        let displays = current_displays();
         let force = std::mem::take(&mut self.force_place);
         let still = self.engine.still_showing().clone();
         let nooks = self.engine.layout().nooks.clone();
@@ -925,7 +929,7 @@ impl App {
 
     /// `CreateNook`, without the title rename (it arrives with the next plan).
     fn create_nook(&mut self) {
-        let displays = displays::current(displays::system_scale());
+        let displays = current_displays();
         let Some(primary) = primary(&displays) else {
             log::line("No monitor was reported, so no nook was made.");
             return;
@@ -1054,7 +1058,7 @@ impl App {
     }
 
     fn work_area_for(&self, r: Rect) -> Rect {
-        let displays = displays::current(displays::system_scale());
+        let displays = current_displays();
         displays
             .iter()
             .max_by(|a, b| {
@@ -1097,7 +1101,7 @@ impl NookHost for App {
     }
 
     fn commit(&mut self, id: &str, r: Rect) {
-        let placement = placements::capture(r, &displays::current(displays::system_scale()));
+        let placement = placements::capture(r, &current_displays());
         self.set(id, |n| n.placement = placement);
     }
 
@@ -1339,6 +1343,28 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             0
         }
+        test_messages::NEW_NOOK => {
+            a.create_nook();
+            0
+        }
+        test_messages::COMMIT => {
+            if let Some(id) = first {
+                let at = a.windows.get(&id).map(|s| {
+                    let mut r = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    unsafe { GetWindowRect(s.window.hwnd(), &mut r) };
+                    displays::from_px(r, displays::system_scale())
+                });
+                if let Some(r) = at {
+                    NookHost::commit(&mut *a, &id, r);
+                }
+            }
+            0
+        }
         #[cfg(feature = "measure")]
         test_messages::TIMERS => nookery_win::measure::timers() as LRESULT,
         #[cfg(feature = "measure")]
@@ -1381,6 +1407,16 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
 }
 
 // ---- helpers -----------------------------------------------------------------------------------
+
+/// The monitors, in layout units. A development build in a sandbox can be told there are
+/// none (`NOOKERY_TEST_NO_DISPLAYS=1`), as Windows reports while a display is changing.
+fn current_displays() -> Vec<Display> {
+    #[cfg(debug_assertions)]
+    if places::is_sandbox() && std::env::var("NOOKERY_TEST_NO_DISPLAYS").is_ok_and(|v| v == "1") {
+        return Vec::new();
+    }
+    displays::current(displays::system_scale())
+}
 
 /// Measurement builds: `n`, mean, p50, p95 and max of some times in ms.
 #[cfg(feature = "measure")]

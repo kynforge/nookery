@@ -87,7 +87,7 @@ fn normal_start() -> i32 {
     // the engine reads or writes anything, and before any log line. It only looks for a folder.
     if places::old_nooks_installed() {
         tell_old_nooks_is_installed();
-        return 2;
+        return places::OLD_NOOKS_EXIT;
     }
     // Requests from other starts arrive on the lock's own thread; the app picks them up.
     let signals = app::Signals::new();

@@ -497,3 +497,44 @@ fn the_tick_timer_runs_only_while_the_engine_has_work() {
     );
     release_all(&sb, &mut app, &files[1..]);
 }
+
+const TEST_NEW_NOOK: u32 = WM_APP + 28;
+const TEST_COMMIT: u32 = WM_APP + 29;
+
+#[test]
+fn with_no_monitors_the_app_shows_commits_and_skips_a_new_nook_without_failing() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = App(command(&sb, &[])
+        .env("NOOKERY_TEST_NO_DISPLAYS", "1")
+        .spawn()
+        .expect("start nookery.exe"));
+    // sync_windows: a window for each nook, with no monitor to place them on.
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+
+    // A move's commit, with nothing to capture the placement against.
+    ask(hwnd, TEST_COMMIT);
+    // New nook: nowhere to put it, so none is made.
+    ask(hwnd, TEST_NEW_NOOK);
+    assert!(
+        log_text(&sb).contains("No monitor was reported, so no nook was made."),
+        "{}",
+        log_text(&sb)
+    );
+    ask(hwnd, TEST_ROLL);
+    assert_eq!(nook_windows(app.pid()), 2);
+    assert!(
+        app.exited_within(Duration::from_millis(500)).is_none(),
+        "still running"
+    );
+    // The commit is saved (debounced): the layout still has both nooks.
+    assert!(eventually(Duration::from_secs(5), || {
+        json_file::load(&data(&sb, "layout.json"), Layout::default, &|_| {})
+            .is_ok_and(|l: Layout| l.nooks.len() == 2 && l.nooks[0].rolled_up)
+    }));
+    release_all(&sb, &mut app, &files);
+}

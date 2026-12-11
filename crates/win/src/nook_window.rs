@@ -194,7 +194,8 @@ pub fn tick_animations() {
     crate::measure::frame_done(now, !animating());
 }
 
-/// What the window looks like inside, for tests.
+/// What the window looks like inside, for tests (development builds only).
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct Probe {
@@ -217,6 +218,8 @@ pub struct Probe {
     pub draws: u64,
     /// A draw left the icons out (the host was busy) and waits to be done again.
     pub needs_redraw: bool,
+    /// How many icons the last draw showed.
+    pub icons_shown: usize,
     /// Effects waiting for the host to be free.
     pub pending: usize,
 }
@@ -252,7 +255,8 @@ impl NookWindow {
     }
 
     /// As [`create_unattached`](Self::create_unattached), with `scale` physical pixels per
-    /// layout unit in place of the system's, for tests.
+    /// layout unit in place of the system's, for tests (development builds only).
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn create_unattached_at_scale(
         nook: &Nook,
@@ -348,6 +352,7 @@ impl NookWindow {
             surface: None,
             drawn: None,
             icons: Icons::new(),
+            pixels: HashMap::new(),
             view,
             peek,
             rolled: nook.rolled_up,
@@ -377,6 +382,7 @@ impl NookWindow {
             needs_redraw: false,
             moved: false,
             retry_timer: false,
+            #[cfg(debug_assertions)]
             pointer_for_tests: None,
             draws: 0,
         }));
@@ -480,10 +486,12 @@ impl NookWindow {
     pub fn icon_changed(&mut self, path: &str) {
         self.with(|s| {
             s.icons.forget(path);
+            s.pixels.retain(|(p, _), _| p != path);
             s.paint();
         });
     }
 
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn probe(&self) -> Probe {
         let s = self.state.borrow();
@@ -503,11 +511,14 @@ impl NookWindow {
                 .collect(),
             draws: s.draws,
             needs_redraw: s.needs_redraw,
+            icons_shown: s.pixels.len(),
             pending: s.pending.len(),
         }
     }
 
     /// Makes the window see the pointer at `p` (screen pixels) instead of where it is.
+    /// Development builds only.
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn set_pointer_for_tests(&self, p: Option<POINT>) {
         self.state.borrow_mut().pointer_for_tests = p;
@@ -617,9 +628,13 @@ struct State {
     /// [`State::release_if_idle`]); made again for the next draw.
     surface: Option<Surface>,
     /// The (width, height, dpi) of the surface the last draw used, for tests.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     drawn: Option<(u32, u32, u32)>,
     /// Bitmaps bound to `surface`'s target: dropped with it.
     icons: Icons,
+    /// The pixels of the icons on show, kept across a release (they're shared with the host's
+    /// cache), for a draw while the host is busy.
+    pixels: HashMap<(String, u32), Arc<IconPixels>>,
     view: NookView,
     peek: Peek,
     /// The nook's rolled-up state as last seen, to tell when it changes.
@@ -663,6 +678,7 @@ struct State {
     /// A move or resize actually moved or sized (a click on the title doesn't).
     moved: bool,
     retry_timer: bool,
+    #[cfg(debug_assertions)]
     pointer_for_tests: Option<POINT>,
     draws: u64,
 }
@@ -705,8 +721,16 @@ impl State {
         }
     }
 
+    /// Where tests say the pointer is (development builds only).
+    fn pointer_for_tests(&self) -> Option<POINT> {
+        #[cfg(debug_assertions)]
+        return self.pointer_for_tests;
+        #[cfg(not(debug_assertions))]
+        None
+    }
+
     fn cursor(&self) -> POINT {
-        if let Some(p) = self.pointer_for_tests {
+        if let Some(p) = self.pointer_for_tests() {
             return p;
         }
         let mut p = POINT { x: 0, y: 0 };
@@ -718,7 +742,7 @@ impl State {
     /// see-through corner).
     fn pointer_over(&self) -> bool {
         let p = self.cursor();
-        if self.pointer_for_tests.is_some() {
+        if self.pointer_for_tests().is_some() {
             let r = window_rect(self.hwnd);
             return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
         }
@@ -760,19 +784,28 @@ impl State {
 
         let host = self.host.upgrade();
         let guard = host.as_ref().and_then(|h| h.try_borrow().ok());
-        if host.is_some() && guard.is_none() {
-            // The host is busy (it called in here, or runs a modal loop): draw the icons once
-            // it's free. One message at most, so a long modal loop doesn't spin on it.
-            self.needs_redraw = true;
-            if !self.redraw_posted {
-                self.redraw_posted = true;
-                unsafe { PostMessageW(self.hwnd, WM_NOOK_REDRAW, 0, 0) };
+        let busy = host.is_some() && guard.is_none();
+        // The icons this draw shows, kept for the next one: while the host is busy (it called
+        // in here, or runs a modal loop) a draw uses the ones it had, so an idle nook, which
+        // keeps no bitmaps, still draws its icons.
+        let kept = std::mem::take(&mut self.pixels);
+        let shown: RefCell<HashMap<(String, u32), Arc<IconPixels>>> = RefCell::default();
+        let missed = std::cell::Cell::new(false);
+        let source = |path: &str, px: u32| {
+            let key = (path.to_owned(), px);
+            let icon = match &guard {
+                Some(g) => g.icon(path, px),
+                None => kept.get(&key).cloned(),
+            };
+            match &icon {
+                Some(icon) => {
+                    shown.borrow_mut().insert(key, icon.clone());
+                }
+                None if busy => missed.set(true),
+                None => {}
             }
-        } else {
-            self.needs_redraw = false;
-            self.redraw_posted = false;
-        }
-        let source = |path: &str, px: u32| guard.as_ref().and_then(|g| g.icon(path, px));
+            icon
+        };
 
         let mut drawn = false;
         for _ in 0..2 {
@@ -788,6 +821,7 @@ impl State {
                     Ok(x) => self.surface = Some(x),
                     Err(e) => {
                         drop(guard);
+                        self.pixels = kept;
                         self.report(&format!("making a nook's surface failed: {e}"));
                         return;
                     }
@@ -811,6 +845,20 @@ impl State {
             }
         }
         drop(guard);
+        let missed = missed.get();
+        self.pixels = if drawn { shown.into_inner() } else { kept };
+        if busy && missed {
+            // Icons it never had wait until the host is free. One message at most, so a long
+            // modal loop doesn't spin on it.
+            self.needs_redraw = true;
+            if !self.redraw_posted {
+                self.redraw_posted = true;
+                unsafe { PostMessageW(self.hwnd, WM_NOOK_REDRAW, 0, 0) };
+            }
+        } else if !busy {
+            self.needs_redraw = false;
+            self.redraw_posted = false;
+        }
         if !drawn {
             self.report("drawing a nook failed twice");
             return;
@@ -899,6 +947,17 @@ impl State {
                 a.push(me);
             }
         });
+        // Wake the message loop: an animation started from a sent message (another thread's
+        // or process's `SendMessage`) would otherwise wait in `GetMessageW` for the next
+        // posted message before its first frame, and then jump to its end.
+        unsafe {
+            PostMessageW(
+                self.hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL,
+                0,
+                0,
+            )
+        };
     }
 
     fn stop_animation(&mut self) {

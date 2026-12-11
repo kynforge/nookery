@@ -22,10 +22,12 @@ use nookery_win::instance;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// How long a running copy has to close: long enough for it to finish what it's doing (an
-/// admin prompt it's waiting on, say). While uninstalling, it comes out of the hook's 25 s,
-/// leaving the rest for the release's own admin prompt.
+/// How long a running copy has to close for `--release-all`: long enough for it to finish
+/// what it's doing (an admin prompt it's waiting on, say).
 const CLOSE_WAIT: Duration = Duration::from_secs(15);
+/// The same while uninstalling, where it comes out of the hook's 25 s: at most 8 s, so the
+/// release's own admin prompt (for shared items) keeps most of the time Velopack allows.
+const CLOSE_WAIT_UNINSTALL: Duration = Duration::from_secs(8);
 /// The close request is made again this often while waiting.
 const CLOSE_RETRY: Duration = Duration::from_secs(1);
 
@@ -46,7 +48,12 @@ pub fn run(deadline: Option<Duration>) -> i32 {
     // journal, which is safe whether or not 0.1.4 is installed.
     //
     // Held to the end, so no copy starts while items are being shown.
-    let _lock = match close_running() {
+    let wait = if deadline.is_some() {
+        CLOSE_WAIT_UNINSTALL
+    } else {
+        CLOSE_WAIT
+    };
+    let _lock = match close_running(wait) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             log::line("Nookery is still running and didn't close, so nothing was changed.");
@@ -89,9 +96,9 @@ pub fn run(deadline: Option<Duration>) -> i32 {
     if done { 0 } else { 1 }
 }
 
-/// Asks a running copy to close, again every second, until it has or `CLOSE_WAIT` is up.
-fn close_running() -> std::io::Result<Option<instance::InstanceGuard>> {
-    let until = Instant::now() + CLOSE_WAIT;
+/// Asks a running copy to close, again every second, until it has or `wait` is up.
+fn close_running(wait: Duration) -> std::io::Result<Option<instance::InstanceGuard>> {
+    let until = Instant::now() + wait;
     loop {
         let left = until.saturating_duration_since(Instant::now());
         match instance::close_running(&places::instance_name(), left.min(CLOSE_RETRY))? {

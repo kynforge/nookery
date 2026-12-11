@@ -88,13 +88,29 @@ const OLD_NOOKS_FOLDER: &str = "Clearpane.Nooks";
 /// never reads or writes inside. A development build looks under `NOOKERY_OLD_NOOKS_ROOT`
 /// instead of `%LOCALAPPDATA%`, for tests, and sees nothing without it.
 pub fn old_nooks_installed() -> bool {
-    let root = if dev_rules() {
-        std::env::var_os("NOOKERY_OLD_NOOKS_ROOT")
-    } else {
-        std::env::var_os("LOCALAPPDATA")
-    };
+    old_nooks_guard(
+        dev_rules(),
+        std::env::var_os("NOOKERY_OLD_NOOKS_ROOT"),
+        std::env::var_os("LOCALAPPDATA"),
+    )
+    .is_some()
+}
+
+/// What the normal start exits with when Nooks 0.1.4 is installed.
+pub const OLD_NOOKS_EXIT: i32 = 2;
+
+/// The 0.1.4 guard's decision, from what it reads: under the development rules it looks
+/// under `test_root` (`NOOKERY_OLD_NOOKS_ROOT`), otherwise under `local_app_data`
+/// (`%LOCALAPPDATA%`). `Some(OLD_NOOKS_EXIT)` when `Clearpane.Nooks` is there.
+fn old_nooks_guard(
+    dev_rules: bool,
+    test_root: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+) -> Option<i32> {
+    let root = if dev_rules { test_root } else { local_app_data };
     root.filter(|r| !r.is_empty())
         .is_some_and(|r| old_nooks_under(std::path::Path::new(&r)))
+        .then_some(OLD_NOOKS_EXIT)
 }
 
 fn old_nooks_under(root: &std::path::Path) -> bool {
@@ -111,5 +127,34 @@ mod tests {
         assert!(!old_nooks_under(root.path()));
         std::fs::create_dir(root.path().join("Clearpane.Nooks")).unwrap();
         assert!(old_nooks_under(root.path()));
+    }
+
+    #[test]
+    fn the_release_guard_stops_the_start_when_local_app_data_holds_0_1_4() {
+        let local = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let os = |p: &std::path::Path| Some(p.as_os_str().to_owned());
+        // Release rules read LOCALAPPDATA only.
+        assert_eq!(old_nooks_guard(false, None, os(local.path())), None);
+        std::fs::create_dir(local.path().join("Clearpane.Nooks")).unwrap();
+        assert_eq!(
+            old_nooks_guard(false, None, os(local.path())),
+            Some(OLD_NOOKS_EXIT)
+        );
+        assert_eq!(OLD_NOOKS_EXIT, 2);
+        // ... and never the test root.
+        assert_eq!(
+            old_nooks_guard(false, os(local.path()), os(other.path())),
+            None
+        );
+        // No or an empty LOCALAPPDATA: nothing to find.
+        assert_eq!(old_nooks_guard(false, None, None), None);
+        assert_eq!(old_nooks_guard(false, None, Some("".into())), None);
+        // Development rules read the test root only.
+        assert_eq!(old_nooks_guard(true, None, os(local.path())), None);
+        assert_eq!(
+            old_nooks_guard(true, os(local.path()), None),
+            Some(OLD_NOOKS_EXIT)
+        );
     }
 }

@@ -762,6 +762,22 @@ fn a_dpi_change_mid_animation_ends_at_the_new_title_height() {
 // ---- the roll animation and peek --------------------------------------------------------------------
 
 #[test]
+fn starting_an_animation_wakes_the_message_loop() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_NULL};
+    let mut f = window();
+    let mut msg = MSG::default();
+    // Clear what's queued, so only what the animation posts is left.
+    while unsafe { PeekMessageW(&mut msg, f.hwnd(), 0, 0, PM_REMOVE) } != 0 {}
+    f.window.update(&nook(6, true), items(6, false));
+    f.window.animate_roll();
+    // A loop blocked in GetMessageW (the roll came in a sent message) gets a posted message,
+    // so the first frame isn't held until the next input.
+    let woken = unsafe { PeekMessageW(&mut msg, f.hwnd(), WM_NULL, WM_NULL, PM_REMOVE) } != 0;
+    assert!(woken, "a WM_NULL was posted");
+    f.finish_animations();
+}
+
+#[test]
 fn the_roll_animation_ends_at_the_exact_height_and_stops() {
     let mut f = window();
     let open = f.window_rect();
@@ -933,7 +949,8 @@ fn effects_wait_for_a_busy_host_without_spinning() {
     f.send(WM_LBUTTONUP, 0, chevron);
     let p = f.window.probe();
     assert_eq!(p.pending, 1);
-    assert!(p.needs_redraw);
+    // The busy draw had every icon it shows: nothing waits to be drawn again.
+    assert!(!p.needs_redraw);
     let draws = p.draws;
     // While it stays busy: a few retries, no draws.
     let handled = pump(Duration::from_millis(300));
@@ -944,7 +961,41 @@ fn effects_wait_for_a_busy_host_without_spinning() {
     pump(Duration::from_millis(200));
     assert_eq!(f.calls(), vec![Call::Toggle("nook-1".into())]);
     let p = f.window.probe();
-    assert!(!p.needs_redraw && p.pending == 0 && p.draws > draws);
+    assert!(!p.needs_redraw && p.pending == 0);
+}
+
+#[test]
+fn a_draw_while_the_host_is_busy_keeps_its_icons_and_an_update_draws_once() {
+    let mut f = window_with(6, false, true);
+    let p = f.window.probe();
+    assert!(p.icons_shown > 0, "the first draw shows icons");
+    assert!(p.surface.is_none(), "idle: no surface or bitmaps");
+    let (shown, draws) = (p.icons_shown, p.draws);
+
+    // The app updates its windows while it is itself borrowed (sync_windows).
+    let busy = f.host.borrow_mut();
+    f.window.update(&nook(6, false), items(6, true));
+    let p = f.window.probe();
+    assert_eq!(p.icons_shown, shown, "the busy draw still has its icons");
+    assert!(!p.needs_redraw);
+    let after = p.draws;
+    assert!(after > draws);
+    drop(busy);
+
+    // Nothing was left out, so nothing is drawn again once the host is free.
+    pump(Duration::from_millis(200));
+    assert_eq!(f.window.probe().draws, after);
+
+    // Icons it never had (new items) are drawn once the host is free.
+    let busy = f.host.borrow_mut();
+    f.window.update(&nook(10, false), items(10, true));
+    assert!(f.window.probe().needs_redraw);
+    let after = f.window.probe().draws;
+    drop(busy);
+    pump(Duration::from_millis(300));
+    let p = f.window.probe();
+    assert!(!p.needs_redraw && p.draws > after);
+    assert!(p.icons_shown > shown);
 }
 
 /// The app's side as Task 7 will have it: it owns the window and calls back into it.
@@ -1025,9 +1076,9 @@ fn the_host_may_call_back_into_the_window_from_commit_toggle_and_the_menu() {
         after <= before + 1,
         "{before} -> {after} draws during the menu"
     );
-    // Once it's over, the icons the busy draw left out are drawn.
+    // The busy draw kept its icons, so nothing waits to be drawn once it's over.
     let p = owner.borrow().window.as_ref().unwrap().probe();
-    assert!(!p.needs_redraw && p.draws > after);
+    assert!(!p.needs_redraw && p.draws >= after);
 
     // A move commits, and the host places the window.
     let rect = owner.borrow().window.as_ref().unwrap().probe().window;
