@@ -1,3 +1,7 @@
 //! The Windows boundary: everything Nookery asks of the OS goes through this crate.
 
 pub mod collate;
+pub mod desktop_folders;
+pub mod hider;
+pub mod identity;
+pub mod path;
