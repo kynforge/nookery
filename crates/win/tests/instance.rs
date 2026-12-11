@@ -96,7 +96,8 @@ fn close_running_times_out_when_the_copy_never_closes() {
     let guard = instance::close_running(&name, Duration::from_millis(300)).unwrap();
 
     assert!(guard.is_none());
-    assert!(started.elapsed() >= Duration::from_millis(300));
+    // Windows' waits can end a tick early (timer resolution is about 15.6 ms).
+    assert!(started.elapsed() >= Duration::from_millis(280));
     did_exit.recv_timeout(WAIT).expect("it was asked to exit");
     drop(running);
 }
