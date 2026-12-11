@@ -31,8 +31,8 @@ impl DoubleClickTracker {
     pub fn click(&mut self, time_ms: u32, x: i32, y: i32) -> bool {
         if self.armed
             && time_ms.wrapping_sub(self.time) <= self.max_gap_ms
-            && (x - self.x).abs() <= self.max_distance
-            && (y - self.y).abs() <= self.max_distance
+            && x.abs_diff(self.x) <= self.max_distance.max(0).unsigned_abs()
+            && y.abs_diff(self.y) <= self.max_distance.max(0).unsigned_abs()
         {
             self.armed = false;
             return true;

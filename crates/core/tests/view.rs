@@ -1120,25 +1120,28 @@ fn rename_delete_and_menu_do_nothing_with_no_selection() {
 #[test]
 fn label_edit_rect_covers_the_label_and_follows_scrolling() {
     for size in SIZES {
+        let m = ItemMetrics::for_size(size);
+        let icon = f64::from(m.icon_pixels);
         let mut v = view(size, 40, 368.0, 300.0);
+        // By hand: the label is CellWidth - 8 wide, centred in the item, two 16 DIP lines,
+        // below the item's 1 DIP border, the 6 DIP gap, the icon and a 4 DIP gap.
+        let expected = |i: usize, scroll: f64| {
+            let item = expected_item(size, 368.0, i);
+            r(
+                item.x + 2.0,
+                item.y + 1.0 + 6.0 + icon + 4.0 - scroll,
+                m.cell_width - 8.0,
+                32.0,
+            )
+        };
         for i in [0, 1, 5] {
-            let label = v.label_rect(i);
-            let edit = v.label_edit_rect(i);
-            assert!(
-                edit.x <= label.x && edit.right() >= label.right(),
-                "{size:?} {i}"
-            );
-            assert!(
-                edit.y <= label.y && edit.bottom() >= label.bottom(),
-                "{size:?} {i}"
-            );
-            assert!(edit.width <= v.item_rect(i).width + 1e-9, "{size:?} {i}");
+            assert_eq!(v.label_edit_rect(i), expected(i, 0.0), "{size:?} {i}");
         }
-        let before = v.label_edit_rect(5);
         v.scroll_by(40.0);
-        let after = v.label_edit_rect(5);
-        assert_eq!(after.y, before.y - 40.0, "{size:?}");
-        assert_eq!(after.x, before.x, "{size:?}");
+        assert_eq!(v.scroll(), 40.0, "{size:?}");
+        for i in [0, 1, 5] {
+            assert_eq!(v.label_edit_rect(i), expected(i, 40.0), "{size:?} {i}");
+        }
     }
 }
 

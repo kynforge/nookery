@@ -21,16 +21,36 @@ pub struct DropContext<'a> {
     pub on_desktop: &'a dyn Fn(&str) -> bool,
     /// True for an item on the shared (Public) desktop.
     pub shared: &'a dyn Fn(&str) -> bool,
-    /// `Some` in a sandbox: any path outside it refuses the drop.
+    /// `Some` in a sandbox: any path outside it, or a drop target outside it, refuses the
+    /// drop.
     pub sandbox_root: Option<&'a str>,
 }
 
 impl DropContext<'_> {
-    fn refuses(&self, paths: &[String]) -> bool {
-        paths.is_empty()
-            || self
-                .sandbox_root
-                .is_some_and(|root| paths.iter().any(|p| !is_same_or_inside(p, root)))
+    /// True when a drop of `paths` onto `target` (the folder they would land in) must be
+    /// refused: nothing was dropped or, in a sandbox, a path or the target isn't plainly
+    /// inside the root. In a sandbox, a path with a `.` or `..` segment or a `\\?\` or `\\.\`
+    /// prefix is refused outright rather than resolved, so `C:\Sandbox\..\Users` can't slip
+    /// through. Junctions and symbolic links inside the root aren't caught here: this is a
+    /// lexical check, and the win crate resolves the real paths before anything moves.
+    fn refuses(&self, paths: &[String], target: Option<&str>) -> bool {
+        if paths.is_empty() {
+            return true;
+        }
+        let Some(root) = self.sandbox_root else {
+            return false;
+        };
+        let contained = |p: &str| plain(p) && is_same_or_inside(p, root);
+        !plain(root) || !paths.iter().all(|p| contained(p)) || target.is_some_and(|t| !contained(t))
+    }
+}
+
+/// Where a drop on `nook` lands: the user Desktop for a group nook, the folder for a folder
+/// nook.
+fn target<'a>(nook: &'a Nook, cx: &DropContext<'a>) -> Option<&'a str> {
+    match nook.kind {
+        NookKind::Group => Some(cx.user_desktop),
+        NookKind::Folder => nook.folder_path.as_deref(),
     }
 }
 
@@ -43,7 +63,7 @@ pub fn drop_effect(
     ctrl: bool,
     cx: &DropContext,
 ) -> DropEffect {
-    if cx.refuses(paths) {
+    if cx.refuses(paths, target(nook, cx)) {
         return DropEffect::None;
     }
     let copy_or_move = |copy: bool| {
@@ -100,7 +120,7 @@ pub enum DropPlan {
 }
 
 /// The plan for dropping `paths` on `nook` at `index` (0.1.4's `Drop`). A sandbox refuses
-/// any path outside its root here too.
+/// any path or target outside its root here too.
 pub fn plan_drop(
     nook: &Nook,
     paths: &[String],
@@ -108,7 +128,7 @@ pub fn plan_drop(
     ctrl: bool,
     cx: &DropContext,
 ) -> DropPlan {
-    if cx.refuses(paths) {
+    if cx.refuses(paths, target(nook, cx)) {
         return DropPlan::Nothing;
     }
     match nook.kind {
@@ -212,10 +232,54 @@ pub fn parent_is(path: &str, folder: &str) -> bool {
     same(trim_end_sep(parent), trim_end_sep(&normalized(folder)))
 }
 
-/// True when `folder` is `maybe_ancestor` or somewhere inside it. `C:\ab` is not inside
-/// `C:\a`.
+/// True for a path with no `\\?\` or `\\.\` prefix and no `.` or `..` segment.
+fn plain(path: &str) -> bool {
+    let p = normalized(path);
+    !p.starts_with(r"\\?\")
+        && !p.starts_with(r"\\.\")
+        && !p.split('\\').any(|seg| seg == "." || seg == "..")
+}
+
+/// The lexical part of `Path.GetFullPath`: separators normalized, `.` segments dropped and
+/// each `..` taking away the segment before it, never the root (`C:` or `\\server\share`).
+/// The file system isn't asked. Like `GetFullPath`, a `\\?\` or `\\.\` path is left as it is.
+fn collapsed(path: &str) -> String {
+    let p = normalized(path);
+    if p.starts_with(r"\\?\") || p.starts_with(r"\\.\") {
+        return p;
+    }
+    let (root, rest) = if let Some(unc) = p.strip_prefix(r"\\") {
+        let mut parts = unc.splitn(3, '\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        (format!(r"\\{server}\{share}"), parts.next().unwrap_or(""))
+    } else {
+        let root = path_root(&p);
+        let rest = &p[root.len()..];
+        (root, rest)
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+    let mut out = root;
+    for seg in segments {
+        out.push('\\');
+        out.push_str(seg);
+    }
+    out
+}
+
+/// True when `folder` is `maybe_ancestor` or somewhere inside it, once `.` and `..` are
+/// collapsed. `C:\ab` is not inside `C:\a`.
 pub fn is_same_or_inside(folder: &str, maybe_ancestor: &str) -> bool {
-    let f = fold(trim_end_sep(&normalized(folder))) + "\\";
-    let a = fold(trim_end_sep(&normalized(maybe_ancestor))) + "\\";
+    let f = fold(trim_end_sep(&collapsed(folder))) + "\\";
+    let a = fold(trim_end_sep(&collapsed(maybe_ancestor))) + "\\";
     f.starts_with(&a)
 }

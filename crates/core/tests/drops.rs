@@ -221,6 +221,95 @@ fn a_sandbox_refuses_any_path_outside_its_root() {
         plan_drop(&sandbox_folder, &mixed, None, false, &sandbox),
         DropPlan::Nothing
     );
+    assert_eq!(
+        drop_effect(&sandbox_folder, &inside, false, false, &sandbox),
+        DropEffect::Move
+    );
+}
+
+#[test]
+fn a_sandbox_refuses_dot_segments_and_device_prefixes() {
+    let sandbox = DropContext {
+        user_desktop: r"C:\Sandbox\Desktop",
+        on_desktop: &|p| parent_is(p, r"C:\Sandbox\Desktop"),
+        shared: &|_| false,
+        sandbox_root: Some(r"C:\Sandbox"),
+    };
+    let sandbox_folder = folder_nook(Some(r"C:\Sandbox\Folder"));
+    for path in [
+        r"C:\Sandbox\..\Users\me\Desktop\x.txt",
+        r"C:\Sandbox\Desktop\..\..\Users\me\x.txt",
+        r"C:/Sandbox/../Users/me/x.txt",
+        r"C:\Sandbox\.\Desktop\a.txt",
+        r"C:\Sandbox\Desktop\..\Other\b.txt", // even one that stays inside
+        r"\\?\C:\Sandbox\Desktop\a.txt",
+        r"\\.\C:\Sandbox\Desktop\a.txt",
+    ] {
+        let paths = s(&[path]);
+        for nook in [group(), sandbox_folder.clone()] {
+            assert_eq!(
+                drop_effect(&nook, &paths, false, false, &sandbox),
+                DropEffect::None,
+                "{path}"
+            );
+            assert_eq!(
+                plan_drop(&nook, &paths, None, false, &sandbox),
+                DropPlan::Nothing,
+                "{path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sandbox_refuses_a_target_outside_its_root() {
+    let inside = s(&[r"C:\Sandbox\Other\b.txt"]);
+    let real_desktop = DropContext {
+        user_desktop: r"C:\Users\me\Desktop",
+        on_desktop: &|_| false,
+        shared: &|_| false,
+        sandbox_root: Some(r"C:\Sandbox"),
+    };
+    assert_eq!(
+        drop_effect(&group(), &inside, false, false, &real_desktop),
+        DropEffect::None
+    );
+    assert_eq!(
+        plan_drop(&group(), &inside, None, false, &real_desktop),
+        DropPlan::Nothing
+    );
+
+    let sandbox = DropContext {
+        user_desktop: r"C:\Sandbox\Desktop",
+        ..real_desktop
+    };
+    for folder in [r"C:\Work\Projects", r"C:\Sandbox\..\Work"] {
+        let nook = folder_nook(Some(folder));
+        assert_eq!(
+            drop_effect(&nook, &inside, false, false, &sandbox),
+            DropEffect::None,
+            "{folder}"
+        );
+        assert_eq!(
+            plan_drop(&nook, &inside, None, false, &sandbox),
+            DropPlan::Nothing,
+            "{folder}"
+        );
+    }
+}
+
+#[test]
+fn a_drop_into_itself_is_caught_through_dot_segments() {
+    let nook = folder_nook(Some(r"C:\Work\Projects\..\Projects"));
+    assert_eq!(
+        drop_effect(&nook, &s(&[r"C:\Work"]), false, false, &cx()),
+        DropEffect::None
+    );
+    let nook = folder_nook(Some(r"C:\Work\Projects\Sub"));
+    assert_eq!(
+        drop_effect(&nook, &s(&[r"C:\Work\.\Projects"]), false, false, &cx()),
+        DropEffect::None
+    );
 }
 
 #[test]
@@ -357,4 +446,18 @@ fn is_same_or_inside_does_not_mistake_a_longer_name() {
     assert!(!is_same_or_inside(r"C:\a", r"C:\ab"));
     assert!(!is_same_or_inside(r"C:\ab", r"C:\a"));
     assert!(!is_same_or_inside(r"C:\a", r"C:\a\b"));
+}
+
+#[test]
+fn is_same_or_inside_collapses_dot_segments() {
+    assert!(!is_same_or_inside(r"C:\Sandbox\..\Users\me", r"C:\Sandbox"));
+    assert!(is_same_or_inside(r"C:\Sandbox\a\..\b", r"C:\Sandbox"));
+    assert!(is_same_or_inside(r"C:\a\.\b", r"C:\a\b"));
+    assert!(!is_same_or_inside(r"C:\..\..\Users", r"C:\Users\me"));
+    assert!(is_same_or_inside(r"C:\..\..\Users\me", r"C:\Users"));
+    assert!(!is_same_or_inside(
+        r"\server\share\..\other",
+        r"\server\share\x"
+    ));
+    assert!(is_same_or_inside(r"\server\share\a\..\b", r"\server\share"));
 }

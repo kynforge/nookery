@@ -25,7 +25,8 @@
 //!
 //! A [`Notice`] ("Delete this nook?", a rename that failed) is drawn inside the nook, over
 //! the list, and makes the nook modal until it is answered: only its buttons, Enter, Esc and
-//! moving the nook by its title work.
+//! moving the nook by its title work. Resize borders are off while it shows (on purpose:
+//! the notice is modal, and resizing isn't one of the ways out).
 
 use crate::items::{ItemInfo, ItemMetrics};
 use crate::model::{Nook, NookKind, Rect};
@@ -157,7 +158,9 @@ pub enum Action {
     NoticeAnswer(Option<usize>),
 }
 
-/// A question or a failure drawn inside the nook, with its buttons in order.
+/// A question or a failure drawn inside the nook, with its buttons in order. It covers the
+/// list, so a rolled-up nook must open to show one and stay open until it is answered;
+/// the window does that (Task 5 of the shell features plan), not the view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub title: String,
@@ -942,7 +945,8 @@ impl NookView {
     }
 
     /// `hit` while a notice shows: the title still moves the nook (its chevron doesn't roll
-    /// it), and everything below it is the notice or one of its buttons.
+    /// it), and everything below it is the notice or one of its buttons. There are no resize
+    /// borders, on purpose.
     fn notice_hit(&self, x: f64, y: f64) -> Hit {
         if y < self.title_rect().bottom() {
             return Hit::Title;
