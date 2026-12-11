@@ -74,8 +74,55 @@ fn a_missing_file_fails_without_stopping_the_rest() {
 
     let result = hider::set_hidden(&[gone.clone(), real.clone()], true);
 
-    assert_eq!(result.done, [real]);
-    assert_eq!(result.failed, [(gone, ERROR_FILE_NOT_FOUND)]);
+    assert_eq!(result.done, [real.clone()]);
+    assert_eq!(result.failed, [(gone.clone(), ERROR_FILE_NOT_FOUND)]);
+    assert!(hider::exists(&real));
+    assert!(!hider::exists(&gone));
+    assert!(!hider::is_hidden(&gone));
+}
+
+/// Not in 0.1.4's tests: a file waiting to be deleted can't be asked for its attributes, but
+/// 0.1.4 (through .NET's `FindFirstFile` fallback) still saw it, and so does Nookery.
+#[test]
+fn a_file_waiting_to_be_deleted_still_exists() {
+    let sb = Sandbox::new();
+    let file = sb.new_file("leaving.txt", "user");
+    sb.set_attributes(&file, HIDDEN);
+
+    let handle = sb.delete_pending(&file);
+
+    assert!(hider::exists(&file));
+    assert!(hider::is_hidden(&file));
+    drop(handle);
+    assert!(!hider::exists(&file));
+}
+
+/// The sandbox refuses a user folder that would land outside it, before creating anything.
+#[test]
+fn the_sandbox_refuses_a_user_folder_outside_itself() {
+    // Every escape below points into this folder, so a failure only ever writes here.
+    let outside = tempfile::Builder::new()
+        .prefix("nookery-win-outside-")
+        .tempdir()
+        .unwrap();
+    let target = outside.path().join("x");
+    let absolute = target.to_str().unwrap().to_owned();
+    let name = outside.path().file_name().unwrap().to_str().unwrap();
+    let dotted = format!(r"..\{name}\x");
+    let mut escapes = vec![absolute.clone(), dotted];
+    // Rooted (`\Users\...`): resolved on the current drive, so only tried when that is the
+    // temp folder's drive.
+    let rooted = absolute[2..].to_owned();
+    if std::path::absolute(&rooted).is_ok_and(|p| p == target) {
+        escapes.push(rooted);
+    }
+
+    for nesting in &escapes {
+        let made = std::panic::catch_unwind(|| Sandbox::with_user_under(nesting));
+
+        assert!(made.is_err(), "accepted {nesting}");
+        assert!(!target.exists(), "created a folder for {nesting}");
+    }
 }
 
 #[test]

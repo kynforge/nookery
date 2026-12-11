@@ -8,12 +8,16 @@ use nookery_win::desktop_folders::DesktopFolders;
 use nookery_win::path::wide;
 use std::cell::RefCell;
 use std::fs;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
-use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_DISPOSITION_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileDispositionInfo, SetFileAttributesW, SetFileInformationByHandle,
+};
 
 pub const READONLY: u32 = 0x1;
 pub const HIDDEN: u32 = 0x2;
@@ -37,17 +41,21 @@ impl Sandbox {
     }
 
     /// A sandbox whose user folder is `<root>\<nesting>\user` instead of `<root>\user`.
+    /// `nesting` may hold only plain folder names: no drive, root, `.` or `..`. It is checked
+    /// before anything is created.
     pub fn with_user_under(nesting: &str) -> Self {
+        assert!(
+            Path::new(nesting)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_))),
+            "refusing a nesting that isn't plain folder names: {nesting}"
+        );
         let dir = tempfile::Builder::new()
             .prefix("nookery-win-")
             .tempdir()
             .expect("sandbox folder");
         let root = dir.path().to_str().expect("UTF-8 temp path").to_owned();
         let user = Path::new(&root).join(nesting).join("user");
-        fs::create_dir_all(&user).expect("user folder");
-        for d in ["shared", "elsewhere"] {
-            fs::create_dir(Path::new(&root).join(d)).expect("sandbox subfolder");
-        }
         let user = user.to_str().expect("UTF-8 path").to_owned();
         let sandbox = Self {
             dir,
@@ -55,7 +63,11 @@ impl Sandbox {
             user,
             denied: RefCell::new(Vec::new()),
         };
-        assert!(sandbox.is_inside(&sandbox.user));
+        sandbox.check_inside(&sandbox.user);
+        fs::create_dir_all(&sandbox.user).expect("user folder");
+        for d in ["shared", "elsewhere"] {
+            fs::create_dir(Path::new(&sandbox.root).join(d)).expect("sandbox subfolder");
+        }
         sandbox
     }
 
@@ -121,6 +133,31 @@ impl Sandbox {
         let account = account().expect("USERDOMAIN and USERNAME");
         let out = run(Command::new("icacls").args([path, "/remove:d", &account]));
         assert!(out.status.success(), "icacls /remove:d failed: {out:?}");
+    }
+
+    /// Marks the file for deletion through the returned handle, which keeps it in place until
+    /// it closes: until then the file is waiting to be deleted. (Opening with
+    /// `FILE_FLAG_DELETE_ON_CLOSE` doesn't do this: the mark is only set as that handle closes.)
+    pub fn delete_pending(&self, path: &str) -> fs::File {
+        self.check_inside(path);
+        let file = fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)
+            .expect("open for delete");
+        // The classic disposition, not the POSIX one that removes the name at once.
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: the handle is open with DELETE access, and `info` is live and its size given.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        assert_ne!(ok, 0, "SetFileInformationByHandle failed");
+        file
     }
 
     /// A folder link (a junction, which needs no admin rights) at `link` pointing to `target`.
