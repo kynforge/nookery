@@ -67,15 +67,17 @@ pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<Option<T
 
 /// The error for a body that doesn't parse. Its text is fixed, with only where in the body it
 /// failed: serde_json's own message can quote the body (a title, say), and an error may be
-/// logged.
+/// logged. JSON that isn't a message this build knows (most likely the other process is
+/// another version) says so, apart from a body that isn't JSON at all.
 fn not_a_message(e: serde_json::Error) -> io::Error {
+    let what = match e.classify() {
+        serde_json::error::Category::Data => {
+            "a frame's JSON doesn't fit this version's messages (is the other process another version?)"
+        }
+        _ => "a frame's body is unreadable (not JSON)",
+    };
     io::Error::new(
         ErrorKind::InvalidData,
-        format!(
-            "a frame's body isn't a message ({:?} at line {}, column {})",
-            e.classify(),
-            e.line(),
-            e.column()
-        ),
+        format!("{what}, at line {}, column {}", e.line(), e.column()),
     )
 }

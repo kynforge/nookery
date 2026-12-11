@@ -3,10 +3,12 @@
 use nookery_core::model::{Category, IconSize, NookKind, NookTint, Settings, SortOrder};
 use nookery_ipc::{
     Command, Gradient, Look, Mismatch, NookChange, NookColour, NookSummary, OldNooks, Outcome,
-    PROTOCOL, Status, TidyPlan, ToMain, ToUi, WindowRequest, check_hello, read_frame, write_frame,
+    PROTOCOL, SettingChange, Status, TidyPlan, ToMain, ToUi, WindowRequest, check_hello,
+    read_frame, write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 use std::fmt::Debug;
 use std::io::Cursor;
 
@@ -22,17 +24,11 @@ fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(message: &T) 
 const TITLE: &str = "Ünïcödé 🗂️ 書類 «nook» \"quoted\" \\ back\nline";
 
 fn all_looks() -> [Look; 4] {
-    [Look::Fluent, Look::Glass, Look::Neon, Look::Minimal]
+    Look::ALL
 }
 
 fn all_gradients() -> [Gradient; 5] {
-    [
-        Gradient::Aurora,
-        Gradient::Cyber,
-        Gradient::Ember,
-        Gradient::DeepSpace,
-        Gradient::Matrix,
-    ]
+    Gradient::ALL
 }
 
 fn all_changes() -> Vec<NookChange> {
@@ -45,17 +41,11 @@ fn all_changes() -> Vec<NookChange> {
         NookChange::RolledUp(false),
         NookChange::Collects(None),
         NookChange::Collects(Some(Category::Installers)),
+        NookChange::Unknown,
     ];
     changes.extend(all_looks().map(NookChange::Look));
     changes.extend(all_gradients().map(|g| NookChange::Colour(NookColour::Gradient(g))));
-    for tint in [
-        NookTint::None,
-        NookTint::Blue,
-        NookTint::Green,
-        NookTint::Amber,
-        NookTint::Rose,
-        NookTint::Violet,
-    ] {
+    for tint in NookTint::ALL {
         changes.push(NookChange::Colour(NookColour::Solid(tint)));
     }
     changes.extend([IconSize::Small, IconSize::Medium, IconSize::Large].map(NookChange::IconSize));
@@ -71,8 +61,6 @@ fn all_changes() -> Vec<NookChange> {
     changes
 }
 
-// `..Settings::default()` keeps this building when Settings gains a field (DefaultLook).
-#[allow(clippy::needless_update)]
 fn all_commands() -> Vec<Command> {
     let id = || "a1b2c3".to_owned();
     let mut commands = vec![
@@ -88,15 +76,11 @@ fn all_commands() -> Vec<Command> {
         Command::Tidy,
         Command::UndoTidy,
         Command::ReleaseEverything,
-        Command::SetSettings(Settings::default()),
-        Command::SetSettings(Settings {
-            quick_hide: false,
-            keep_tidy: false,
-            has_welcomed: true,
-            auto_start_decided: true,
-            check_for_updates: false,
-            ..Settings::default()
-        }),
+        Command::OpenNookFolder { id: id() },
+        Command::SetSetting(SettingChange::QuickHide(false)),
+        Command::SetSetting(SettingChange::KeepTidy(true)),
+        Command::SetSetting(SettingChange::CheckForUpdates(false)),
+        Command::SetSetting(SettingChange::Unknown),
         Command::ToggleHidden,
         Command::Exit,
         Command::OpenDataFolder,
@@ -106,8 +90,10 @@ fn all_commands() -> Vec<Command> {
         Command::SetStartWithWindows(false),
         Command::BringNooksOver,
         Command::ShowLeftovers,
+        Command::Unknown,
     ];
     commands.extend(all_looks().map(Command::ApplyLookToAll));
+    commands.extend(all_looks().map(|l| Command::SetSetting(SettingChange::DefaultLook(l))));
     commands.extend(
         all_changes()
             .into_iter()
@@ -207,6 +193,7 @@ fn every_outcome_round_trips() {
         Outcome::NotAllBack,
         Outcome::Refused("not in this build yet".into()),
         Outcome::Refused(String::new()),
+        Outcome::Unknown,
     ] {
         round_trip(&outcome);
         round_trip(&ToUi::Outcome {
@@ -226,6 +213,7 @@ fn every_to_ui_message_round_trips() {
         leftovers: usize::MAX,
     });
     full.settings.has_welcomed = true;
+    full.settings.default_look = Look::Minimal;
     for message in [
         ToUi::Hello {
             protocol: PROTOCOL,
@@ -319,5 +307,255 @@ fn any_other_protocol_fails_the_handshake() {
                 theirs
             })
         );
+    }
+}
+
+fn read_one<T: DeserializeOwned>(json: &serde_json::Value) -> std::io::Result<Option<T>> {
+    let body = serde_json::to_vec(json).unwrap();
+    let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+    bytes.extend(body);
+    read_frame(&mut Cursor::new(bytes))
+}
+
+/// `Hello` and `Close` never change, whatever the protocol: they are how two builds find out
+/// they differ. If this test fails, put them back.
+#[test]
+fn hello_and_close_have_fixed_json() {
+    let to_ui = serde_json::to_value(ToUi::Hello {
+        protocol: 7,
+        version: "0.2.0".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        to_ui,
+        json!({"type": "Hello", "Protocol": 7, "Version": "0.2.0"})
+    );
+    let to_main = serde_json::to_value(ToMain::Hello { protocol: 7 }).unwrap();
+    assert_eq!(to_main, json!({"type": "Hello", "Protocol": 7}));
+    assert_eq!(
+        serde_json::to_value(ToUi::Close).unwrap(),
+        json!({"type": "Close"})
+    );
+}
+
+#[test]
+fn unknown_fields_are_ignored_and_missing_ones_take_their_defaults() {
+    let got: ToUi = read_one(&json!({
+        "type": "Status",
+        "FromTheFuture": {"deep": [1, 2]},
+        "Loose": 4,
+        "Nooks": [{"Id": "n1", "Title": "Stuff", "Sparkle": true}],
+        "Tidy": {"Loose": 4, "Extra": null},
+        "OldNooks": {"Leftovers": 3},
+    }))
+    .unwrap()
+    .unwrap();
+    let ToUi::Status(status) = got else {
+        panic!("not a Status")
+    };
+    assert_eq!(status.loose, 4);
+    assert_eq!(status.start_with_windows, None);
+    assert_eq!(status.settings, Settings::default());
+    assert_eq!(
+        status.tidy,
+        TidyPlan {
+            rows: vec![],
+            loose: 4,
+            shared: 0
+        }
+    );
+    assert_eq!(
+        status.old_nooks,
+        Some(OldNooks {
+            leftovers: 3,
+            ..OldNooks::default()
+        })
+    );
+    let nook = &status.nooks[0];
+    assert_eq!((nook.id.as_str(), nook.title.as_str()), ("n1", "Stuff"));
+    assert_eq!(nook.folder, None);
+    assert_eq!(nook.collects, None);
+    assert_eq!(nook.look, Look::Fluent);
+    assert_eq!(nook.colour, NookColour::Solid(NookTint::None));
+
+    // Unknown fields on a message and inside a command, too.
+    let got: ToMain = read_one(&json!({
+        "type": "Command", "Seq": 2, "Urgent": true,
+        "Command": {"RenameNook": {"Id": "n1", "Title": "T", "Why": "x"}},
+    }))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        got,
+        ToMain::Command {
+            seq: 2,
+            command: Command::RenameNook {
+                id: "n1".into(),
+                title: "T".into()
+            }
+        }
+    );
+}
+
+#[test]
+fn unknown_values_read_as_their_fallbacks() {
+    let nook = |look: serde_json::Value, colour: serde_json::Value| -> NookSummary {
+        serde_json::from_value(json!({"Id": "n", "Look": look, "Colour": colour})).unwrap()
+    };
+    let n = nook(json!("Holo"), json!({"Gradient": "Rainbow"}));
+    assert_eq!((n.look, n.colour), (Look::Fluent, NookColour::default()));
+    let n = nook(json!(3), json!({"Solid": "Plaid"}));
+    assert_eq!((n.look, n.colour), (Look::Fluent, NookColour::default()));
+    let n = nook(json!("Neon"), json!({"Sparkles": 1}));
+    assert_eq!((n.look, n.colour), (Look::Neon, NookColour::default()));
+    let n = nook(json!("Glass"), json!({"Gradient": "Ember"}));
+    assert_eq!(
+        (n.look, n.colour),
+        (Look::Glass, NookColour::Gradient(Gradient::Ember))
+    );
+
+    let cases: [(serde_json::Value, ToMain); 5] = [
+        (
+            json!({"type": "Command", "Seq": 1, "Command": "Teleport"}),
+            ToMain::Command {
+                seq: 1,
+                command: Command::Unknown,
+            },
+        ),
+        (
+            json!({"type": "Command", "Seq": 1, "Command": {"SetSetting": "Sparkle"}}),
+            ToMain::Command {
+                seq: 1,
+                command: Command::SetSetting(SettingChange::Unknown),
+            },
+        ),
+        (
+            json!({"type": "Command", "Seq": 1, "Command": {"SetSetting": {"DefaultLook": "Holo"}}}),
+            ToMain::Command {
+                seq: 1,
+                command: Command::SetSetting(SettingChange::DefaultLook(Look::Fluent)),
+            },
+        ),
+        (
+            json!({"type": "Command", "Seq": 1, "Command": {"ApplyLookToAll": "Holo"}}),
+            ToMain::Command {
+                seq: 1,
+                command: Command::ApplyLookToAll(Look::Fluent),
+            },
+        ),
+        (
+            json!({"type": "Command", "Seq": 1, "Command": {"SetNook": {"Id": "n", "Change": "Wobble"}}}),
+            ToMain::Command {
+                seq: 1,
+                command: Command::SetNook {
+                    id: "n".into(),
+                    change: NookChange::Unknown,
+                },
+            },
+        ),
+    ];
+    for (json, want) in cases {
+        assert_eq!(read_one::<ToMain>(&json).unwrap(), Some(want), "{json}");
+    }
+
+    let got: ToUi = read_one(&json!({"type": "Outcome", "Seq": 4, "Outcome": "Exploded"}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got,
+        ToUi::Outcome {
+            seq: 4,
+            outcome: Outcome::Unknown
+        }
+    );
+    let got: ToUi = read_one(&json!({"type": "Open", "Window": "Store"}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got,
+        ToUi::Open {
+            window: WindowRequest::Unknown
+        }
+    );
+}
+
+const PLANTED: &str = "C:\\Users\\Secret\\Desktop\\Plans.docx";
+
+#[test]
+fn errors_never_quote_the_body() {
+    let planted = PLANTED.to_owned();
+    for json in [
+        json!({"type": "Hello", "Protocol": planted}),
+        json!({"type": "Command", "Seq": 1, "Command": {"RenameNook": {"Id": 5, "Title": planted}}}),
+        json!({"type": "Command", "Seq": 1, "Command": {planted.clone(): {"Title": planted}}}),
+        json!({"type": "Command", "Seq": planted, "Command": "Exit"}),
+        json!({"type": "Log", "Message": [planted], "Code": null}),
+    ] {
+        let err = read_one::<ToMain>(&json).unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains("Secret"), "{text}");
+        assert!(text.contains("another version"), "{text}");
+    }
+    // Not JSON at all, with the path in it.
+    let mut body = b"{\"type\": \"Log\", ".to_vec();
+    body.extend(planted.as_bytes());
+    let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+    bytes.extend(body);
+    let err = read_frame::<ToMain>(&mut Cursor::new(bytes)).unwrap_err();
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains("Secret"), "{text}");
+    assert!(text.contains("unreadable"), "{text}");
+}
+
+#[test]
+fn debug_never_prints_a_title_or_folder() {
+    let mut s = status(vec![summary(NookKind::Folder)]);
+    s.nooks[0].title = "Secret plans".into();
+    s.nooks[0].folder = Some("C:\\Users\\Secret".into());
+    let messages = [
+        format!("{:?}", ToUi::Status(s)),
+        format!(
+            "{:?}",
+            ToMain::Command {
+                seq: 1,
+                command: Command::RenameNook {
+                    id: "n".into(),
+                    title: "Secret plans".into()
+                }
+            }
+        ),
+        format!(
+            "{:?}",
+            Command::SetNook {
+                id: "n".into(),
+                change: NookChange::Title("Secret plans".into())
+            }
+        ),
+    ];
+    for text in messages {
+        assert!(!text.contains("Secret"), "{text}");
+        assert!(text.contains("chars>"), "{text}");
+    }
+}
+
+#[test]
+fn kinds_name_the_message_and_nothing_else() {
+    let rename = Command::RenameNook {
+        id: "n".into(),
+        title: "Secret".into(),
+    };
+    assert_eq!(rename.kind(), "RenameNook");
+    assert_eq!(
+        ToMain::Command {
+            seq: 1,
+            command: rename
+        }
+        .kind(),
+        "Command"
+    );
+    assert_eq!(ToUi::Status(status(vec![])).kind(), "Status");
+    for command in all_commands() {
+        assert!(!command.kind().is_empty());
+        assert!(format!("{command:?}").starts_with(command.kind()));
     }
 }

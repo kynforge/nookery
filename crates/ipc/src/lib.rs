@@ -15,13 +15,22 @@ pub mod messages;
 
 pub use frame::{MAX_FRAME, read_frame, write_frame};
 pub use messages::{
-    Command, Gradient, Look, NookChange, NookColour, NookSummary, OldNooks, Outcome, Status,
-    TidyPlan, ToMain, ToUi, WindowRequest,
+    Command, Gradient, Look, NookChange, NookColour, NookSummary, OldNooks, Outcome, SettingChange,
+    Status, TidyPlan, ToMain, ToUi, WindowRequest,
 };
 
-/// The protocol's version. Bumped on any change that an older peer would misread: a
-/// message, variant or field renamed, removed or given a new meaning. Both processes ship in
-/// one package, so they differ only when an update replaced one while the other ran.
+/// The protocol's version. Both processes ship in one package, so they differ only when an
+/// update replaced one while the other ran; the handshake then closes the connection.
+///
+/// Bump it on any change that an older peer would misread or refuse:
+/// - a message, variant or field renamed, removed or given a new meaning;
+/// - a new variant that carries a value (an older peer's `#[serde(other)]` catches only unit
+///   ones, so the whole frame fails);
+/// - a new field the reader can't do without (an older writer leaves it out, and the reader
+///   fills in its default).
+///
+/// A new unit variant, or a new field whose default is right, needs no bump. `Hello` and
+/// `Close` never change shape, so any two builds can always tell they differ.
 pub const PROTOCOL: u32 = 1;
 
 /// The peer speaks another protocol: the connection closes (and the UI is started afresh).
