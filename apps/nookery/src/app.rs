@@ -52,7 +52,7 @@ use crate::commands::{
 };
 use crate::menus::{self, ItemCommand, NookCommand, TrayCommand};
 use crate::tray::{self, Tray};
-use crate::ui_host::{UiEvent, UiHost};
+use crate::ui_host::{self, UiEvent, UiHost};
 use crate::{log, places};
 use nookery_core::drops::{self, DropContext, DropEffect, DropPlan};
 use nookery_core::items::{self, ItemInfo, ItemMetrics};
@@ -151,6 +151,13 @@ const RETRY_MS: u32 = 100;
 /// long after it shows.
 #[cfg(debug_assertions)]
 const TEST_MENU_CLOSE_TIMER: usize = 5;
+// 6 is the UI host's `HELLO_TIMER`.
+/// The status listeners hear of changes this long after the first, so a burst of changes
+/// builds one status. Runs only while a change waits to be told.
+const STATUS_TIMER: usize = 7;
+const STATUS_MS: u32 = 50;
+/// The longest nook title, in characters.
+const MAX_TITLE: usize = 256;
 
 /// 0.1.4's `FindFree` spacing.
 const SPACING: f64 = 16.0;
@@ -651,6 +658,8 @@ pub struct App {
     /// The loose count the listeners last heard, so a desktop-only change that alters it is
     /// told too.
     last_loose: Option<usize>,
+    /// A change waits for [`STATUS_TIMER`] to be told to the listeners.
+    status_waiting: bool,
     /// The UI process (Settings, Welcome, Tidy), while one runs.
     ui: UiHost,
     /// The status listener that sends the UI each new status.
@@ -783,6 +792,7 @@ impl App {
                 status_listeners: Vec::new(),
                 next_listener: 0,
                 last_loose: None,
+                status_waiting: false,
                 ui: UiHost::new(hwnd, WM_UI, sandbox),
                 ui_listener: None,
                 closed: false,
@@ -1018,6 +1028,8 @@ impl App {
                     } else {
                         Outcome::Refused("the settings window hasn't said hello".to_owned())
                     };
+                    // Any status the command changed goes first.
+                    self.tell_status();
                     self.ui.send(nookery_ipc::ToUi::Outcome { seq, outcome });
                 }
                 UiEvent::Closed(end) => {
@@ -1041,6 +1053,9 @@ impl App {
             return Outcome::Refused("Nookery is closing".to_owned());
         }
         let tidy = window == WindowRequest::Tidy;
+        if self.ui.replace_if_stuck() {
+            self.forget_ui_listener();
+        }
         match self.ui.open(window) {
             Ok(()) => Outcome::Started,
             Err(e) => {
@@ -1080,6 +1095,8 @@ impl App {
                 unsafe { KillTimer(self.hwnd, REFRESH_TIMER) };
                 self.sync_windows();
             }
+            STATUS_TIMER => self.tell_status(),
+            ui_host::HELLO_TIMER => self.ui.hello_overdue(),
             _ => {}
         }
     }
@@ -1743,13 +1760,12 @@ impl App {
         }
     }
 
-    /// `RenameNook`: a trimmed, non-empty title.
+    /// `RenameNook`: a trimmed, non-empty title (see [`clean_title`]).
     fn rename_nook_to(&mut self, id: &str, title: &str) {
-        let title = title.trim();
+        let title = clean_title(title);
         if title.is_empty() || self.closed {
             return;
         }
-        let title = title.to_owned();
         self.set(id, |n| n.title = title);
     }
 
@@ -2018,7 +2034,7 @@ impl App {
                 Outcome::Started
             }
             Command::RenameNook { id, title } => {
-                if title.trim().is_empty() {
+                if clean_title(&title).is_empty() {
                     return refused("a nook's title can't be empty");
                 }
                 if no_such_nook(self, &id) {
@@ -2136,7 +2152,7 @@ impl App {
     fn set_nook(&mut self, id: &str, change: NookChange) -> Outcome {
         match change {
             NookChange::Title(title) => {
-                if title.trim().is_empty() {
+                if clean_title(&title).is_empty() {
                     return Outcome::Refused("a nook's title can't be empty".to_owned());
                 }
                 self.rename_nook_to(id, &title);
@@ -2275,7 +2291,22 @@ impl App {
     }
 
     /// Tells the listeners, if there are any (a status reads the desktop folders).
+    /// Something the status shows changed: the listeners hear of it [`STATUS_MS`] later, with
+    /// whatever else changed meanwhile.
     fn status_changed(&mut self) {
+        if self.status_listeners.is_empty() || self.closed || self.status_waiting {
+            return;
+        }
+        self.status_waiting = true;
+        unsafe { SetTimer(self.hwnd, STATUS_TIMER, STATUS_MS, None) };
+    }
+
+    /// Tells the listeners a fresh status now, if a change waits.
+    fn tell_status(&mut self) {
+        if !std::mem::take(&mut self.status_waiting) {
+            return;
+        }
+        unsafe { KillTimer(self.hwnd, STATUS_TIMER) };
         if self.status_listeners.is_empty() || self.closed {
             return;
         }
@@ -2325,7 +2356,7 @@ impl App {
             .filter(|n| !n.is_empty());
         let nook = Nook {
             id: new_id(),
-            title: name.unwrap_or_else(|| folder.to_owned()),
+            title: clean_title(&name.unwrap_or_else(|| folder.to_owned())),
             kind: NookKind::Folder,
             folder_path: Some(folder.to_owned()),
             items: Vec::new(),
@@ -2460,7 +2491,13 @@ impl App {
         // The UI's windows close first: it holds nothing of its own to save.
         self.forget_ui_listener();
         self.ui.close();
-        for timer in [SAVE_TIMER, TICK_TIMER, REFRESH_TIMER, RETRY_TIMER] {
+        for timer in [
+            SAVE_TIMER,
+            TICK_TIMER,
+            REFRESH_TIMER,
+            RETRY_TIMER,
+            STATUS_TIMER,
+        ] {
             unsafe { KillTimer(self.hwnd, timer) };
         }
         self.ticking = false;
@@ -3433,8 +3470,26 @@ fn primary(displays: &[Display]) -> Option<Display> {
         .cloned()
 }
 
+/// A nook's title as kept: no control characters (each becomes a space), trimmed, and at
+/// most [`MAX_TITLE`] characters.
+fn clean_title(title: &str) -> String {
+    let one_line: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    one_line
+        .trim()
+        .chars()
+        .take(MAX_TITLE)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
 /// `UniqueTitle`: "New nook", then "New nook 2" and so on.
 fn unique_title(layout: &Layout, base: &str) -> String {
+    let base = clean_title(base);
+    let base = base.as_str();
     let mut title = base.to_owned();
     let mut i = 2;
     while layout.nooks.iter().any(|n| n.title == title) {
@@ -3549,6 +3604,19 @@ mod tests {
                 .collect(),
             ..Layout::default()
         }
+    }
+
+    #[test]
+    fn titles_lose_control_characters_and_stop_at_256_characters() {
+        assert_eq!(clean_title("  Work\tstuff\r\n "), "Work stuff");
+        assert_eq!(clean_title("a\u{7}b"), "a b");
+        assert_eq!(clean_title("\n\t"), "");
+        let long = "é".repeat(400);
+        assert_eq!(clean_title(&long).chars().count(), MAX_TITLE);
+        assert_eq!(
+            clean_title(&format!("{}  x", "a".repeat(255))),
+            "a".repeat(255)
+        );
     }
 
     #[test]

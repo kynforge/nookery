@@ -16,6 +16,18 @@
 //! - **Ending.** A malformed frame, or the UI exiting or crashing, ends the connection; the
 //!   next request starts a fresh UI. [`UiHost::close`] (the app is exiting) sends `Close`,
 //!   gives the UI a moment to go, then closes its job, which ends it.
+//! - **Limits.** A UI that misbehaves is ended (dropping its link closes its job), with one
+//!   line in the log, and the next request starts a fresh one:
+//!   - it sends more than [`MAX_ARRIVED`] messages or [`MAX_ARRIVED_BYTES`] before the app
+//!     takes them (the app is busy in a nook's menu, say);
+//!   - it stops reading, so more than [`nookery_ipc::connection::MAX_PENDING`] messages wait for it;
+//!   - it says no `Hello` within [`HELLO_WAIT`] of starting;
+//!   - an `Open` sent to it is still unread [`OPEN_WAIT`] later, when the user asks for a
+//!     window again.
+//!
+//!   The hidden window is posted `message` only when what arrived goes from empty to not, so
+//!   a flood of frames is one wake-up. Log lines are written on the reader thread, at most
+//!   [`MAX_LOGS`] a minute.
 //!
 //! **Focus (for the UI side, Task 5).** Windows lets a process take the foreground only if the
 //! foreground process allows it. The main process calls `AllowSetForegroundWindow(ui pid)`
@@ -28,7 +40,8 @@
 //! **Trust.** No message from the UI carries a path. Every command goes through
 //! `App::run_command`, which checks every id, title and number. Log lines from the UI are
 //! written with a "UI: " prefix, and only if they hold no `\`, `/` or `:` (a cheap guard
-//! against a path slipping into the log).
+//! against a path slipping into the log). A message to the UI too big for a frame is left
+//! out, and logged.
 
 use crate::child::{self, Process};
 use crate::commands::WindowRequest;
@@ -37,9 +50,11 @@ use nookery_ipc::{Connection, PROTOCOL, Sender, Status, ToMain, ToUi};
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, KillTimer, PostMessageW, SetTimer,
+};
 
 /// The UI's executable, beside `nookery.exe`.
 const UI_EXE: &str = "nookery-ui.exe";
@@ -55,6 +70,23 @@ const LET_GO: Duration = Duration::from_secs(2);
 /// The longest log line taken from the UI.
 const MAX_LOG: usize = 300;
 
+/// The most log lines taken from the UI a minute; the rest are left out, with one line
+/// saying so.
+pub const MAX_LOGS: u32 = 20;
+const LOG_WINDOW: Duration = Duration::from_secs(60);
+
+/// The most messages, and bytes of them, that wait for the app to take them.
+pub const MAX_ARRIVED: usize = 64;
+pub const MAX_ARRIVED_BYTES: usize = 2 * 1024 * 1024;
+
+/// How long a new UI has to say `Hello`. The hidden window's timer [`HELLO_TIMER`] tells the
+/// app ([`UiHost::hello_overdue`]); it runs only while a UI is starting.
+pub const HELLO_WAIT: Duration = Duration::from_secs(10);
+pub const HELLO_TIMER: usize = 6;
+
+/// How long an `Open` may stay unread before the next request replaces the UI.
+pub const OPEN_WAIT: Duration = Duration::from_secs(5);
+
 /// What happened on the UI's connection, for the app to act on.
 pub enum UiEvent {
     /// The UI said hello with this protocol.
@@ -63,15 +95,136 @@ pub enum UiEvent {
         seq: u32,
         command: nookery_ipc::Command,
     },
-    /// The connection ended: `None` cleanly (the UI exited), or how it broke.
-    Closed(Option<ErrorKind>),
+    /// The connection ended, or was given up on.
+    Closed(End),
+}
+
+/// How a UI's connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// The UI exited.
+    Clean,
+    /// A malformed frame.
+    Unreadable,
+    /// The pipe broke inside a frame.
+    Broken,
+    /// It sent more than the app takes at once.
+    SentTooMuch,
+    /// It stopped reading.
+    StoppedReading,
+}
+
+impl End {
+    fn of(error: Option<ErrorKind>) -> End {
+        match error {
+            None => End::Clean,
+            Some(ErrorKind::InvalidData) => End::Unreadable,
+            Some(_) => End::Broken,
+        }
+    }
+}
+
+/// A message from the UI, as the reader thread hands it over.
+enum Got {
+    Hello(u32),
+    Command {
+        seq: u32,
+        command: nookery_ipc::Command,
+    },
+    Closed(End),
 }
 
 /// What the reader thread hands over, by the connection's generation.
 #[derive(Default)]
 struct Arrived {
-    messages: Vec<(u64, ToMain)>,
-    closed: Vec<(u64, Option<ErrorKind>)>,
+    got: Vec<(u64, Got)>,
+    /// Messages (not ends) in `got`, and their size as frames.
+    messages: usize,
+    bytes: usize,
+    /// The window was posted, and hasn't taken `got` since.
+    posted: bool,
+    /// The generation that sent too much: what it sends from then on is dropped.
+    overflowed: Option<u64>,
+}
+
+impl Arrived {
+    /// Takes `got`, ready for more.
+    fn take(&mut self) -> Vec<(u64, Got)> {
+        self.messages = 0;
+        self.bytes = 0;
+        self.posted = false;
+        std::mem::take(&mut self.got)
+    }
+}
+
+/// Where what arrives is kept, and the window to wake.
+struct Inbox {
+    arrived: Mutex<Arrived>,
+    hwnd: usize,
+    message: u32,
+}
+
+impl Inbox {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Arrived> {
+        self.arrived.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Posts the window, unless it was posted and hasn't taken what arrived yet.
+    fn wake(&self, arrived: &mut Arrived) {
+        if !arrived.posted {
+            arrived.posted = true;
+            // SAFETY: posting to a window that has gone fails harmlessly.
+            unsafe { PostMessageW(self.hwnd as HWND, self.message, 0, 0) };
+        }
+    }
+
+    /// A message from generation `g`, `bytes` long as a frame.
+    fn message(&self, g: u64, got: Got, bytes: usize) {
+        let mut arrived = self.lock();
+        if arrived.overflowed == Some(g) {
+            return;
+        }
+        if arrived.messages >= MAX_ARRIVED || arrived.bytes + bytes > MAX_ARRIVED_BYTES {
+            arrived.overflowed = Some(g);
+            arrived.got.retain(|(from, _)| *from != g);
+            arrived.got.push((g, Got::Closed(End::SentTooMuch)));
+        } else {
+            arrived.messages += 1;
+            arrived.bytes += bytes;
+            arrived.got.push((g, got));
+        }
+        self.wake(&mut arrived);
+    }
+
+    fn closed(&self, g: u64, end: End) {
+        let mut arrived = self.lock();
+        if arrived.overflowed != Some(g) {
+            arrived.got.push((g, Got::Closed(end)));
+        }
+        self.wake(&mut arrived);
+    }
+}
+
+/// Log lines from the UI in the current minute.
+struct LogLimit {
+    began: Instant,
+    lines: u32,
+}
+
+impl LogLimit {
+    /// Whether a line may be written now; the first one over the limit writes a line saying
+    /// the rest are left out.
+    fn allow(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.began) >= LOG_WINDOW {
+            self.began = now;
+            self.lines = 0;
+        }
+        self.lines = self.lines.saturating_add(1);
+        if self.lines == MAX_LOGS + 1 {
+            log::line("UI: more log lines were left out (too many).");
+        }
+        self.lines <= MAX_LOGS
+    }
 }
 
 struct Link {
@@ -82,15 +235,37 @@ struct Link {
     greeted: bool,
     /// Windows asked for before its `Hello`.
     waiting: Vec<WindowRequest>,
+    /// The earliest `Open` not yet known to be written: when it was sent, and its place in
+    /// the connection's queue.
+    open_sent: Option<(Instant, u64)>,
+    /// Messages skipped for their size, as last logged.
+    skipped: u32,
+}
+
+impl Link {
+    fn send_open(&mut self, window: WindowRequest) {
+        // SAFETY: no preconditions; a pid that has gone fails harmlessly.
+        unsafe { AllowSetForegroundWindow(self.process.pid) };
+        self.connection.send(ToUi::Open { window });
+        let written = self.connection.written();
+        if self.open_sent.is_none_or(|(_, n)| written >= n) {
+            self.open_sent = Some((Instant::now(), self.connection.queued()));
+        }
+    }
+
+    /// An `Open` has stayed unread for `wait`.
+    fn stuck(&self, wait: Duration) -> bool {
+        self.open_sent
+            .is_some_and(|(at, n)| self.connection.written() < n && at.elapsed() >= wait)
+    }
 }
 
 pub struct UiHost {
     hwnd: HWND,
-    message: u32,
     sandbox: bool,
     link: Option<Link>,
     generation: u64,
-    arrived: Arc<Mutex<Arrived>>,
+    inbox: Arc<Inbox>,
 }
 
 impl UiHost {
@@ -98,11 +273,14 @@ impl UiHost {
     pub fn new(hwnd: HWND, message: u32, sandbox: bool) -> UiHost {
         UiHost {
             hwnd,
-            message,
             sandbox,
             link: None,
             generation: 0,
-            arrived: Arc::default(),
+            inbox: Arc::new(Inbox {
+                arrived: Mutex::default(),
+                hwnd: hwnd as usize,
+                message,
+            }),
         }
     }
 
@@ -112,13 +290,28 @@ impl UiHost {
         self.link.as_ref().map(|l| l.process.pid)
     }
 
+    /// The UI was sent an `Open` it still hasn't read [`OPEN_WAIT`] later: ends it, so the
+    /// next request starts a fresh one. True if it did (the app forgets its listener).
+    pub fn replace_if_stuck(&mut self) -> bool {
+        let wait = test_ms("NOOKERY_TEST_UI_OPEN_MS", self.sandbox).unwrap_or(OPEN_WAIT);
+        if !self
+            .link
+            .as_ref()
+            .is_some_and(|l| l.greeted && l.stuck(wait))
+        {
+            return false;
+        }
+        log::line("The settings window stopped answering: starting a new one.");
+        self.link = None;
+        true
+    }
+
     /// Opens `window`, starting the UI if none runs. An error only when it couldn't start.
     pub fn open(&mut self, window: WindowRequest) -> io::Result<()> {
         if let Some(link) = &mut self.link {
             if link.greeted {
-                // SAFETY: no preconditions; a pid that has gone fails harmlessly.
-                unsafe { AllowSetForegroundWindow(link.process.pid) };
-                link.connection.send(ToUi::Open { window });
+                link.send_open(window);
+                self.check();
             } else if !link.waiting.contains(&window) {
                 link.waiting.push(window);
             }
@@ -154,57 +347,98 @@ impl UiHost {
         unsafe { AllowSetForegroundWindow(child.process.pid) };
         self.generation += 1;
         let generation = self.generation;
-        let wake = self.hwnd as usize;
-        let message = self.message;
-        let (on_message, on_closed) = (self.arrived.clone(), self.arrived.clone());
-        let connection = Connection::new(
+        let (on_message, on_closed) = (self.inbox.clone(), self.inbox.clone());
+        let logs = Mutex::new(LogLimit {
+            began: Instant::now(),
+            lines: 0,
+        });
+        // Dropping `child.process` on an error closes its job, which ends the UI.
+        let connection = Connection::try_new(
             child.stdout,
             child.stdin,
-            move |m: ToMain| {
-                lock(&on_message).messages.push((generation, m));
-                // SAFETY: posting to a window that has gone fails harmlessly.
-                unsafe { PostMessageW(wake as HWND, message, 0, 0) };
+            move |m: ToMain| match m {
+                ToMain::Hello { protocol } => {
+                    on_message.message(generation, Got::Hello(protocol), 16);
+                }
+                ToMain::Command { seq, command } => {
+                    let bytes = frame_len(&command);
+                    on_message.message(generation, Got::Command { seq, command }, bytes);
+                }
+                // Written here, on the reader thread: the app's thread never waits on them.
+                ToMain::Log { message, code } => {
+                    let mut logs = logs.lock().unwrap_or_else(|e| e.into_inner());
+                    if logs.allow(Instant::now()) {
+                        log::report(&ui_log_line(&message), code);
+                    }
+                }
+                ToMain::Unknown => {}
             },
             move |end: Option<io::Error>| {
-                lock(&on_closed)
-                    .closed
-                    .push((generation, end.map(|e| e.kind())));
-                // SAFETY: as above.
-                unsafe { PostMessageW(wake as HWND, message, 0, 0) };
+                on_closed.closed(generation, End::of(end.map(|e| e.kind())));
             },
-        );
+        )?;
         log::line("Started the settings window's process.");
+        let hello_wait = test_ms("NOOKERY_TEST_UI_HELLO_MS", self.sandbox).unwrap_or(HELLO_WAIT);
+        // SAFETY: the hidden window is ours.
+        unsafe { SetTimer(self.hwnd, HELLO_TIMER, hello_wait.as_millis() as u32, None) };
         self.link = Some(Link {
             generation,
             connection,
             process: child.process,
             greeted: false,
             waiting: vec![window],
+            open_sent: None,
+            skipped: 0,
         });
         Ok(())
     }
 
+    /// [`HELLO_TIMER`] fired: a UI that hasn't said hello yet is ended; the next request
+    /// starts a fresh one.
+    pub fn hello_overdue(&mut self) {
+        self.stop_hello_timer();
+        if self.link.as_ref().is_some_and(|l| !l.greeted) {
+            log::line("The settings window didn't say hello in time: it was ended.");
+            self.link = None;
+        }
+    }
+
+    fn stop_hello_timer(&self) {
+        // SAFETY: the hidden window is ours; a timer that isn't set is ignored.
+        unsafe { KillTimer(self.hwnd, HELLO_TIMER) };
+    }
+
     /// What arrived from the running UI since last asked, in order; anything from an earlier
-    /// one is dropped. Log lines are written here.
+    /// one is dropped.
     pub fn take_events(&mut self) -> Vec<UiEvent> {
-        let arrived = std::mem::take(&mut *lock(&self.arrived));
+        let got = self.inbox.lock().take();
         let Some(generation) = self.link.as_ref().map(|l| l.generation) else {
             return Vec::new();
         };
         let mut events = Vec::new();
-        for (g, m) in arrived.messages {
+        for (g, m) in got {
             if g != generation {
                 continue;
             }
             match m {
-                ToMain::Hello { protocol } => events.push(UiEvent::Hello(protocol)),
-                ToMain::Command { seq, command } => events.push(UiEvent::Command { seq, command }),
-                ToMain::Log { message, code } => log_from_ui(&message, code),
-                ToMain::Unknown => {}
+                Got::Hello(protocol) => events.push(UiEvent::Hello(protocol)),
+                Got::Command { seq, command } => events.push(UiEvent::Command { seq, command }),
+                Got::Closed(end) => {
+                    events.push(UiEvent::Closed(end));
+                    return events;
+                }
             }
         }
-        if let Some(&(_, end)) = arrived.closed.iter().find(|(g, _)| *g == generation) {
-            events.push(UiEvent::Closed(end));
+        if let Some(link) = &mut self.link {
+            if link.connection.overflowed() {
+                events.push(UiEvent::Closed(End::StoppedReading));
+            } else {
+                let skipped = link.connection.skipped();
+                if skipped != link.skipped {
+                    link.skipped = skipped;
+                    log::line("A message to the settings window was too big: it was left out.");
+                }
+            }
         }
         events
     }
@@ -219,16 +453,18 @@ impl UiHost {
             version: env!("CARGO_PKG_VERSION").to_owned(),
         });
         link.connection.send_latest(ToUi::Status(status));
-        // SAFETY: no preconditions.
-        unsafe { AllowSetForegroundWindow(link.process.pid) };
         for window in std::mem::take(&mut link.waiting) {
-            link.connection.send(ToUi::Open { window });
+            link.send_open(window);
         }
-        Some(link.connection.sender())
+        let sender = link.connection.sender();
+        self.stop_hello_timer();
+        self.check();
+        Some(sender)
     }
 
     /// The UI's `Hello` didn't match: tells it so and lets it go.
     pub fn refuse(&mut self) {
+        self.stop_hello_timer();
         let Some(link) = self.link.take() else {
             return;
         };
@@ -245,6 +481,17 @@ impl UiHost {
     pub fn send(&self, message: ToUi) {
         if let Some(link) = self.link.as_ref().filter(|l| l.greeted) {
             link.connection.send(message);
+            self.check();
+        }
+    }
+
+    /// A connection that stopped taking messages, or skipped one, is told to the app through
+    /// [`UiHost::take_events`]: wakes it for that.
+    fn check(&self) {
+        if let Some(link) = &self.link
+            && (link.connection.overflowed() || link.connection.skipped() != link.skipped)
+        {
+            self.inbox.wake(&mut self.inbox.lock());
         }
     }
 
@@ -253,22 +500,26 @@ impl UiHost {
         self.link.as_ref().is_some_and(|l| l.greeted)
     }
 
-    /// The connection ended (`UiEvent::Closed`): forgets the UI, ending its process if it
-    /// still runs.
-    pub fn closed(&mut self, end: Option<ErrorKind>) {
+    /// The connection ended or was given up on (`UiEvent::Closed`): forgets the UI, ending
+    /// its process if it still runs.
+    pub fn closed(&mut self, end: End) {
+        self.stop_hello_timer();
         if self.link.take().is_none() {
             return;
         }
         log::line(match end {
-            None => "The settings window closed.",
-            Some(ErrorKind::InvalidData) => "The settings window sent something unreadable.",
-            Some(_) => "The settings window's connection broke.",
+            End::Clean => "The settings window closed.",
+            End::Unreadable => "The settings window sent something unreadable.",
+            End::Broken => "The settings window's connection broke.",
+            End::SentTooMuch => "The settings window sent too much at once: it was ended.",
+            End::StoppedReading => "The settings window stopped reading: it was ended.",
         });
     }
 
     /// The app is exiting: sends `Close`, waits a moment for the UI to go by itself, then
     /// ends it.
     pub fn close(&mut self) {
+        self.stop_hello_timer();
         let Some(link) = self.link.take() else {
             return;
         };
@@ -276,6 +527,35 @@ impl UiHost {
         link.connection.close(CLOSE_FLUSH);
         link.process.wait(CLOSE_EXIT);
         // Dropping the process closes its job: a UI still running ends here.
+    }
+}
+
+/// How long `name` says to wait, in a development build's sandbox run (the tests).
+fn test_ms(name: &str, sandbox: bool) -> Option<Duration> {
+    if !cfg!(debug_assertions) || !sandbox {
+        return None;
+    }
+    let ms = std::env::var(name).ok()?.parse::<u64>().ok()?;
+    Some(Duration::from_millis(ms))
+}
+
+/// A command's size as a frame (what it was read from, near enough).
+fn frame_len(command: &nookery_ipc::Command) -> usize {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A command too big to write again is as big as a frame gets.
+    match nookery_ipc::write_frame(&mut count, command) {
+        Ok(()) => count.0,
+        Err(_) => nookery_ipc::MAX_FRAME,
     }
 }
 
@@ -294,10 +574,6 @@ fn let_go(link: Link) {
             process.wait(LET_GO);
             drop(process);
         });
-}
-
-fn lock(arrived: &Mutex<Arrived>) -> std::sync::MutexGuard<'_, Arrived> {
-    arrived.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Where the UI's executable is: beside `nookery.exe`, or in a development build's sandbox
@@ -320,11 +596,6 @@ fn plain_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-/// Writes a log line from the UI, unless it could hold a path.
-fn log_from_ui(message: &str, code: Option<u32>) {
-    log::report(&ui_log_line(message), code);
 }
 
 /// The line written for a log message from the UI.
@@ -358,6 +629,66 @@ mod tests {
         }
         assert_eq!(ui_log_line("two\nlines"), "UI: two lines");
         assert_eq!(ui_log_line(&"x".repeat(1000)).len(), 4 + MAX_LOG);
+    }
+
+    fn inbox() -> Inbox {
+        Inbox {
+            arrived: Mutex::default(),
+            // Posting to no window fails harmlessly.
+            hwnd: 0,
+            message: 0,
+        }
+    }
+
+    #[test]
+    fn too_many_messages_before_the_app_takes_them_end_the_ui() {
+        let inbox = inbox();
+        for seq in 0..MAX_ARRIVED as u32 {
+            inbox.message(1, Got::Hello(seq), 10);
+        }
+        inbox.message(1, Got::Hello(99), 10);
+        inbox.message(1, Got::Hello(100), 10);
+        inbox.closed(1, End::Clean);
+        let got = inbox.lock().take();
+        assert_eq!(got.len(), 1, "only the end is left");
+        assert!(matches!(got[0], (1, Got::Closed(End::SentTooMuch))));
+        // Taken: nothing more from it is kept.
+        inbox.message(1, Got::Hello(1), 10);
+        assert!(inbox.lock().got.is_empty());
+    }
+
+    #[test]
+    fn too_many_bytes_before_the_app_takes_them_end_the_ui() {
+        let inbox = inbox();
+        inbox.message(1, Got::Hello(1), MAX_ARRIVED_BYTES - 10);
+        inbox.message(1, Got::Hello(2), 10);
+        assert!(inbox.lock().overflowed.is_none());
+        inbox.message(1, Got::Hello(3), 1);
+        assert_eq!(inbox.lock().overflowed, Some(1));
+    }
+
+    #[test]
+    fn the_window_is_posted_once_until_it_takes_what_arrived() {
+        let inbox = inbox();
+        inbox.message(1, Got::Hello(1), 10);
+        assert!(inbox.lock().posted);
+        inbox.message(1, Got::Hello(2), 10);
+        assert_eq!(inbox.lock().take().len(), 2);
+        assert!(!inbox.lock().posted);
+        inbox.closed(1, End::Clean);
+        assert!(inbox.lock().posted);
+    }
+
+    #[test]
+    fn log_lines_from_the_ui_are_limited_a_minute() {
+        let start = Instant::now();
+        let mut limit = LogLimit {
+            began: start,
+            lines: 0,
+        };
+        let allowed = (0..100).filter(|_| limit.allow(start)).count();
+        assert_eq!(allowed, MAX_LOGS as usize);
+        assert!(limit.allow(start + LOG_WINDOW), "a new minute");
     }
 
     #[test]

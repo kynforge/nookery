@@ -7,7 +7,8 @@
 //! - appends its pid to `<base>.pids`, and records what it gets in `<base>-<pid>.got`, one
 //!   line each: `args …`, then `recv <json>` for each frame, and `eof` at the end;
 //! - reads flags from `<base>.init`: `noread` (don't read until told), `ignore-close` (stay
-//!   after `Close` and after the pipe ends), `hello <n>` (say hello with protocol `n`);
+//!   after `Close` and after the pipe ends), `hello <n>` (say hello with protocol `n`),
+//!   `nohello` (say nothing);
 //! - says hello, then follows `<base>-<pid>.cmd` as the test appends to it: `send <json>`
 //!   writes a frame, `raw <text>` writes a frame whose body is `text` as it is, `read` starts
 //!   reading.
@@ -93,7 +94,9 @@ mod stub {
         append(&got, &format!("args {}", args.join(" ")));
         append(&with_suffix(&base, ".pids"), &pid.to_string());
 
-        write_body(format!(r#"{{"type":"Hello","Protocol":{hello}}}"#).as_bytes());
+        if !flag("nohello") {
+            write_body(format!(r#"{{"type":"Hello","Protocol":{hello}}}"#).as_bytes());
+        }
         if !flag("noread") {
             start_reading(got.clone(), ignore_close);
         }
@@ -218,6 +221,26 @@ mod tests {
             (
                 "an_idle_connected_ui_costs_the_app_no_cpu",
                 an_idle_connected_ui_costs_the_app_no_cpu,
+            ),
+            (
+                "a_ui_that_sends_too_much_while_the_app_is_busy_is_ended_and_nothing_runs",
+                a_ui_that_sends_too_much_while_the_app_is_busy_is_ended_and_nothing_runs,
+            ),
+            (
+                "a_flood_of_log_lines_from_the_ui_writes_only_a_few",
+                a_flood_of_log_lines_from_the_ui_writes_only_a_few,
+            ),
+            (
+                "a_ui_that_never_says_hello_is_ended_and_the_next_settings_starts_another",
+                a_ui_that_never_says_hello_is_ended_and_the_next_settings_starts_another,
+            ),
+            (
+                "a_ui_that_leaves_an_open_unread_is_replaced_by_the_next_request",
+                a_ui_that_leaves_an_open_unread_is_replaced_by_the_next_request,
+            ),
+            (
+                "titles_from_the_ui_lose_control_characters_and_stop_at_256",
+                titles_from_the_ui_lose_control_characters_and_stop_at_256,
             ),
         ];
         let filters: Vec<String> = std::env::args()
@@ -1113,6 +1136,202 @@ mod tests {
 
         // A clock tick (15.6 ms) at most.
         assert!(used <= 156_250, "{} ms of CPU", used / 10_000);
+        sb.release_all(app);
+    }
+
+    fn a_ui_that_sends_too_much_while_the_app_is_busy_is_ended_and_nothing_runs() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[("NOOKERY_TEST_MENU_CLOSE_MS", "2500")]);
+        let pid = app.open_settings(&sb);
+
+        unsafe { PostMessageW(app.hwnd, TEST_MENU, 0, 0) };
+        assert!(
+            eventually(Duration::from_secs(5), || unsafe {
+                SendMessageW(app.hwnd, TEST_STATE, 0, 0)
+            } == -1),
+            "the menu opened"
+        );
+        // More than the 64 the app keeps for later, in one go.
+        let lines: Vec<String> = (1..=70)
+            .map(|seq| {
+                let json = serde_json::to_string(&ToMain::Command {
+                    seq,
+                    command: Command::SetNook {
+                        id: "group".into(),
+                        change: NookChange::Look(Look::Neon),
+                    },
+                })
+                .unwrap();
+                format!("send {json}")
+            })
+            .collect();
+        tell(&sb, pid, &lines.join("\n"));
+
+        assert!(
+            eventually(Duration::from_secs(10), || !alive(pid)),
+            "the UI was ended"
+        );
+        assert_eq!(app.ask(TEST_UI_PID, 0), 0);
+        let log = sb.log();
+        assert_eq!(
+            log.matches("The settings window sent too much at once: it was ended.")
+                .count(),
+            1,
+            "{log}"
+        );
+        assert!(
+            !received(&sb, pid).iter().any(|m| m["type"] == "Outcome"),
+            "nothing ran"
+        );
+        std::thread::sleep(Duration::from_millis(600)); // a save would have happened
+        assert_eq!(sb.layout().nooks[0].look, Look::default());
+        let second = app.open_settings(&sb);
+        assert_ne!(second, pid);
+        sb.release_all(app);
+    }
+
+    fn a_flood_of_log_lines_from_the_ui_writes_only_a_few() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        let lines: Vec<String> = (0..100)
+            .map(|i| {
+                let json = serde_json::to_string(&ToMain::Log {
+                    message: format!("Flood {i}."),
+                    code: None,
+                })
+                .unwrap();
+                format!("send {json}")
+            })
+            .collect();
+        tell(&sb, pid, &lines.join("\n"));
+        send(&sb, pid, 1, Command::Welcomed); // after them all
+
+        assert_eq!(outcome(&sb, pid, 1), "Done");
+        let log = sb.log();
+        assert_eq!(log.matches("UI: Flood ").count(), 20, "{log}");
+        assert_eq!(
+            log.matches("UI: more log lines were left out (too many).")
+                .count(),
+            1
+        );
+        assert!(alive(pid), "the UI stays");
+        sb.release_all(app);
+    }
+
+    fn a_ui_that_never_says_hello_is_ended_and_the_next_settings_starts_another() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        sb.init("nohello");
+        let app = sb.start(&[("NOOKERY_TEST_UI_HELLO_MS", "1000")]);
+        app.ask(TEST_TRAY_SETTINGS, 0);
+        let mut first = 0;
+        assert!(eventually(Duration::from_secs(10), || {
+            first = stub_pids(&sb).first().copied().unwrap_or(0);
+            first != 0
+        }));
+
+        assert!(
+            eventually(Duration::from_secs(10), || !alive(first)),
+            "the silent UI was ended"
+        );
+        assert_eq!(app.ask(TEST_UI_PID, 0), 0);
+        assert_eq!(
+            sb.log()
+                .matches("The settings window didn't say hello in time: it was ended.")
+                .count(),
+            1
+        );
+
+        sb.init("");
+        let second = app.open_settings(&sb);
+        assert_ne!(first, second);
+        std::thread::sleep(Duration::from_millis(1500)); // past the wait: the timer stopped
+        assert_eq!(
+            app.ask(TEST_UI_PID, 0) as u32,
+            second,
+            "a UI that said hello stays"
+        );
+        sb.release_all(app);
+    }
+
+    fn a_ui_that_leaves_an_open_unread_is_replaced_by_the_next_request() {
+        let sb = Sandbox::new();
+        // A status bigger than the pipe holds: the writer waits inside it, so the Open after
+        // it stays unread.
+        sb.nooks(&[], &"t".repeat(9000));
+        sb.init("noread");
+        let app = sb.start(&[("NOOKERY_TEST_UI_OPEN_MS", "500")]);
+        app.ask(TEST_TRAY_SETTINGS, 0);
+        let mut first = 0;
+        assert!(eventually(Duration::from_secs(10), || {
+            first = app.ask(TEST_UI_PID, 0) as u32;
+            first != 0
+        }));
+        std::thread::sleep(Duration::from_millis(1000)); // greeted, and past the wait
+
+        sb.init("");
+        app.ask(TEST_TRAY_SETTINGS, 0);
+
+        assert!(
+            eventually(Duration::from_secs(10), || !alive(first)),
+            "the stuck UI was ended"
+        );
+        let mut second = 0;
+        assert!(
+            eventually(Duration::from_secs(10), || {
+                second = app.ask(TEST_UI_PID, 0) as u32;
+                second != 0
+                    && second != first
+                    && received(&sb, second).iter().any(|m| m["type"] == "Open")
+            }),
+            "a new UI got the Open"
+        );
+        assert_eq!(
+            sb.log()
+                .matches("The settings window stopped answering: starting a new one.")
+                .count(),
+            1
+        );
+        sb.release_all(app);
+    }
+
+    fn titles_from_the_ui_lose_control_characters_and_stop_at_256() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        send(
+            &sb,
+            pid,
+            1,
+            Command::RenameNook {
+                id: "group".into(),
+                title: format!("Line\none\u{7}{}", "x".repeat(400)),
+            },
+        );
+        send(
+            &sb,
+            pid,
+            2,
+            Command::SetNook {
+                id: "folder".into(),
+                change: NookChange::Title("\u{7}\u{1b}".into()),
+            },
+        );
+
+        assert_eq!(outcome(&sb, pid, 1), "Done");
+        assert!(outcome(&sb, pid, 2)["Refused"].is_string());
+        let layout = sb.layout_when(|l| l.nooks[0].title != "group");
+        let title = &layout.nooks[0].title;
+        assert_eq!(title.chars().count(), 256);
+        assert!(title.starts_with("Line one xxx"), "{title}");
+        assert!(!title.chars().any(char::is_control));
+        assert_eq!(layout.nooks[1].title, "folder");
         sb.release_all(app);
     }
 }

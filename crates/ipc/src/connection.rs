@@ -12,6 +12,12 @@
 //!   variable while the queue is empty. [`Connection::send_latest`] replaces an unsent message
 //!   of the same [`Message::kind`] in place (a `Status`), so a peer that stops reading can never
 //!   make the queue grow with them.
+//! - **Limits.** At most [`MAX_PENDING`] messages wait for the writer. One more (a peer that
+//!   stopped reading while messages keep coming) closes the connection and drops what waits:
+//!   [`Connection::overflowed`] tells the owner, which should end the peer. A message too big
+//!   for a frame (`InvalidData` from the writer) is skipped and counted
+//!   ([`Connection::skipped`]); the connection carries on. Any other write error (a broken
+//!   pipe) closes it.
 //! - **Closing.** Dropping the connection (or [`Connection::close`]) stops taking messages;
 //!   the writer writes what is queued, then drops its stream, which closes the peer's end. A
 //!   writer stuck on a peer that never reads ends when that peer's process does.
@@ -26,6 +32,9 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// The most messages that wait for the writer; one more closes the connection.
+pub const MAX_PENDING: usize = 256;
 
 /// A message with a kind, so [`Connection::send_latest`] can tell which unsent one it replaces.
 pub trait Message {
@@ -50,6 +59,14 @@ struct State<Out> {
     closing: bool,
     /// The writer has ended (its stream is dropped).
     done: bool,
+    /// More than [`MAX_PENDING`] messages waited: the connection closed.
+    overflowed: bool,
+    /// Messages queued (a replacement in place isn't one more), and messages the writer has
+    /// finished with (written or skipped). The `n`th queued is written once `written >= n`.
+    queued: u64,
+    written: u64,
+    /// Messages skipped for being too big for a frame.
+    skipped: u32,
 }
 
 struct Queue<Out> {
@@ -75,13 +92,23 @@ impl<Out: Message> Queue<Out> {
             return;
         }
         let kind = m.kind();
+        let full = state.pending.len() >= MAX_PENDING;
         match state
             .pending
             .iter_mut()
             .find(|p| latest && p.kind() == kind)
         {
             Some(slot) => *slot = m,
-            None => state.pending.push_back(m),
+            None if full => {
+                // The peer stopped reading: give up on it rather than grow.
+                state.overflowed = true;
+                state.closing = true;
+                state.pending.clear();
+            }
+            None => {
+                state.pending.push_back(m);
+                state.queued += 1;
+            }
         }
         drop(state);
         self.changed.notify_all();
@@ -127,29 +154,63 @@ where
 {
     /// Starts the reader thread on `read` and the writer thread on `write`. `on_message` and
     /// `on_closed` run on the reader thread: they should only hand over (post a message to a
-    /// window, push onto a channel), never wait.
+    /// window, push onto a channel), never wait. An error if a thread couldn't start.
+    pub fn try_new(
+        read: impl Read + Send + 'static,
+        write: impl Write + Send + 'static,
+        on_message: impl Fn(In) + Send + 'static,
+        on_closed: impl FnOnce(Option<io::Error>) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start(read, write, on_message, on_closed, |name, run| {
+            thread::Builder::new()
+                .name(name.into())
+                .spawn(run)
+                .map(drop)
+        })
+    }
+
+    /// [`Connection::try_new`] for a caller that can't go on without its connection: panics
+    /// if a thread couldn't start. Prefer `try_new`.
     pub fn new(
         read: impl Read + Send + 'static,
         write: impl Write + Send + 'static,
         on_message: impl Fn(In) + Send + 'static,
         on_closed: impl FnOnce(Option<io::Error>) + Send + 'static,
     ) -> Self {
+        match Self::try_new(read, write, on_message, on_closed) {
+            Ok(c) => c,
+            Err(e) => panic!("the connection's threads didn't start ({:?})", e.kind()),
+        }
+    }
+
+    /// [`Connection::try_new`], with the threads started by `spawn` (so a test can fail it).
+    fn start(
+        read: impl Read + Send + 'static,
+        write: impl Write + Send + 'static,
+        on_message: impl Fn(In) + Send + 'static,
+        on_closed: impl FnOnce(Option<io::Error>) + Send + 'static,
+        mut spawn: impl FnMut(&'static str, Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let queue = Arc::new(Queue {
             state: Mutex::new(State {
                 pending: VecDeque::new(),
                 closing: false,
                 done: false,
+                overflowed: false,
+                queued: 0,
+                written: 0,
+                skipped: 0,
             }),
             changed: Condvar::new(),
         });
         let writer = queue.clone();
-        thread::Builder::new()
-            .name("nookery-ipc-writer".into())
-            .spawn(move || write_all(&writer, write))
-            .expect("start the connection's writer thread");
-        thread::Builder::new()
-            .name("nookery-ipc-reader".into())
-            .spawn(move || {
+        spawn(
+            "nookery-ipc-writer",
+            Box::new(move || write_all(&writer, write)),
+        )?;
+        let reader = spawn(
+            "nookery-ipc-reader",
+            Box::new(move || {
                 let mut read = BufReader::new(read);
                 let end = loop {
                     match read_frame::<In>(&mut read) {
@@ -159,12 +220,17 @@ where
                     }
                 };
                 on_closed(end);
-            })
-            .expect("start the connection's reader thread");
-        Connection {
+            }),
+        );
+        if let Err(e) = reader {
+            // The writer ends, dropping its stream.
+            queue.close();
+            return Err(e);
+        }
+        Ok(Connection {
             queue,
             _in: PhantomData,
-        }
+        })
     }
 }
 
@@ -190,6 +256,28 @@ impl<In, Out: Message> Connection<In, Out> {
     /// Messages queued and not yet taken by the writer (for tests and checks).
     pub fn pending(&self) -> usize {
         self.queue.lock().pending.len()
+    }
+
+    /// More than [`MAX_PENDING`] messages waited, so the connection closed: the peer stopped
+    /// reading.
+    pub fn overflowed(&self) -> bool {
+        self.queue.lock().overflowed
+    }
+
+    /// Messages queued so far. With [`Connection::written`]: the message queued as the `n`th
+    /// has been written (or skipped) once `written() >= n`.
+    pub fn queued(&self) -> u64 {
+        self.queue.lock().queued
+    }
+
+    /// Messages the writer has finished with so far: written, or skipped for their size.
+    pub fn written(&self) -> u64 {
+        self.queue.lock().written
+    }
+
+    /// Messages skipped so far for being too big for a frame.
+    pub fn skipped(&self) -> u32 {
+        self.queue.lock().skipped
     }
 }
 
@@ -239,15 +327,63 @@ fn write_all<Out: Serialize>(queue: &Queue<Out>, mut write: impl Write) {
         let Some(m) = next else {
             break;
         };
-        if write_frame(&mut write, &m).is_err() {
-            // The peer is gone: nothing more can be written.
-            let mut state = queue.lock();
-            state.closing = true;
-            state.pending.clear();
-            break;
+        match write_frame(&mut write, &m) {
+            Ok(()) => queue.lock().written += 1,
+            // Too big for a frame (or didn't serialize): nothing was written, so the stream is
+            // still whole. Skip it.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let mut state = queue.lock();
+                state.written += 1;
+                state.skipped += 1;
+            }
+            Err(_) => {
+                // The peer is gone: nothing more can be written.
+                let mut state = queue.lock();
+                state.closing = true;
+                state.pending.clear();
+                break;
+            }
         }
     }
     drop(write);
     queue.lock().done = true;
     queue.changed.notify_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_thread_that_cannot_start_is_an_error_and_the_other_ends() {
+        let (read, _peer) = io::pipe().unwrap();
+        let (_peer_read, write) = io::pipe().unwrap();
+        let (ran, writer_ended) = mpsc::channel();
+        let mut started = 0;
+        let made = Connection::<ToMain, ToUi>::start(
+            read,
+            write,
+            |_| {},
+            |_| {},
+            |_name, run: Box<dyn FnOnce() + Send>| {
+                started += 1;
+                if started == 1 {
+                    let ran = ran.clone();
+                    thread::spawn(move || {
+                        run();
+                        let _ = ran.send(());
+                    });
+                    Ok(())
+                } else {
+                    Err(io::Error::other("no more threads"))
+                }
+            },
+        );
+        assert_eq!(made.err().map(|e| e.kind()), Some(io::ErrorKind::Other));
+        assert!(
+            writer_ended.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the writer that started ended"
+        );
+    }
 }

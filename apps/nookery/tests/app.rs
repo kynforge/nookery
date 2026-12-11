@@ -1983,18 +1983,27 @@ fn status_counts_match_the_layout_and_desktop_and_each_change_reports_one() {
 
     let before = status_changes(&sb);
     run_command(hwnd, COMMAND_TOGGLE_HIDDEN);
-    assert!(status_changes(&sb) > before, "hiding the nooks");
+    assert!(
+        eventually(Duration::from_secs(5), || status_changes(&sb) > before),
+        "hiding the nooks"
+    );
     assert!(status(&sb, hwnd).contains("hidden=true"));
     run_command(hwnd, COMMAND_TOGGLE_HIDDEN);
 
     let before = status_changes(&sb);
     set(hwnd, SETTING_KEEP_TIDY, false);
-    assert!(status_changes(&sb) > before, "a setting");
+    assert!(
+        eventually(Duration::from_secs(5), || status_changes(&sb) > before),
+        "a setting"
+    );
     assert!(status(&sb, hwnd).contains("keep_tidy=false"));
 
     let before = status_changes(&sb);
     run_command(hwnd, COMMAND_NEW_NOOK);
-    assert!(status_changes(&sb) > before, "a new nook");
+    assert!(
+        eventually(Duration::from_secs(5), || status_changes(&sb) > before),
+        "a new nook"
+    );
     assert!(
         status(&sb, hwnd).starts_with("nooks=3 claimed=3 loose=3 shared_loose=1"),
         "{}",

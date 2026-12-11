@@ -1,6 +1,7 @@
 //! The connection: its reader and writer threads, the latest-only status, and how it ends.
 
-use nookery_ipc::{Connection, Outcome, Status, ToMain, ToUi};
+use nookery_ipc::connection::MAX_PENDING;
+use nookery_ipc::{Connection, NookSummary, Outcome, Status, ToMain, ToUi};
 use std::io::{self, ErrorKind, Write};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,7 @@ fn main_side(
 ) -> (Connection<ToMain, ToUi>, Ends) {
     let (got, messages) = mpsc::channel();
     let (ended, end) = mpsc::channel();
-    let c = Connection::new(
+    let c = Connection::try_new(
         read,
         write,
         move |m| {
@@ -29,7 +30,8 @@ fn main_side(
         move |e: Option<io::Error>| {
             let _ = ended.send(e.map(|e| e.kind()));
         },
-    );
+    )
+    .unwrap();
     (c, (messages, end))
 }
 
@@ -39,14 +41,15 @@ fn messages_cross_both_ways_in_order() {
     let (main_read, ui_write) = io::pipe().unwrap();
     let (main, (to_main, _)) = main_side(main_read, main_write);
     let (to_ui_tx, to_ui) = mpsc::channel();
-    let ui: Connection<ToUi, ToMain> = Connection::new(
+    let ui: Connection<ToUi, ToMain> = Connection::try_new(
         ui_read,
         ui_write,
         move |m| {
             let _ = to_ui_tx.send(m);
         },
         |_| {},
-    );
+    )
+    .unwrap();
 
     ui.send(ToMain::Hello { protocol: 1 });
     main.send(ToUi::Close);
@@ -220,4 +223,90 @@ fn a_closed_connection_sends_nothing_more_and_its_senders_neither() {
     assert!(c.close(WAIT));
     sender.send_latest(status(1));
     assert_eq!(gate.messages(), [ToUi::Close]);
+}
+
+#[test]
+fn a_peer_that_stops_reading_closes_the_connection_once_too_much_waits() {
+    let gate = Gate::new();
+    let (_peer, read) = io::pipe().map(|(r, w)| (w, r)).unwrap();
+    let (c, _) = main_side(read, gate.clone());
+
+    c.send(ToUi::Close); // taken by the writer, which then waits at the gate
+    std::thread::sleep(Duration::from_millis(100));
+    for seq in 0..MAX_PENDING as u32 {
+        c.send(ToUi::Outcome {
+            seq,
+            outcome: Outcome::Done,
+        });
+    }
+    assert_eq!(c.pending(), MAX_PENDING);
+    assert!(!c.overflowed());
+
+    c.send(ToUi::Close);
+
+    assert!(c.overflowed());
+    assert_eq!(c.pending(), 0, "what waited was dropped");
+    c.send(ToUi::Close);
+    assert_eq!(c.pending(), 0, "nothing more is taken");
+    gate.open();
+    assert!(c.close(WAIT), "the writer finished");
+    assert_eq!(gate.messages(), [ToUi::Close]);
+}
+
+#[test]
+fn a_message_too_big_for_a_frame_is_skipped_and_the_connection_carries_on() {
+    let gate = Gate::new();
+    gate.open();
+    let (_peer, read) = io::pipe().map(|(r, w)| (w, r)).unwrap();
+    let (c, _) = main_side(read, gate.clone());
+    let huge = ToUi::Status(Status {
+        nooks: vec![NookSummary {
+            title: "x".repeat(nookery_ipc::MAX_FRAME + 1),
+            ..NookSummary::default()
+        }],
+        ..Status::default()
+    });
+
+    c.send(huge);
+    c.send(ToUi::Close);
+
+    let until = std::time::Instant::now() + WAIT;
+    while c.written() < 2 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(c.written(), 2);
+    assert_eq!(c.skipped(), 1);
+    assert!(!c.overflowed());
+    c.send(ToUi::Outcome {
+        seq: 1,
+        outcome: Outcome::Done,
+    });
+    assert!(c.close(WAIT));
+    assert_eq!(
+        gate.messages(),
+        [
+            ToUi::Close,
+            ToUi::Outcome {
+                seq: 1,
+                outcome: Outcome::Done
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_broken_pipe_closes_the_connection() {
+    let (read, write) = io::pipe().unwrap();
+    drop(read);
+    let (_peer, main_read) = io::pipe().map(|(r, w)| (w, r)).unwrap();
+    let (c, _) = main_side(main_read, write);
+
+    c.send(ToUi::Close);
+
+    std::thread::sleep(Duration::from_millis(300)); // the writer tried
+    c.send(ToUi::Close);
+    assert_eq!(c.pending(), 0, "nothing more is taken");
+    assert_eq!((c.written(), c.skipped()), (0, 0));
+    assert!(!c.overflowed());
+    assert!(c.close(WAIT), "the writer ended");
 }
