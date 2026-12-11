@@ -199,8 +199,11 @@ pub fn tick_animations() {
 #[derive(Clone)]
 pub struct Probe {
     pub dpi: u32,
-    /// The surface's (width, height, dpi), if there is one.
+    /// The surface's (width, height, dpi), if one is held: only while the nook animates or
+    /// the pointer is over it.
     pub surface: Option<(u32, u32, u32)>,
+    /// The (width, height, dpi) of the surface the last draw used.
+    pub drawn: Option<(u32, u32, u32)>,
     /// The window's rectangle in physical pixels.
     pub window: RECT,
     /// The current height in the view's DIPs.
@@ -343,6 +346,7 @@ impl NookWindow {
             me: Weak::new(),
             renderer,
             surface: None,
+            drawn: None,
             icons: Icons::new(),
             view,
             peek,
@@ -486,6 +490,7 @@ impl NookWindow {
         Probe {
             dpi: s.dpi,
             surface: s.surface.as_ref().map(|x| (x.width(), x.height(), x.dpi())),
+            drawn: s.drawn,
             window: window_rect(s.hwnd),
             height: s.height,
             animating: s.anim.is_some(),
@@ -608,7 +613,12 @@ struct State {
     host: Weak<RefCell<dyn NookHost>>,
     me: Weak<RefCell<State>>,
     renderer: Rc<Renderer>,
+    /// Held only while the nook animates or the pointer is over it (see
+    /// [`State::release_if_idle`]); made again for the next draw.
     surface: Option<Surface>,
+    /// The (width, height, dpi) of the surface the last draw used, for tests.
+    drawn: Option<(u32, u32, u32)>,
+    /// Bitmaps bound to `surface`'s target: dropped with it.
     icons: Icons,
     view: NookView,
     peek: Peek,
@@ -806,6 +816,10 @@ impl State {
             return;
         }
         self.draws += 1;
+        self.drawn = self
+            .surface
+            .as_ref()
+            .map(|x| (x.width(), x.height(), x.dpi()));
         self.push(
             POINT {
                 x: r.left,
@@ -814,6 +828,18 @@ impl State {
             width,
             height,
         );
+        self.release_if_idle();
+    }
+
+    /// Between redraws an idle nook keeps no surface: `UpdateLayeredWindow` has its pixels,
+    /// so the DIB, its render target and the icon bitmaps bound to that target are dropped
+    /// together and made again for the next draw. Kept while the nook animates or the
+    /// pointer is over it, when redraws come often.
+    fn release_if_idle(&mut self) {
+        if self.anim.is_none() && !self.over && self.surface.is_some() {
+            self.surface = None;
+            self.icons.clear();
+        }
     }
 
     fn push(&self, pos: POINT, width: i32, height: i32) {
@@ -1030,6 +1056,7 @@ impl State {
         if self.view.pointer_left() {
             self.paint();
         }
+        self.release_if_idle();
     }
 
     // ---- messages ------------------------------------------------------------------------------

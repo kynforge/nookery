@@ -348,13 +348,39 @@ fn a_new_window_sits_where_the_layout_says_and_is_drawn_without_a_timer() {
     assert_eq!(ltrb(f.window_rect()), ltrb(to_px(START, f.scale)));
     let p = f.window.probe();
     assert!(p.draws >= 1);
-    let (w, h, dpi) = p.surface.expect("a surface");
+    let (w, h, dpi) = p.drawn.expect("drawn");
     assert_eq!(
         (w as i32, dpi),
         (f.window_rect().right - f.window_rect().left, p.dpi)
     );
     assert!(h as i32 >= f.window_rect().bottom - f.window_rect().top);
     assert!(!p.animating && !p.peek_timer && !p.tip_timer);
+}
+
+#[test]
+fn an_idle_nook_holds_no_surface_and_still_redraws() {
+    let mut f = window();
+    let p = f.window.probe();
+    assert!(p.surface.is_none(), "an idle nook keeps no surface");
+    let first = p.drawn.expect("drawn");
+
+    // A redraw makes a surface of the same size again, draws, and lets it go.
+    f.window.redraw();
+    let p2 = f.window.probe();
+    assert!(p2.draws > p.draws);
+    assert_eq!(p2.drawn, Some(first));
+    assert!(p2.surface.is_none());
+
+    // While it animates it keeps one; once the animation ends it lets it go.
+    f.window.update(&nook(6, true), items(6, false));
+    f.window.animate_roll();
+    nook_window::wait_for_frame();
+    nook_window::tick_animations();
+    assert!(f.window.probe().surface.is_some(), "kept while animating");
+    f.finish_animations();
+    let p3 = f.window.probe();
+    assert!(!p3.animating && p3.surface.is_none());
+    assert!(p3.drawn.is_some_and(|(w, h, _)| w > 0 && h > 0));
 }
 
 #[test]
@@ -365,11 +391,11 @@ fn a_zero_size_place_keeps_the_window_at_its_minimum_and_drawn() {
     assert!((got.width - MIN_WIDTH).abs() <= 1.0, "{got:?}");
     assert!((got.height - MIN_HEIGHT).abs() <= 1.0, "{got:?}");
     let p = f.window.probe();
-    assert!(p.surface.is_some_and(|(w, h, _)| w > 0 && h > 0));
+    assert!(p.drawn.is_some_and(|(w, h, _)| w > 0 && h > 0));
 
     f.window.place(r(f64::NAN, f64::INFINITY, f64::NAN, -5.0));
     let p = f.window.probe();
-    assert!(p.surface.is_some_and(|(w, h, _)| w > 0 && h > 0));
+    assert!(p.drawn.is_some_and(|(w, h, _)| w > 0 && h > 0));
 }
 
 #[test]
@@ -379,7 +405,7 @@ fn a_place_on_no_monitor_still_draws() {
     assert!(
         f.window
             .probe()
-            .surface
+            .drawn
             .is_some_and(|(w, h, _)| w > 0 && h > 0)
     );
 }
@@ -676,7 +702,8 @@ fn dpi_changed_remakes_the_surface_and_takes_the_suggested_rectangle() {
     );
     let p = f.window.probe();
     assert_eq!(p.dpi, new);
-    assert_eq!(p.surface.map(|s| (s.0, s.2)), Some((420, new)));
+    assert_eq!(p.drawn.map(|s| (s.0, s.2)), Some((420, new)));
+    assert!(p.surface.is_none(), "an idle nook holds no surface");
     assert_eq!(ltrb(f.window_rect()), ltrb(suggested));
 }
 
@@ -727,7 +754,7 @@ fn a_dpi_change_mid_animation_ends_at_the_new_title_height() {
     assert!(
         f.window
             .probe()
-            .surface
+            .drawn
             .is_some_and(|(w, h, _)| w > 0 && h > 0)
     );
 }
