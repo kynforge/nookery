@@ -354,6 +354,7 @@ impl Windows {
             m.set_import(view.import.as_str().into());
             m.set_copy_taken(view.copy_taken.as_str().into());
             m.set_leftovers(view.leftovers.as_str().into());
+            m.set_about(view.about.as_str().into());
             m.set_busy(self.tidy_busy.get()[kind.index()]);
             m.set_notice(
                 if self.tidy_replanned.get()[kind.index()] && view.state != present::TidyState::Done

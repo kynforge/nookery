@@ -1736,22 +1736,32 @@ fn cycling_looks_and_gradients_leaks_nothing() {
             assert_premultiplied(s);
         }
     };
-    let mut private = 0;
+    // A warm-up pass fills the caches (every look, colour and word). After it the heap
+    // wanders: one sample to the next by a megabyte or two, and even the lowest sample of
+    // 1,000 rounds by up to 2 MB over 20,000 rounds with no trend. So two windows of 2,000
+    // rounds are each judged by their lowest sample, and a leak shows as the second floor
+    // standing above the first by more than that wander: 2.5 MiB in 2,000 rounds, about
+    // 1.3 KB a round (the old check allowed 1 KB a round, which the wander alone could pass).
     for k in 0..1000 {
         round(k, &mut s, &mut icons);
-        if k % 50 == 49 {
-            private = private.max(private_bytes());
-        }
     }
     let gdi = gdi_objects();
-    for k in 0..1000 {
-        round(k, &mut s, &mut icons);
-    }
-    let (gdi_after, private_after) = (gdi_objects(), private_bytes());
-    assert_eq!(gdi_after, gdi, "GDI objects");
+    let floor = |s: &mut Surface, icons: &mut Icons| {
+        let mut low = usize::MAX;
+        for k in 0..2000 {
+            round(k, s, icons);
+            if k % 50 == 49 {
+                low = low.min(private_bytes());
+            }
+        }
+        low
+    };
+    let first = floor(&mut s, &mut icons);
+    let second = floor(&mut s, &mut icons);
+    assert_eq!(gdi_objects(), gdi, "GDI objects");
     assert!(
-        private_after <= private + 1024 * 1024,
-        "private bytes grew from {private} to {private_after}"
+        second <= first + 5 * 512 * 1024,
+        "private bytes grew: the first window's floor was {first}, the second's {second}"
     );
 }
 

@@ -604,6 +604,9 @@ pub struct TidyView {
     pub import: String,
     pub copy_taken: String,
     pub leftovers: String,
+    /// Guard mode's About line (Settings, with its About page, can't open meanwhile), or
+    /// empty.
+    pub about: String,
 }
 
 /// What Tidy (or Welcome) shows: `status` is the latest, `None` before the first.
@@ -617,6 +620,7 @@ pub fn tidy_view(status: Option<&Status>, welcome: bool, done: bool) -> TidyView
         import: String::new(),
         copy_taken: String::new(),
         leftovers: String::new(),
+        about: String::new(),
     };
     let Some(status) = status else {
         return TidyView {
@@ -645,6 +649,7 @@ pub fn tidy_view(status: Option<&Status>, welcome: bool, done: bool) -> TidyView
             } else {
                 String::new()
             },
+            about: words::about(&status.version),
             ..empty
         };
     }

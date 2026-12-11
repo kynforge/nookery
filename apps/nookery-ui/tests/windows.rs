@@ -211,6 +211,10 @@ fn main() {
             guard_welcome_buttons_send_their_commands,
         ),
         (
+            "guard_welcome_about_shows_and_goes_back",
+            guard_welcome_about_shows_and_goes_back,
+        ),
+        (
             "welcome_sends_welcomed_once_however_it_closes",
             welcome_sends_welcomed_once_however_it_closes,
         ),
@@ -1637,7 +1641,12 @@ fn key(root: &impl ComponentHandle, key: Key) {
 }
 
 fn heading(root: &impl ComponentHandle) -> String {
-    for h in ["All tidy", "Welcome to Nookery", "Tidy my desktop"] {
+    for h in [
+        "All tidy",
+        "Welcome to Nookery",
+        "Tidy my desktop",
+        "About Nookery",
+    ] {
         if ElementHandle::find_by_accessible_label(root, h)
             .any(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Text))
         {
@@ -1918,7 +1927,7 @@ fn guard_welcome(old: nookery_ipc::OldNooks) -> (Rc<Windows>, WelcomeWindow, Sen
     (windows, w, sent)
 }
 
-const GUARD_CONTROLS: [&str; 7] = [
+const GUARD_CONTROLS: [&str; 9] = [
     "Bring my nooks over",
     "Copy them again",
     "Show them",
@@ -1926,6 +1935,8 @@ const GUARD_CONTROLS: [&str; 7] = [
     "Tidy my desktop",
     "Not now",
     "Start with an empty nook",
+    "About Nookery",
+    "Back",
 ];
 
 fn guard_welcome_shows_exactly_its_controls() {
@@ -1937,15 +1948,24 @@ fn guard_welcome_shows_exactly_its_controls() {
     };
     let cases: [(OldNooks, &[&str]); 6] = [
         // This plan's only value: no import button.
-        (old(false, false, 0), &["Close"]),
-        (old(true, false, 0), &["Bring my nooks over", "Close"]),
-        (old(true, true, 0), &["Copy them again", "Close"]),
+        (old(false, false, 0), &["Close", "About Nookery"]),
+        (
+            old(true, false, 0),
+            &["Bring my nooks over", "Close", "About Nookery"],
+        ),
+        (
+            old(true, true, 0),
+            &["Copy them again", "Close", "About Nookery"],
+        ),
         // A copy taken, but no import now: nothing to copy again.
-        (old(false, true, 0), &["Close"]),
-        (old(false, false, 3), &["Show them", "Close"]),
+        (old(false, true, 0), &["Close", "About Nookery"]),
+        (
+            old(false, false, 3),
+            &["Show them", "Close", "About Nookery"],
+        ),
         (
             old(true, true, 2),
-            &["Copy them again", "Show them", "Close"],
+            &["Copy them again", "Show them", "Close", "About Nookery"],
         ),
     ];
     for (o, expected) in cases {
@@ -2005,6 +2025,51 @@ fn guard_welcome_buttons_send_their_commands() {
     key(&w, Key::Return);
     assert!(!windows.is_open(Kind::Welcome));
     assert_eq!(*sent.borrow(), [Command::BringNooksOver, Command::Welcomed]);
+}
+
+// Settings can't open while 0.1.4 is installed, so guard mode's Welcome has its own About
+// (the version, and Slint's About, which its licence asks for); Back and Esc come back.
+fn guard_welcome_about_shows_and_goes_back() {
+    use nookery_ipc::OldNooks;
+    let (windows, w, sent) = guard_welcome(OldNooks {
+        import_available: true,
+        copy_taken: false,
+        leftovers: 2,
+    });
+    let about = nookery_ui::words::about(&Status::default().version);
+    let says = |t: &str| {
+        ElementHandle::find_by_accessible_label(&w, t)
+            .next()
+            .is_some()
+    };
+    assert!(!says(&about));
+    for back in [true, false] {
+        tap(&w, "About Nookery");
+        assert_eq!(heading(&w), "About Nookery");
+        assert!(says(&about));
+        assert!(!says(nookery_ui::words::GUARD_BODY));
+        let shown: Vec<&str> = GUARD_CONTROLS
+            .iter()
+            .copied()
+            .filter(|c| control(&w, c).is_some())
+            .collect();
+        assert_eq!(shown, ["Close", "Back"]);
+        if back {
+            tap(&w, "Back");
+        } else {
+            key(&w, Key::Escape);
+        }
+        assert_eq!(heading(&w), "Welcome to Nookery");
+        assert!(control(&w, "Bring my nooks over").is_some());
+        assert!(windows.is_open(Kind::Welcome));
+    }
+    assert!(sent.borrow().is_empty(), "About sends nothing");
+    // Enter in About is Back, too.
+    tap(&w, "About Nookery");
+    key(&w, Key::Return);
+    assert_eq!(heading(&w), "Welcome to Nookery");
+    assert!(windows.is_open(Kind::Welcome));
+    windows.close_all();
 }
 
 fn welcome_says_nothing_until_the_first_status() {

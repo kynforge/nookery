@@ -1191,8 +1191,8 @@ impl App {
         }
     }
 
-    /// Opens a window of the UI process, starting it if needed. If it can't start, "Tidy my
-    /// desktop…" falls back to its task dialog.
+    /// Opens a window of the UI process, starting it if needed. If it can't start, a
+    /// notification says which window couldn't open, and the request is refused.
     fn open_window(&mut self, window: WindowRequest) -> Outcome {
         let window_for_notice = window.clone();
         if self.closed {

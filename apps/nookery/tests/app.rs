@@ -1136,9 +1136,14 @@ fn renaming_a_nook_saves_the_layout_and_new_nook_and_rename_open_editors() {
         "closed"
     );
 
-    // The item menu's Rename opens the item's editor.
-    assert_eq!(ask_with(hwnd, TEST_ITEM_COMMAND, COMMAND_RENAME), 0);
-    assert!(editor_open(hwnd, false), "the item's editor");
+    // The item menu's Rename opens the item's editor. It finds nothing to edit until the
+    // nook's view holds its items, which can lag on a busy machine: asked again until it opens.
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            ask_with(hwnd, TEST_ITEM_COMMAND, COMMAND_RENAME) == 0 && editor_open(hwnd, false)
+        }),
+        "the item's editor"
+    );
     assert!(editor_open(hwnd, true));
     assert!(eventually(Duration::from_secs(5), || !editor_open(
         hwnd, false

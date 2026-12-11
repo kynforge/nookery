@@ -4,11 +4,12 @@
 // - "tidy": nothing is loose, so the desktop is already tidy;
 // - "done": "All tidy", once the Tidy command's Outcome arrives;
 // - "guard": Clearpane Nooks 0.1.4 is installed (Welcome in guard mode), with the import
-//   offer's sections, each shown only when the main process reports it;
+//   offer's sections, each shown only when the main process reports it, and "About Nookery"
+//   (its version and Slint's About), since Settings can't open while it shows;
 // - "wait": no Status has come yet, so it says nothing but its heading (and Close).
 // Every sentence comes from words.rs; windows.rs fills `TidyModel` from each Status.
 
-import { Palette, Button } from "std-widgets.slint";
+import { Palette, Button, AboutSlint } from "std-widgets.slint";
 import { NookeryWindow, SecondaryText, CaptionText } from "theme.slint";
 
 // A category the plan sorts into: its title, how many items, and its tint.
@@ -33,6 +34,8 @@ export global TidyModel {
     in property <string> import;
     in property <string> copy-taken;
     in property <string> leftovers;
+    // Guard mode's About line (the version), or "" when it isn't offered.
+    in property <string> about;
     callback bring-nooks-over();
     callback show-leftovers();
     // "Tidy my desktop".
@@ -113,10 +116,20 @@ export component TidyContent inherits FocusScope {
     // A state's buttons go with it: the keys come back here, so Enter and Esc still work.
     property <string> state: TidyModel.state;
     changed state => {
+        self.showing-about = false;
         self.focus();
     }
+    // Guard mode's "About Nookery" shows in place of its offers, until Back.
+    property <bool> showing-about;
+    property <bool> about-shows: root.showing-about && TidyModel.state == "guard" && TidyModel.about != "";
+    function show-about(on: bool) {
+        root.showing-about = on;
+        root.focus();
+    }
     function primary() {
-        if TidyModel.state == "plan" {
+        if root.about-shows {
+            root.show-about(false);
+        } else if TidyModel.state == "plan" {
             if !TidyModel.busy {
                 TidyModel.tidy();
             }
@@ -126,7 +139,11 @@ export component TidyContent inherits FocusScope {
     }
     key-pressed(event) => {
         if event.text == Key.Escape {
-            TidyModel.close();
+            if root.about-shows {
+                root.show-about(false);
+            } else {
+                TidyModel.close();
+            }
             return accept;
         }
         if event.text == Key.Return {
@@ -143,17 +160,27 @@ export component TidyContent inherits FocusScope {
         padding-bottom: 24px;
         alignment: start;
         Text {
-            text: TidyModel.state == "done" ? "All tidy" : (TidyModel.welcome || TidyModel.state == "guard") ? "Welcome to Nookery" : "Tidy my desktop";
+            text: root.about-shows ? "About Nookery" : TidyModel.state == "done" ? "All tidy" : (TidyModel.welcome || TidyModel.state == "guard") ? "Welcome to Nookery" : "Tidy my desktop";
             font-size: 24px;
             font-weight: 600;
             wrap: word-wrap;
             color: Palette.foreground;
             accessible-role: text;
         }
-        VerticalLayout {
+        if !root.about-shows: VerticalLayout {
             padding-top: 10px;
             SecondaryText {
                 text: TidyModel.body;
+            }
+        }
+        if root.about-shows: VerticalLayout {
+            padding-top: 10px;
+            spacing: 10px;
+            SecondaryText {
+                text: TidyModel.about;
+            }
+            AboutSlint {
+                height: 110px;
             }
         }
         if TidyModel.notice != "": VerticalLayout {
@@ -175,21 +202,21 @@ export component TidyContent inherits FocusScope {
                 entry: r;
             }
         }
-        if TidyModel.state == "guard" && TidyModel.import != "": OfferRow {
+        if TidyModel.state == "guard" && !root.about-shows && TidyModel.import != "": OfferRow {
             text: TidyModel.import;
             button: "Bring my nooks over";
             clicked => {
                 TidyModel.bring-nooks-over();
             }
         }
-        if TidyModel.state == "guard" && TidyModel.copy-taken != "": OfferRow {
+        if TidyModel.state == "guard" && !root.about-shows && TidyModel.copy-taken != "": OfferRow {
             text: TidyModel.copy-taken;
             button: "Copy them again";
             clicked => {
                 TidyModel.bring-nooks-over();
             }
         }
-        if TidyModel.state == "guard" && TidyModel.leftovers != "": OfferRow {
+        if TidyModel.state == "guard" && !root.about-shows && TidyModel.leftovers != "": OfferRow {
             text: TidyModel.leftovers;
             button: "Show them";
             clicked => {
@@ -205,7 +232,23 @@ export component TidyContent inherits FocusScope {
         HorizontalLayout {
             padding-top: 22px;
             spacing: 8px;
-            alignment: end;
+            if TidyModel.state == "guard" && TidyModel.about != "" && !root.about-shows: Button {
+                text: "About Nookery";
+                clicked => {
+                    root.show-about(true);
+                }
+            }
+            if root.about-shows: Button {
+                text: "Back";
+                min-width: 90px;
+                clicked => {
+                    root.show-about(false);
+                }
+            }
+            // The rest sit at the right.
+            Rectangle {
+                horizontal-stretch: 1;
+            }
             if TidyModel.state == "plan" && TidyModel.welcome: Button {
                 text: "Start with an empty nook";
                 clicked => {

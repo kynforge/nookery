@@ -318,3 +318,18 @@ fn copying_again_is_offered_only_while_the_import_is_available() {
     assert!(!view(true, true).copy_taken.is_empty());
     assert!(view(true, true).import.is_empty());
 }
+
+#[test]
+fn only_guard_mode_offers_its_own_about() {
+    use nookery_ipc::OldNooks;
+    let mut s = Status {
+        version: "0.2.0".into(),
+        ..Status::default()
+    };
+    assert!(present::tidy_view(Some(&s), true, false).about.is_empty());
+    s.old_nooks = Some(OldNooks::default());
+    assert_eq!(
+        present::tidy_view(Some(&s), true, false).about,
+        "Version 0.2.0. Free. Everything stays on this PC."
+    );
+}
