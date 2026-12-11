@@ -316,3 +316,22 @@ fn an_item_on_its_way_to_the_bin_stays_shown_until_it_has_left() {
     engine.refresh(false);
     assert!(hidden(&a));
 }
+
+#[test]
+fn an_item_renamed_on_its_way_out_stays_shown_under_its_new_name() {
+    let h = Harness::new();
+    let a = h.new_file("a.txt", None);
+    let mut engine = h.started(vec![nook("n", None, &[&a])]);
+    engine.show_before_leaving(&v(&a));
+    let renamed = a.replace("a.txt", "renamed.txt");
+    std::fs::rename(&a, &renamed).unwrap();
+    engine.on_renamed(&a, &renamed);
+    assert_eq!(engine.layout().nooks[0].items, v(&renamed));
+    assert!(journal_has(&engine, &renamed));
+
+    engine.refresh(false);
+    assert!(!hidden(&renamed), "still on its way out");
+    engine.finish_leaving(&v(&renamed));
+    engine.refresh(false);
+    assert!(hidden(&renamed));
+}

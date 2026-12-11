@@ -37,16 +37,17 @@ use nookery_core::json_file;
 use nookery_core::model::{Display, IconSize, Layout, Nook, NookKind, Placement, Rect, Settings};
 use nookery_core::paths::{PathKey, PathSet, fold};
 use nookery_core::placements;
-use nookery_core::view::ViewItem;
+use nookery_core::view::{Notice, ViewItem};
 use nookery_win::collate::natural_names;
 use nookery_win::desktop_layer;
 use nookery_win::displays;
 use nookery_win::elevated::{self, Outcome};
 use nookery_win::engine::{DesktopEngine, EngineDeps, EngineEvent};
+use nookery_win::hider;
 use nookery_win::instance::Instance;
 use nookery_win::nook_window::{self, NookHost, NookWindow};
 use nookery_win::render::IconPixels;
-use nookery_win::shell_host::{IconCache, Reply, ShellHost, Ticket, Verb};
+use nookery_win::shell_host::{IconCache, MenuOutcome, Reply, ShellHost, Ticket, Verb};
 use nookery_win::watcher::{DesktopChange, DesktopWatcher};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -87,6 +88,15 @@ const SHARED_STAY_PUT: (&str, &str) = (
     "Shared shortcuts stay put",
     "Windows needs your OK to put shortcuts that are shared with everyone on this PC back on the desktop, so they're staying in their nook for now.",
 );
+
+/// 0.1.4's words for a name `RenameTarget` refuses.
+const BAD_NAME: (&str, &str) = (
+    "That name won't work",
+    "File names can't be empty, end with a dot, or contain any of these: \\ / : * ? \" < > |",
+);
+
+/// 0.1.4's words for a shared shortcut Windows won't let the user rename.
+const SHARED_RENAME: &str = "It's a shortcut shared with everyone on this PC, so Windows only lets an administrator rename it.";
 
 /// The layout is saved this long after the last change (0.1.4's `_saveTimer`).
 const SAVE_TIMER: usize = 1;
@@ -152,7 +162,25 @@ mod test_messages {
     pub const NOTICE_BUTTON: u32 = WM_APP + 35;
     /// Development builds: brings every item's flags in step, as any change does.
     pub const REFRESH: u32 = WM_APP + 36;
-    pub const LAST: u32 = REFRESH;
+    /// Development builds: 1 when a nook shows a rename editor, else 0. With wParam 1 the
+    /// editor is also closed, as Esc does.
+    pub const EDITOR: u32 = WM_APP + 37;
+    /// Development builds: renames the first nook's first item to `TEST_LABELS[wParam]`, as
+    /// its editor's Enter does; -2 when there is no such item or label.
+    pub const RENAME_ITEM: u32 = WM_APP + 38;
+    /// Development builds: renames the first nook to `TEST_LABELS[wParam]`, as its title
+    /// editor's Enter does.
+    pub const RENAME_NOOK: u32 = WM_APP + 39;
+    pub const LAST: u32 = RENAME_NOOK;
+
+    /// The labels `RENAME_ITEM` and `RENAME_NOOK` give: a good one, a bad one, one a test
+    /// makes sure is taken, and a title with spaces around it.
+    pub const TEST_LABELS: [&str; 4] = [
+        "Renamed by test.txt",
+        "bad|name.txt",
+        "Taken by test.txt",
+        "  Renamed nook  ",
+    ];
 }
 
 /// Measurement builds: the theme set by `test_messages::THEME` (0 none, 1 light, 2 dark).
@@ -406,8 +434,12 @@ fn create_hidden_window() -> std::io::Result<HWND> {
 
 /// What an open or shell request was for, so its answer can be acted on.
 enum Waiting {
-    /// A folder view's item menu, for the nook with this id.
-    Menu(String),
+    /// A folder view's item menu, for the nook with this id, and the item it was for (whose
+    /// editor Explorer's Rename starts).
+    Menu {
+        id: String,
+        first: String,
+    },
     Open,
     Verb,
     /// Items sent to the Recycle Bin from the nook with this id. They stay shown until the
@@ -423,6 +455,8 @@ enum Waiting {
 enum Asking {
     /// "Delete this nook?"
     DeleteNook,
+    /// A failure, with only an OK button: any answer just takes it away.
+    Told,
 }
 
 /// A nook window and the nook it last showed.
@@ -1029,12 +1063,20 @@ impl App {
                 continue;
             };
             match (waiting, reply) {
-                (Waiting::Menu(id), reply) => {
+                (Waiting::Menu { id, first }, reply) => {
                     self.menu_over(&id);
-                    // Explorer's Rename (`MenuOutcome::Rename`) starts the editor in Task 6.
-                    if let Reply::Menu(Err(code)) = reply {
-                        log::report("Couldn't show an item's menu.", Some(code));
-                        self.notify("Nookery couldn't show that menu", &tray::error_text(code));
+                    match reply {
+                        // The helper has let this process take the focus for the editor.
+                        Reply::Menu(Ok(MenuOutcome::Rename)) => {
+                            if let Some(shown) = self.windows.get_mut(&id) {
+                                shown.window.start_item_rename(&first);
+                            }
+                        }
+                        Reply::Menu(Err(code)) => {
+                            log::report("Couldn't show an item's menu.", Some(code));
+                            self.notify("Nookery couldn't show that menu", &tray::error_text(code));
+                        }
+                        _ => {}
                     }
                 }
                 // The client logs a failed open itself (with no path).
@@ -1114,9 +1156,13 @@ impl App {
                 }
             }
             (ItemCommand::Delete, _) => self.recycle_items(id, paths),
-            // Rename arrives with Task 6.
-            (ItemCommand::Rename, _) => {}
-            (ItemCommand::RunAs, None)
+            (ItemCommand::Rename, Some(p)) => {
+                if let Some(shown) = self.windows.get_mut(id) {
+                    shown.window.start_item_rename(p);
+                }
+            }
+            (ItemCommand::Rename, None)
+            | (ItemCommand::RunAs, None)
             | (ItemCommand::OpenWith, None)
             | (ItemCommand::ShowTarget, None)
             | (ItemCommand::Properties, None) => {}
@@ -1138,7 +1184,8 @@ impl App {
         self.shell.prepare(&[path.to_owned()]);
     }
 
-    /// `CreateNook`, without the title rename (it arrives with the next plan).
+    /// `CreateNook`: a new nook in free space on the primary monitor, with its title's editor
+    /// open.
     fn create_nook(&mut self) {
         let displays = current_displays();
         let Some(primary) = primary(&displays) else {
@@ -1175,9 +1222,13 @@ impl App {
             sort: Default::default(),
             collects: None,
         };
+        let id = nook.id.clone();
         self.change(|l| l.add(nook), false);
         if self.hidden {
             self.toggle_hidden();
+        }
+        if let Some(shown) = self.windows.get_mut(&id) {
+            shown.window.start_title_rename();
         }
     }
 
@@ -1210,6 +1261,11 @@ impl App {
             return;
         };
         match command {
+            NookCommand::Rename => {
+                if let Some(shown) = self.windows.get_mut(id) {
+                    shown.window.start_title_rename();
+                }
+            }
             NookCommand::ToggleRolledUp => self.toggle_rolled_up(id),
             NookCommand::IconSize(size) => self.set(id, |n| n.icon_size = size),
             NookCommand::Sort(sort) => self.set(id, |n| n.sort = sort),
@@ -1226,6 +1282,99 @@ impl App {
             NookCommand::NewNook => self.create_nook(),
             NookCommand::DeleteNook => self.ask_delete_nook(id),
         }
+    }
+
+    /// A failure told inside nook `id` (the rename errors), with one OK button. Development
+    /// builds in a sandbox also keep the last few for tests.
+    fn tell(&mut self, id: &str, title: &str, body: &str) {
+        #[cfg(debug_assertions)]
+        if self.sandbox {
+            record_test_line("test-notices.txt", title, body);
+        }
+        let Some(shown) = self.windows.get_mut(id) else {
+            return;
+        };
+        self.asking.insert(id.to_owned(), Asking::Told);
+        shown.window.show_notice(Some(Notice {
+            title: title.to_owned(),
+            body: body.to_owned(),
+            buttons: vec!["OK".to_owned()],
+            default: 0,
+            accent: Some(0),
+            cancel: Some(0),
+        }));
+    }
+
+    /// `RenameItem`: the label typed in item `path`'s editor, in nook `id`. A name Windows
+    /// wouldn't take, or one already taken, is told in the nook and changes nothing. The
+    /// rename is a plain one in place (no copy); the engine follows it, journal first, so
+    /// the item stays hidden in its place.
+    fn rename_item_to(&mut self, id: &str, path: &str, label: &str) {
+        if self.closed {
+            return;
+        }
+        let is_dir = Path::new(path).is_dir();
+        let Some(target) = items::rename_target(path, label, is_dir, self.hide_extensions) else {
+            self.tell(id, BAD_NAME.0, BAD_NAME.1);
+            return;
+        };
+        if target == path {
+            return;
+        }
+        if fold(&target) != fold(path) && hider::exists(&target) {
+            let name = Path::new(&target)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.tell(
+                id,
+                "That name is taken",
+                &format!("There's already something called \u{201C}{name}\u{201D} there."),
+            );
+            return;
+        }
+        match nookery_win::path::rename(path, &target) {
+            Ok(()) => {
+                self.engine.on_renamed(path, &target);
+                // A delete waiting for its answer follows the item too.
+                for waiting in self.waiting.values_mut() {
+                    if let Waiting::Recycle { paths, .. } = waiting {
+                        for p in paths.iter_mut().filter(|p| fold(p) == fold(path)) {
+                            *p = target.clone();
+                        }
+                    }
+                }
+                self.after_engine();
+                let folder = self
+                    .engine
+                    .layout()
+                    .find(id)
+                    .is_some_and(|n| n.kind == NookKind::Folder);
+                if folder {
+                    self.sync_windows();
+                }
+            }
+            Err(e) => {
+                let code = e.raw_os_error().map(|c| c as u32);
+                log::report("Couldn't rename an item.", code);
+                let body = if self.engine.folders().is_shared(path) {
+                    SHARED_RENAME.to_owned()
+                } else {
+                    code.map_or_else(|| e.to_string(), tray::error_text)
+                };
+                self.tell(id, "Couldn't rename that", &body);
+            }
+        }
+    }
+
+    /// `RenameNook`: a trimmed, non-empty title.
+    fn rename_nook_to(&mut self, id: &str, title: &str) {
+        let title = title.trim();
+        if title.is_empty() || self.closed {
+            return;
+        }
+        let title = title.to_owned();
+        self.set(id, |n| n.title = title);
     }
 
     /// `DeleteNook`'s question, as a notice inside the nook.
@@ -1467,7 +1616,13 @@ impl NookHost for App {
                     self.warmed.1.insert(menu_kind(&paths[0]));
                 }
                 let ticket = self.shell.menu(&paths, at_px, extended, Vec::new());
-                self.waiting.insert(ticket, Waiting::Menu(id.to_owned()));
+                self.waiting.insert(
+                    ticket,
+                    Waiting::Menu {
+                        id: id.to_owned(),
+                        first: paths[0].clone(),
+                    },
+                );
             }
         }
     }
@@ -1500,6 +1655,14 @@ impl NookHost for App {
     /// The Delete key.
     fn recycle(&mut self, id: &str, paths: &[String]) {
         self.recycle_items(id, paths);
+    }
+
+    fn rename_item(&mut self, id: &str, path: &str, label: &str) {
+        self.rename_item_to(id, path, label);
+    }
+
+    fn rename_nook(&mut self, id: &str, title: &str) {
+        self.rename_nook_to(id, title);
     }
 
     fn icon(&self, path: &str, px: u32) -> Option<Arc<IconPixels>> {
@@ -1796,6 +1959,55 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             0
         }
         #[cfg(debug_assertions)]
+        test_messages::EDITOR => {
+            let open: Vec<String> = a
+                .windows
+                .iter()
+                .filter(|(_, s)| s.window.probe().editor.is_some())
+                .map(|(id, _)| id.clone())
+                .collect();
+            if wparam == 1 {
+                for id in &open {
+                    if let Some(editor) = a.windows.get(id).and_then(|s| s.window.probe().editor) {
+                        // Esc, as the user presses it; the nook closes it from its own loop.
+                        unsafe {
+                            PostMessageW(
+                                editor.edit,
+                                windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+                                0x1B,
+                                0,
+                            )
+                        };
+                    }
+                }
+            }
+            LRESULT::from(!open.is_empty())
+        }
+        #[cfg(debug_assertions)]
+        test_messages::RENAME_ITEM => {
+            let target = a
+                .engine
+                .layout()
+                .nooks
+                .first()
+                .and_then(|n| Some((n.id.clone(), n.items.first()?.clone())));
+            match (target, test_messages::TEST_LABELS.get(wparam)) {
+                (Some((id, path)), Some(label)) => {
+                    a.rename_item_to(&id, &path, label);
+                    0
+                }
+                _ => -2,
+            }
+        }
+        #[cfg(debug_assertions)]
+        test_messages::RENAME_NOOK => match (first, test_messages::TEST_LABELS.get(wparam)) {
+            (Some(id), Some(label)) => {
+                a.rename_nook_to(&id, label);
+                0
+            }
+            _ => -2,
+        },
+        #[cfg(debug_assertions)]
         test_messages::DELETE_NOOK => {
             if let Some(id) = first {
                 a.run_nook_command(&id, NookCommand::DeleteNook);
@@ -1897,11 +2109,18 @@ fn frame_stats(ms: &[f64]) -> String {
 /// folder, one `title: body` a line, for tests.
 #[cfg(debug_assertions)]
 fn record_notification(title: &str, body: &str) {
+    record_test_line("test-notifications.txt", title, body);
+}
+
+/// Development builds in a sandbox: keeps the last few `title: body` lines in `file` in the
+/// sandbox's data folder, for tests.
+#[cfg(debug_assertions)]
+fn record_test_line(file: &str, title: &str, body: &str) {
     const KEEP: usize = 8;
     let Ok(dir) = places::data_dir() else {
         return;
     };
-    let path = dir.join("test-notifications.txt");
+    let path = dir.join(file);
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<String> = old.lines().map(str::to_owned).collect();
     lines.push(format!("{title}: {}", body.replace(['\r', '\n'], " ")));

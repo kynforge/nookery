@@ -43,6 +43,8 @@ enum Call {
     Hover(String, String),
     NoticeAnswered(String, Option<usize>),
     Recycle(String, Vec<String>),
+    RenameItem(String, String, String),
+    RenameNook(String, String),
 }
 
 struct Recorder {
@@ -89,6 +91,13 @@ impl NookHost for Recorder {
     }
     fn recycle(&mut self, id: &str, paths: &[String]) {
         self.calls.push(Call::Recycle(id.into(), paths.to_vec()));
+    }
+    fn rename_item(&mut self, id: &str, path: &str, label: &str) {
+        self.calls
+            .push(Call::RenameItem(id.into(), path.into(), label.into()));
+    }
+    fn rename_nook(&mut self, id: &str, title: &str) {
+        self.calls.push(Call::RenameNook(id.into(), title.into()));
     }
     fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
         Some(Arc::new(IconPixels {
@@ -1218,6 +1227,8 @@ impl NookHost for Closer {
     fn hover_item(&mut self, _id: &str, _path: &str) {}
     fn notice_answered(&mut self, _id: &str, _button: Option<usize>) {}
     fn recycle(&mut self, _id: &str, _paths: &[String]) {}
+    fn rename_item(&mut self, _id: &str, _path: &str, _label: &str) {}
+    fn rename_nook(&mut self, _id: &str, _title: &str) {}
     fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
         if self.close_in_icon.replace(false)
             && let Ok(mut w) = self.window.try_borrow_mut()
@@ -1367,6 +1378,8 @@ impl NookHost for Owner {
     fn hover_item(&mut self, _id: &str, _path: &str) {}
     fn notice_answered(&mut self, _id: &str, _button: Option<usize>) {}
     fn recycle(&mut self, _id: &str, _paths: &[String]) {}
+    fn rename_item(&mut self, _id: &str, _path: &str, _label: &str) {}
+    fn rename_nook(&mut self, _id: &str, _title: &str) {}
     fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
         Some(Arc::new(IconPixels {
             width: px,
@@ -1607,4 +1620,249 @@ fn a_rolled_up_nook_opens_while_a_notice_shows_and_rolls_back_once_it_is_answere
     assert!(!f.window.probe().peeking, "closes once answered");
     f.finish_animations();
     assert_eq!(f.window_rect().bottom - f.window_rect().top, title_h);
+}
+
+// ---- renaming in place ---------------------------------------------------------------------------
+
+const VK_F2: WPARAM = 0x71;
+
+fn editor(f: &Fixture) -> nook_window::EditorProbe {
+    f.window.probe().editor.expect("an editor")
+}
+
+/// A rectangle in the window's DIPs, in screen pixels.
+fn on_screen(f: &Fixture, r: Rect) -> (i32, i32, i32, i32) {
+    let w = f.window_rect();
+    let s = f.dpi_scale();
+    (
+        w.left + px(r.x, s),
+        w.top + px(r.y, s),
+        w.left + px(r.x + r.width, s),
+        w.top + px(r.y + r.height, s),
+    )
+}
+
+/// The window's DPI becomes `dpi`, at the same place.
+fn set_dpi(f: &Fixture, dpi: u32) {
+    let mut suggested = f.window_rect();
+    f.send(
+        WM_DPICHANGED,
+        (dpi | dpi << 16) as WPARAM,
+        &mut suggested as *mut RECT as LPARAM,
+    );
+    assert_eq!(f.window.probe().dpi, dpi);
+}
+
+/// Types `text` into the editor, replacing what it holds.
+fn type_in_editor(f: &Fixture, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { SetWindowTextW(editor(f).edit, wide.as_ptr()) };
+}
+
+fn key_in_editor(f: &Fixture, vk: WPARAM) {
+    unsafe { SendMessageW(editor(f).edit, WM_KEYDOWN, vk, 0) };
+}
+
+fn renames(f: &Fixture) -> Vec<Call> {
+    f.calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::RenameItem(..) | Call::RenameNook(..)))
+        .collect()
+}
+
+fn renamed_item(label: &str) -> Call {
+    Call::RenameItem("nook-1".into(), path(1), label.into())
+}
+
+#[test]
+fn the_editor_sits_over_the_label_or_the_title_at_96_and_144_dpi_holding_it_all_selected() {
+    let mut f = window();
+    for dpi in [96, 144] {
+        set_dpi(&f, dpi);
+        f.window.start_item_rename(&path(1));
+        let e = editor(&f);
+        assert_eq!(
+            ltrb(e.rect),
+            on_screen(&f, view_of(&f, 6).label_edit_rect(1)),
+            "at {dpi} DPI"
+        );
+        assert_eq!(
+            (e.text.as_str(), e.selection, e.title),
+            ("Item 1", (0, 6), false)
+        );
+        assert!(!e.visible, "a hidden nook's editor stays hidden");
+
+        f.window.start_title_rename();
+        let e = editor(&f);
+        assert_eq!(
+            ltrb(e.rect),
+            on_screen(&f, view_of(&f, 6).title_edit_rect()),
+            "at {dpi} DPI"
+        );
+        assert_eq!(
+            (e.text.as_str(), e.selection, e.title),
+            ("Projects", (0, 8), true)
+        );
+        key_in_editor(&f, VK_ESCAPE);
+        pump(Duration::from_millis(50));
+        assert!(f.window.probe().editor.is_none());
+    }
+    assert_eq!(renames(&f), [], "nothing was changed");
+}
+
+#[test]
+fn enter_saves_esc_cancels_and_losing_the_focus_saves() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS;
+    let mut f = window();
+
+    f.window.start_item_rename(&path(1));
+    type_in_editor(&f, "Plans");
+    key_in_editor(&f, VK_RETURN);
+    pump(Duration::from_millis(50));
+    assert!(f.window.probe().editor.is_none());
+    assert_eq!(renames(&f), [renamed_item("Plans")]);
+
+    f.window.start_item_rename(&path(1));
+    type_in_editor(&f, "Not this");
+    key_in_editor(&f, VK_ESCAPE);
+    pump(Duration::from_millis(50));
+    assert!(f.window.probe().editor.is_none());
+    assert_eq!(renames(&f).len(), 1, "Esc cancels");
+
+    f.window.start_title_rename();
+    type_in_editor(&f, "  Work  ");
+    unsafe { SendMessageW(editor(&f).edit, WM_KILLFOCUS, 0, 0) };
+    pump(Duration::from_millis(50));
+    assert!(f.window.probe().editor.is_none());
+    assert_eq!(
+        renames(&f),
+        [
+            renamed_item("Plans"),
+            Call::RenameNook("nook-1".into(), "Work".into())
+        ]
+    );
+
+    // An unchanged label and a blank title change nothing.
+    f.window.start_item_rename(&path(1));
+    key_in_editor(&f, VK_RETURN);
+    f.window.start_title_rename();
+    type_in_editor(&f, "   ");
+    key_in_editor(&f, VK_RETURN);
+    pump(Duration::from_millis(50));
+    assert_eq!(renames(&f).len(), 2);
+}
+
+#[test]
+fn starting_a_second_editor_finishes_the_first() {
+    let mut f = window();
+    f.window.start_item_rename(&path(1));
+    let first = editor(&f);
+    type_in_editor(&f, "Plans");
+    f.window.start_title_rename();
+    pump(Duration::from_millis(50));
+    assert_eq!(renames(&f), [renamed_item("Plans")]);
+    let second = editor(&f);
+    assert!(second.title && second.popup != first.popup);
+    assert_eq!(
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(first.popup) },
+        0,
+        "the first editor is gone"
+    );
+    key_in_editor(&f, VK_ESCAPE);
+    pump(Duration::from_millis(50));
+}
+
+#[test]
+fn moving_rolling_hiding_or_a_dpi_change_closes_the_editor_and_saves() {
+    let mut f = window();
+    let mut saved = Vec::new();
+
+    // Moving.
+    f.window.start_item_rename(&path(1));
+    type_in_editor(&f, "Moved");
+    f.send(WM_ENTERSIZEMOVE, 0, 0);
+    f.send(WM_EXITSIZEMOVE, 0, 0);
+    pump(Duration::from_millis(50));
+    saved.push(renamed_item("Moved"));
+    assert!(f.window.probe().editor.is_none());
+    assert_eq!(renames(&f), saved);
+
+    // Rolling, with the chevron.
+    f.window.start_item_rename(&path(1));
+    type_in_editor(&f, "Rolled");
+    let w = START.width * f.scale / f.dpi_scale();
+    f.send(WM_LBUTTONDOWN, 0, f.client(w - 1.0 - 8.0 - 11.0, 18.0));
+    f.send(WM_LBUTTONUP, 0, f.client(w - 1.0 - 8.0 - 11.0, 18.0));
+    pump(Duration::from_millis(50));
+    saved.push(renamed_item("Rolled"));
+    assert!(f.window.probe().editor.is_none());
+    assert_eq!(renames(&f), saved);
+    assert!(f.calls().contains(&Call::Toggle("nook-1".into())));
+
+    // Rolling, as the app does it.
+    f.window.start_title_rename();
+    type_in_editor(&f, "Rolled up");
+    f.window.update(&nook(6, true), items(6, false));
+    f.window.animate_roll();
+    pump(Duration::from_millis(50));
+    saved.push(Call::RenameNook("nook-1".into(), "Rolled up".into()));
+    assert!(f.window.probe().editor.is_none());
+    assert_eq!(renames(&f), saved);
+    f.window.update(&nook(6, false), items(6, false));
+    f.window.animate_roll();
+    f.finish_animations();
+
+    // Hiding.
+    f.window.start_item_rename(&path(1));
+    type_in_editor(&f, "Hidden");
+    f.window.show(false);
+    pump(Duration::from_millis(50));
+    saved.push(renamed_item("Hidden"));
+    assert!(f.window.probe().editor.is_none());
+    assert_eq!(renames(&f), saved);
+
+    // A DPI change.
+    f.window.start_item_rename(&path(1));
+    type_in_editor(&f, "Sharper");
+    set_dpi(&f, other_dpi(f.window.probe().dpi));
+    pump(Duration::from_millis(50));
+    saved.push(renamed_item("Sharper"));
+    assert!(f.window.probe().editor.is_none());
+    assert_eq!(renames(&f), saved);
+}
+
+#[test]
+fn f2_renames_the_focused_selected_item_and_nothing_starts_while_a_notice_shows() {
+    let mut f = window();
+    f.send(WM_KEYDOWN, VK_F2, 0);
+    assert!(f.window.probe().editor.is_none(), "nothing selected");
+    f.send(WM_KEYDOWN, VK_HOME, 0);
+    f.send(WM_KEYDOWN, VK_RIGHT, 0);
+    f.send(WM_KEYDOWN, VK_F2, 0);
+    let e = editor(&f);
+    assert_eq!(e.text, "Item 1");
+    key_in_editor(&f, VK_ESCAPE);
+    pump(Duration::from_millis(50));
+
+    f.window.show_notice(Some(delete_notice()));
+    f.send(WM_KEYDOWN, VK_F2, 0);
+    f.window.start_item_rename(&path(1));
+    f.window.start_title_rename();
+    assert!(
+        f.window.probe().editor.is_none(),
+        "a notice is answered first"
+    );
+
+    // A notice that appears closes an editor, saving it.
+    f.send(WM_KEYDOWN, VK_ESCAPE, 0);
+    f.window.start_title_rename();
+    type_in_editor(&f, "Asked");
+    f.window.show_notice(Some(delete_notice()));
+    pump(Duration::from_millis(50));
+    assert!(f.window.probe().editor.is_none());
+    assert_eq!(
+        renames(&f),
+        [Call::RenameNook("nook-1".into(), "Asked".into())]
+    );
 }

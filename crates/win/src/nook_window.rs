@@ -32,9 +32,18 @@
 //! A [`Notice`] ([`NookWindow::show_notice`]) makes the nook modal until it is answered:
 //! only its buttons, Enter, Esc and moving the nook by its title work. A rolled-up nook opens
 //! to show one and stays open, as for a peek, until it is answered.
+//!
+//! Renaming ([`NookWindow::start_item_rename`], [`NookWindow::start_title_rename`], F2) opens
+//! an editor over the label or the title (see `editor`). Enter or losing the focus saves, Esc
+//! cancels; moving, rolling, hiding, scrolling, a DPI change, a notice or another editor
+//! closes it and saves. A save reaches the host as [`NookHost::rename_item`] or
+//! [`NookHost::rename_nook`], with the window free.
 
+mod editor;
 mod frames;
 mod tip;
+
+use editor::{Editor, Target, WM_NOOK_EDIT};
 
 pub use frames::{FrameClock, frame_clock, run_message_loop, wait_for_frame};
 
@@ -84,8 +93,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::w;
 
 /// The app's side of a nook window. Called on the UI thread. `commit`, `toggle_rolled_up`,
-/// `open`, `hide_shared_now`, `nook_menu`, `item_menu` and `hover_item` run with the window
-/// free, so they may call back into it; `others`, `work_area` and `icon` run while it is busy
+/// `open`, `hide_shared_now`, `nook_menu`, `item_menu`, `hover_item`, `notice_answered`,
+/// `recycle`, `rename_item` and `rename_nook` run with the window free, so they may call back into it; `others`, `work_area` and `icon` run while it is busy
 /// and must not.
 pub trait NookHost {
     /// The other visible nooks, in layout units.
@@ -113,6 +122,11 @@ pub trait NookHost {
     fn notice_answered(&mut self, id: &str, button: Option<usize>);
     /// The Delete key: send these items to the Recycle Bin.
     fn recycle(&mut self, id: &str, paths: &[String]);
+    /// The rename editor over item `path` was saved with `label` (as typed: not yet checked,
+    /// and different from the label it showed).
+    fn rename_item(&mut self, id: &str, path: &str, label: &str);
+    /// The title's rename editor was saved: `title` is trimmed and not empty.
+    fn rename_nook(&mut self, id: &str, title: &str);
     /// An icon from the cache, requesting it if missing (call [`NookWindow::redraw`] when it
     /// arrives).
     fn icon(&self, path: &str, px: u32) -> Option<Arc<IconPixels>>;
@@ -263,6 +277,25 @@ pub struct Probe {
     pub pending: usize,
     /// A notice shows.
     pub notice: bool,
+    /// The rename editor, if one is open.
+    pub editor: Option<EditorProbe>,
+}
+
+/// The rename editor, for tests (development builds only).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct EditorProbe {
+    pub popup: HWND,
+    pub edit: HWND,
+    /// The popup's rectangle in physical pixels.
+    pub rect: RECT,
+    pub text: String,
+    /// The selection, as UTF-16 offsets.
+    pub selection: (u32, u32),
+    /// It renames the title (else an item).
+    pub title: bool,
+    pub visible: bool,
 }
 
 /// One nook window. Dropping it destroys the window.
@@ -428,6 +461,8 @@ impl NookWindow {
             needs_redraw: false,
             moved: false,
             retry_timer: false,
+            editor: None,
+            editor_serial: 0,
             #[cfg(debug_assertions)]
             pointer_for_tests: None,
             draws: 0,
@@ -455,6 +490,11 @@ impl NookWindow {
             s.view.update(nook, items);
             s.id = nook.id.clone();
             if nook.rolled_up != s.rolled {
+                s.finish_editor(true);
+            } else {
+                s.place_editor();
+            }
+            if nook.rolled_up != s.rolled {
                 s.rolled = nook.rolled_up;
                 s.peek.rolled(nook.rolled_up);
                 s.arm_peek();
@@ -468,6 +508,7 @@ impl NookWindow {
     /// the minimum, so the window never disappears.
     pub fn place(&mut self, rect: Rect) {
         self.with(|s| {
+            s.finish_editor(true);
             s.stop_animation();
             s.open = sanitize(rect);
             s.dpi = monitor_dpi(to_px(s.open, s.scale));
@@ -480,6 +521,7 @@ impl NookWindow {
     /// [`update`](Self::update) brought the new state). Any peek is over.
     pub fn animate_roll(&mut self) {
         self.with(|s| {
+            s.finish_editor(true);
             s.rolled = s.view.nook().rolled_up;
             s.peek.rolled(s.rolled);
             s.arm_peek();
@@ -517,6 +559,7 @@ impl NookWindow {
                     desktop_layer::send_to_bottom(s.hwnd);
                 }
             } else {
+                s.finish_editor(true);
                 s.tip.hide(s.hwnd);
                 unsafe { ShowWindow(s.hwnd, SW_HIDE) };
             }
@@ -562,6 +605,46 @@ impl NookWindow {
             icons_shown: s.pixels.len(),
             pending: s.pending.len(),
             notice: s.view.notice().is_some(),
+            editor: s.editor.as_ref().map(|e| EditorProbe {
+                popup: e.popup,
+                edit: e.edit,
+                rect: window_rect(e.popup),
+                text: e.text(),
+                selection: e.selection(),
+                title: e.target == Target::Title,
+                visible: unsafe { IsWindowVisible(e.popup) } != 0,
+            }),
+        }
+    }
+
+    /// Opens the rename editor over item `path`'s label, scrolled into view and holding the
+    /// label all selected (0.1.4's `StartItemRename`). Any open editor is finished (saved)
+    /// first. Nothing happens while a notice shows, nor for an item the nook doesn't show.
+    pub fn start_item_rename(&mut self, path: &str) {
+        self.start_editor(Some(path));
+    }
+
+    /// Opens the rename editor over the title (0.1.4's `StartTitleRename`), as
+    /// [`start_item_rename`](Self::start_item_rename) does for an item.
+    pub fn start_title_rename(&mut self) {
+        self.start_editor(None);
+    }
+
+    fn start_editor(&mut self, path: Option<&str>) {
+        let mut started = false;
+        self.with(|s| started = s.start_editor(path));
+        // The focus moves with the window free, so the nook sees its own focus change.
+        if started && let Ok(s) = self.state.try_borrow() {
+            let editor = s.editor.as_ref().map(|e| (e.popup, e.edit));
+            drop(s);
+            if let Some((popup, edit)) = editor
+                && unsafe { IsWindowVisible(popup) } != 0
+            {
+                unsafe {
+                    SetForegroundWindow(popup);
+                    SetFocus(edit);
+                }
+            }
         }
     }
 
@@ -687,6 +770,11 @@ enum Effect {
     Hover(String),
     NoticeAnswered(Option<usize>),
     Recycle(Vec<String>),
+    RenameItem {
+        path: String,
+        label: String,
+    },
+    RenameNook(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -786,6 +874,10 @@ struct State {
     /// A move or resize actually moved or sized (a click on the title doesn't).
     moved: bool,
     retry_timer: bool,
+    /// The rename editor, if one is open.
+    editor: Option<Editor>,
+    /// Counts editors, so a message from one that has gone is ignored.
+    editor_serial: usize,
     #[cfg(debug_assertions)]
     pointer_for_tests: Option<POINT>,
     draws: u64,
@@ -1225,6 +1317,9 @@ impl State {
     fn set_notice(&mut self, notice: Option<Notice>) {
         let was = self.view.notice().is_some();
         let showing = notice.is_some();
+        if showing {
+            self.finish_editor(true);
+        }
         self.view.set_notice(notice);
         if matches!(self.pressed, Some(Hit::NoticeButton(_) | Hit::Item(_))) {
             self.pressed = None;
@@ -1289,6 +1384,148 @@ impl State {
             ((r.y + r.height / 2.0) * s).round() as i32,
         );
         self.item_menu(i, at, false)
+    }
+
+    // ---- renaming --------------------------------------------------------------------------------
+
+    /// A rectangle in the view's DIPs, in screen pixels.
+    fn dips_to_screen(&self, r: Rect) -> RECT {
+        let w = window_rect(self.hwnd);
+        let s = self.s();
+        let px = |v: f64| (v * s).round() as i32;
+        RECT {
+            left: w.left + px(r.x),
+            top: w.top + px(r.y),
+            right: w.left + px(r.x + r.width),
+            bottom: w.top + px(r.y + r.height),
+        }
+    }
+
+    /// Opens the rename editor over item `path` (or the title, with `None`), finishing any
+    /// open one first. Not while a notice shows, nor for an item of a rolled-up nook that
+    /// isn't peeking. While an item's editor is open a peek stays open, as for a menu. The
+    /// caller gives it the focus.
+    fn start_editor(&mut self, path: Option<&str>) -> bool {
+        if self.view.notice().is_some() {
+            return false;
+        }
+        self.finish_editor(true);
+        let (target, text, rect) = match path {
+            Some(path) => {
+                let Some(i) = self.view.index_of(path) else {
+                    return false;
+                };
+                if self.rolled && !self.peek.peeking() {
+                    return false;
+                }
+                self.view.scroll_into_view(i);
+                self.paint();
+                let info = &self.view.items()[i].info;
+                let target = Target::Item {
+                    path: info.path.clone(),
+                    shown: info.name.clone(),
+                };
+                (target, info.name.clone(), self.view.label_edit_rect(i))
+            }
+            None => (
+                Target::Title,
+                self.view.nook().title.clone(),
+                self.view.title_edit_rect(),
+            ),
+        };
+        self.set_tip_target(None);
+        self.set_hover_target(None);
+        self.editor_serial += 1;
+        let at = self.dips_to_screen(rect);
+        let item = matches!(target, Target::Item { .. });
+        let Some(editor) = per_monitor_v2(|| {
+            Editor::open(
+                self.hwnd,
+                target,
+                &text,
+                at,
+                self.dpi,
+                self.view.dark(),
+                self.editor_serial,
+                self.visible,
+            )
+        }) else {
+            self.report("making a rename editor failed");
+            return false;
+        };
+        if item && self.rolled {
+            self.peek.menu_opened();
+            self.arm_peek();
+        }
+        self.editor = Some(editor);
+        true
+    }
+
+    /// Puts the open editor back over its label or the title (the items or the size changed),
+    /// or cancels it if its item has gone.
+    fn place_editor(&mut self) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        let rect = match &editor.target {
+            Target::Item { path, .. } => match self.view.index_of(path) {
+                Some(i) => self.view.label_edit_rect(i),
+                None => return self.finish_editor(false),
+            },
+            Target::Title => self.view.title_edit_rect(),
+        };
+        let at = self.dips_to_screen(rect);
+        if let Some(editor) = &self.editor {
+            editor.place(at);
+        }
+    }
+
+    /// Closes the editor, if one is open. Saving asks the host (once it's free) to rename,
+    /// unless nothing changed: an item whose trimmed label is the one it showed, or a title
+    /// that is blank or the same. The focus comes back to the nook if the editor had it.
+    fn finish_editor(&mut self, save: bool) {
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        let text = editor.text();
+        let had_focus = editor.has_focus();
+        let target = editor.target.clone();
+        editor.close();
+        if matches!(target, Target::Item { .. }) && self.rolled {
+            self.peek.menu_closed(Instant::now());
+            self.arm_peek();
+        }
+        if had_focus && self.visible {
+            // The nook's own focus message comes while it is busy: noted here.
+            unsafe { SetFocus(self.hwnd) };
+            self.focused = true;
+            self.paint();
+        }
+        if !save {
+            return;
+        }
+        let effect = match target {
+            Target::Item { path, shown } => {
+                (text.trim() != shown).then_some(Effect::RenameItem { path, label: text })
+            }
+            Target::Title => {
+                let title = text.trim();
+                (!title.is_empty() && title != self.view.nook().title)
+                    .then(|| Effect::RenameNook(title.to_owned()))
+            }
+        };
+        if let Some(effect) = effect {
+            self.queue_effect(effect);
+        }
+    }
+
+    /// An effect that runs once the window and the host are free (see `catch_up`).
+    fn queue_effect(&mut self, effect: Effect) {
+        self.pending.push_back(effect);
+        if !self.flush_posted {
+            self.flush_posted = true;
+            unsafe { PostMessageW(self.hwnd, WM_NOOK_FLUSH, 0, 0) };
+        }
     }
 
     // ---- the pointer ---------------------------------------------------------------------------
@@ -1375,6 +1612,7 @@ impl State {
                 if self.view.notice().is_some() {
                     return Handled::with(0);
                 }
+                self.finish_editor(true);
                 Handled::effect(0, Effect::Toggle)
             }
             // While a notice shows, no menu: it's answered first.
@@ -1469,6 +1707,7 @@ impl State {
                 let before = self.view.scroll();
                 self.view.scroll_by(-delta / 120.0 * per_notch);
                 if self.view.scroll() != before {
+                    self.finish_editor(true);
                     self.set_tip_target(None);
                     self.set_hover_target(None);
                     self.paint();
@@ -1497,9 +1736,19 @@ impl State {
                     Some(Action::NoticeAnswer(button)) => {
                         self.answer_notice(button).or_else(|| Handled::with(0))
                     }
-                    // Nothing else in a nook takes the focus yet; rename is wired up in a
-                    // later task.
-                    Some(Action::TabOut { .. } | Action::Rename(_)) | None => Handled::with(0),
+                    Some(Action::Rename(path)) => {
+                        if self.start_editor(Some(&path))
+                            && let Some(e) = &self.editor
+                        {
+                            e.focus();
+                            // The nook's own focus messages came while it was busy.
+                            self.focused = false;
+                            self.paint();
+                        }
+                        Handled::with(0)
+                    }
+                    // Nothing else in a nook takes the focus.
+                    Some(Action::TabOut { .. }) | None => Handled::with(0),
                 }
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
@@ -1508,6 +1757,7 @@ impl State {
                 None
             }
             WM_ENTERSIZEMOVE => {
+                self.finish_editor(true);
                 self.in_size_move = true;
                 self.peek.enter_size_move();
                 self.arm_peek();
@@ -1599,6 +1849,16 @@ impl State {
             // The waiting effects run in `catch_up` once the host is free; while it stays
             // busy no further flush is posted.
             WM_NOOK_FLUSH => Handled::with(0),
+            WM_NOOK_EDIT => {
+                if self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.serial == lparam as usize)
+                {
+                    self.finish_editor(wparam != 0);
+                }
+                Handled::with(0)
+            }
             _ => None,
         }
     }
@@ -1624,6 +1884,7 @@ impl State {
         let mut effects = Vec::new();
         match hit {
             Hit::Chevron => {
+                self.finish_editor(true);
                 self.peek.chevron_clicked();
                 self.arm_peek();
                 effects.push(Effect::Toggle);
@@ -1683,6 +1944,7 @@ impl State {
             // Windows may still report the move).
             return;
         }
+        self.finish_editor(true);
         let old = self.s();
         self.dpi = dpi;
         let new = self.s();
@@ -1752,6 +2014,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let dpi = (wparam & 0xFFFF) as u32;
                 DPI_LATER.with(|d| d.borrow_mut().insert(hwnd as isize, (dpi, suggested)));
                 unsafe { PostMessageW(hwnd, WM_NOOK_DPI, 0, 0) };
+                return 0;
+            }
+            // An editor's word, which mustn't be lost: again once the window is free.
+            Err(_) if msg == WM_NOOK_EDIT => {
+                unsafe { PostMessageW(hwnd, msg, wparam, lparam) };
                 return 0;
             }
             Err(_) => None,
@@ -1901,6 +2168,8 @@ fn run_effects(state: &Rc<RefCell<State>>, effects: Vec<Effect>) {
             Effect::Hover(path) => h.hover_item(&id, &path),
             Effect::NoticeAnswered(button) => h.notice_answered(&id, button),
             Effect::Recycle(paths) => h.recycle(&id, &paths),
+            Effect::RenameItem { path, label } => h.rename_item(&id, &path, &label),
+            Effect::RenameNook(title) => h.rename_nook(&id, &title),
             Effect::Menu(at) => {
                 h.nook_menu(&id, at);
                 drop(h);
@@ -2038,6 +2307,7 @@ fn key_of(vk: WPARAM) -> Option<Key> {
         0x41 => Key::A,
         0x5D => Key::Menu, // VK_APPS
         0x2E => Key::Delete,
+        0x71 => Key::F2,
         _ => return None,
     })
 }

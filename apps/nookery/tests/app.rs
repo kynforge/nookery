@@ -983,3 +983,148 @@ fn delete_nook_asks_in_the_nook_cancel_changes_nothing_and_delete_nook_shows_its
     assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
     release_all(&sb, &mut app, &files);
 }
+
+// ---- renaming ----------------------------------------------------------------------------------
+
+const TEST_EDITOR: u32 = WM_APP + 37;
+const TEST_RENAME_ITEM: u32 = WM_APP + 38;
+const TEST_RENAME_NOOK: u32 = WM_APP + 39;
+/// Indexes into the app's `TEST_LABELS`.
+const LABEL_GOOD: usize = 0;
+const LABEL_BAD: usize = 1;
+const LABEL_TAKEN: usize = 2;
+const LABEL_NOOK: usize = 3;
+const COMMAND_RENAME: usize = 4;
+
+/// The notices the nooks showed, one `title: body` a line.
+fn notices(sb: &TempDir) -> String {
+    fs::read_to_string(data(sb, "test-notices.txt")).unwrap_or_default()
+}
+
+/// Whether a nook shows a rename editor; with `close`, Esc closes it.
+fn editor_open(hwnd: HWND, close: bool) -> bool {
+    ask_with(hwnd, TEST_EDITOR, usize::from(close)) == 1
+}
+
+#[test]
+fn renaming_an_item_renames_the_file_which_stays_hidden_in_its_nook_and_the_journal_follows() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let taken = file(&sb, "user", "Taken by test.txt");
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || {
+        files.iter().all(|f| hider::is_hidden(f)) && journaled(&sb, &files)
+    }));
+
+    // A name Windows wouldn't take: told in the nook, nothing changes.
+    assert_eq!(ask_with(hwnd, TEST_RENAME_ITEM, LABEL_BAD), 0);
+    assert_ne!(state(hwnd) & NOTICE_SHOWS, 0, "the nook tells");
+    assert!(
+        notices(&sb).contains(
+            "That name won't work: File names can't be empty, end with a dot, or contain any of these: \\ / : * ? \" < > |"
+        ),
+        "{}",
+        notices(&sb)
+    );
+    assert_eq!(ask_with(hwnd, TEST_NOTICE_BUTTON, 0), 0);
+    assert_eq!(state(hwnd) & NOTICE_SHOWS, 0);
+    assert!(PathBuf::from(&files[0]).exists());
+
+    // A name already taken.
+    assert_eq!(ask_with(hwnd, TEST_RENAME_ITEM, LABEL_TAKEN), 0);
+    assert_ne!(state(hwnd) & NOTICE_SHOWS, 0);
+    assert!(
+        notices(&sb).contains(
+            "That name is taken: There's already something called \u{201C}Taken by test.txt\u{201D} there."
+        ),
+        "{}",
+        notices(&sb)
+    );
+    assert_eq!(ask_with(hwnd, TEST_NOTICE_BUTTON, 0), 0);
+    assert!(PathBuf::from(&files[0]).exists() && PathBuf::from(&taken).exists());
+    assert_eq!(fs::read_dir(sb.path().join("user")).unwrap().count(), 4);
+
+    // A good one: the file is renamed, stays hidden and in its place, and the journal follows.
+    assert_eq!(ask_with(hwnd, TEST_RENAME_ITEM, LABEL_GOOD), 0);
+    let renamed = sb
+        .path()
+        .join("user")
+        .join("Renamed by test.txt")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(PathBuf::from(&renamed).exists() && !PathBuf::from(&files[0]).exists());
+    let now = vec![renamed.clone(), files[1].clone(), files[2].clone()];
+    let in_step = || {
+        layout(&sb).is_some_and(|l| l.nooks[0].items == now)
+            && journal(&sb).is_some_and(|j| {
+                j.entries.len() == 3
+                    && now
+                        .iter()
+                        .all(|p| j.entries.contains_key(&PathKey::from(p.as_str())))
+            })
+    };
+    assert!(
+        eventually(Duration::from_secs(5), in_step),
+        "the layout and the journal follow"
+    );
+    assert!(hider::is_hidden(&renamed));
+    // The watcher's report of the rename and a refresh change nothing.
+    std::thread::sleep(Duration::from_millis(500));
+    ask(hwnd, TEST_REFRESH);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(in_step() && hider::is_hidden(&renamed));
+    assert_eq!(state(hwnd) & NOTICE_SHOWS, 0);
+    assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
+    release_all(&sb, &mut app, &now);
+}
+
+#[test]
+fn renaming_a_nook_saves_the_layout_and_new_nook_and_rename_open_editors() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+
+    // The title, trimmed.
+    assert_eq!(ask_with(hwnd, TEST_RENAME_NOOK, LABEL_NOOK), 0);
+    assert!(
+        eventually(Duration::from_secs(5), || layout(&sb)
+            .is_some_and(|l| l.nooks[0].title == "Renamed nook")),
+        "the layout is saved"
+    );
+
+    // "New nook" opens its title's editor; Esc closes it, keeping the title.
+    assert!(!editor_open(hwnd, false));
+    ask(hwnd, TEST_NEW_NOOK);
+    assert!(eventually(Duration::from_secs(5), || nook_windows(
+        app.pid()
+    ) == 3));
+    assert!(editor_open(hwnd, false), "the new nook's title editor");
+    assert!(editor_open(hwnd, true));
+    assert!(
+        eventually(Duration::from_secs(5), || !editor_open(hwnd, false)),
+        "closed"
+    );
+
+    // The item menu's Rename opens the item's editor.
+    assert_eq!(ask_with(hwnd, TEST_ITEM_COMMAND, COMMAND_RENAME), 0);
+    assert!(editor_open(hwnd, false), "the item's editor");
+    assert!(editor_open(hwnd, true));
+    assert!(eventually(Duration::from_secs(5), || !editor_open(
+        hwnd, false
+    )));
+
+    std::thread::sleep(Duration::from_millis(600));
+    let saved = layout(&sb).expect("the layout");
+    assert_eq!(saved.nooks.len(), 3);
+    assert_eq!(saved.nooks[2].title, "New nook");
+    assert_eq!(saved.nooks[0].items, files, "nothing was renamed");
+    release_all(&sb, &mut app, &files);
+}

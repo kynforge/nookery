@@ -396,6 +396,13 @@ impl DesktopEngine {
     pub fn on_renamed(&mut self, old: &str, new: &str) {
         let now = self.now();
         let claimed = self.layout.claimed();
+        // An item shown for the moment (on its way out, or being dragged) stays shown under
+        // its new name.
+        for set in [&mut self.leaving, &mut self.dragging] {
+            if set.shift_remove(&PathKey::from(old)) {
+                set.insert(PathKey::from(new));
+            }
+        }
 
         if let Some(nook) = claimed.get(&PathKey::from(old)) {
             self.journal = self.journal.moved(old, new); // only items Nookery hid are carried

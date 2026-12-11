@@ -20,6 +20,22 @@ pub fn wide(path: &str) -> Vec<u16> {
         .collect()
 }
 
+/// Renames `from` to `to` in place (0.1.4's `ShellFileOps.Rename`): `MoveFileExW` with no
+/// flags, so it never replaces an item and never falls back to copying. Long paths work.
+pub fn rename(from: &str, to: &str) -> std::io::Result<()> {
+    let to_io = |code: u32| std::io::Error::from_raw_os_error(code as i32);
+    let from = checked(from).map_err(to_io)?;
+    let to = checked(to).map_err(to_io)?;
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0)
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// `wide(path)`, or `ERROR_INVALID_NAME` for a path holding a NUL, which Windows would read
 /// as a shorter path: a different item.
 pub(crate) fn checked(path: &str) -> Result<Vec<u16>, u32> {

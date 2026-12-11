@@ -50,6 +50,8 @@ fn sub<C>(label: &str, entries: Vec<Entry<C>>) -> Entry<C> {
 /// What the nook's menu can ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NookCommand {
+    /// Renames the nook in place: the title's editor.
+    Rename,
     ToggleRolledUp,
     IconSize(IconSize),
     Sort(SortOrder),
@@ -98,6 +100,7 @@ pub fn nook_menu(nook: &Nook) -> Vec<Entry<NookCommand>> {
     use NookCommand as C;
     let group = nook.kind == NookKind::Group;
     let mut menu = vec![
+        item("Rename", C::Rename, false),
         item(
             if nook.rolled_up {
                 "Keep open"
@@ -462,6 +465,7 @@ mod tests {
         assert_eq!(
             labels(&menu),
             [
+                "Rename",
                 "Roll up",
                 "-",
                 "Icon size",
@@ -513,6 +517,7 @@ mod tests {
         assert_eq!(
             labels(&menu),
             [
+                "Rename",
                 "Keep open",
                 "-",
                 "Icon size",
