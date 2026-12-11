@@ -538,6 +538,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nookery-ipc"
+version = "0.1.0"
+dependencies = [
+ "nookery-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nookery-win"
 version = "0.1.0"
 dependencies = [
