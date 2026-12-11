@@ -1,0 +1,13 @@
+[package]
+name = "nookery"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nookery"
+path = "src/main.rs"
+
+[dependencies]
+nookery-core = { path = "../../crates/core" }
+nookery-win = { path = "../../crates/win" }
