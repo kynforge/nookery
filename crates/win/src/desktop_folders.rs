@@ -7,12 +7,15 @@ use nookery_core::tidy::DesktopEntry;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::{fs, io, ptr, slice};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Profile, FOLDERID_PublicDesktop, KF_FLAG_DEFAULT,
+    FOLDERID_Desktop, FOLDERID_PublicDesktop, GetUserProfileDirectoryW, KF_FLAG_DEFAULT,
     SHGetKnownFolderPath,
 };
 use windows_sys::core::{GUID, PWSTR};
@@ -43,10 +46,13 @@ impl DesktopFolders {
     /// As `current`, for the admin helper. Where the user Desktop folder lives is stored
     /// where any app the user runs can change it, so it is kept only when it lies inside the
     /// user's profile folder, which only an administrator can move. Otherwise it is left
-    /// empty, and nothing in it is changed with admin rights.
+    /// empty, and nothing in it is changed with admin rights. The profile folder is read from
+    /// this process's own token (the machine's profile list), never from the environment or
+    /// the user's settings. Links inside the profile are the helper's to refuse: it changes
+    /// nothing reached through one.
     pub fn current_for_admin() -> io::Result<Self> {
         let mut folders = Self::current()?;
-        let profile = known_folder(&FOLDERID_Profile)?;
+        let profile = token_profile_folder()?;
         if !is_inside(&folders.user, &profile) {
             folders.user = String::new();
         }
@@ -135,6 +141,33 @@ fn is_inside(path: &str, folder: &str) -> bool {
 
 fn separators(path: &str) -> String {
     path.replace('/', r"\")
+}
+
+/// The profile folder of the account this process runs as, from its token.
+fn token_profile_folder() -> io::Result<String> {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: the pseudo-handle for this process needs no closing; `token` is live.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u16; 260];
+    let mut result = Err(io::Error::from(io::ErrorKind::InvalidData));
+    for _ in 0..2 {
+        let mut size = buffer.len() as u32;
+        // SAFETY: the token is open with TOKEN_QUERY; the buffer holds `size` units.
+        if unsafe { GetUserProfileDirectoryW(token, buffer.as_mut_ptr(), &mut size) } != 0 {
+            let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+            result = String::from_utf16(&buffer[..len])
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+            break;
+        }
+        result = Err(io::Error::last_os_error());
+        // Too small: `size` is now the length needed.
+        buffer.resize((size as usize).max(buffer.len() + 1), 0);
+    }
+    // SAFETY: the token was opened above and is closed once.
+    unsafe { CloseHandle(token) };
+    result
 }
 
 fn known_folder(id: &GUID) -> io::Result<String> {

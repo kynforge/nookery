@@ -1,5 +1,6 @@
-//! Works only in throwaway folders standing in for the two desktop folders. The one exception
-//! is `the_current_desktop_folders_both_exist`, which only reads where they are.
+//! Works only in throwaway folders standing in for the two desktop folders. The exceptions are
+//! `the_current_desktop_folders_both_exist` and `the_admin_helpers_folders_keep_the_shared_desktop`,
+//! which only read where they are.
 
 // One-item lists are written `&[x.clone()]`, as the plan's Review Focus test writes them.
 #![allow(clippy::cloned_ref_to_slice_refs)]
@@ -217,4 +218,15 @@ fn the_current_desktop_folders_both_exist() {
 
     assert!(Path::new(&folders.user).is_dir());
     assert!(Path::new(&folders.shared).is_dir());
+}
+
+/// Reads only. The admin helper's folders keep the shared Desktop, and keep the user Desktop
+/// only when it sits inside the user's profile.
+#[test]
+fn the_admin_helpers_folders_keep_the_shared_desktop() {
+    let plain = DesktopFolders::current().unwrap();
+    let admin = DesktopFolders::current_for_admin().unwrap();
+
+    assert_eq!(admin.shared, plain.shared);
+    assert!(admin.user == plain.user || admin.user.is_empty());
 }
