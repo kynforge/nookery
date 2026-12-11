@@ -49,6 +49,11 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             assert_eq!(registry::real_opens(), 0, "the real HKCU was opened");
+            assert_eq!(
+                install::real_folder_lookups(),
+                0,
+                "a real known folder was looked up"
+            );
         }
     }
 }
@@ -444,4 +449,87 @@ fn the_registry_stand_in_reads_back_strings_dwords_and_deletes() {
     r.delete_key(key).unwrap();
     assert_eq!(r.get(key, "b").unwrap(), None);
     r.delete_key(key).unwrap();
+}
+
+// ---- review fixes ------------------------------------------------------------------------------
+
+#[test]
+fn remove_with_a_file_held_open_changes_nothing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let sb = Sandbox::new();
+    let dir = sb.install(&payload("a"), "1.0.0").unwrap();
+    let before = snapshot(&sb);
+    let r = &sb.places.registry;
+    let run = Value::String("run".into());
+    r.set(RUN_KEY, "Nookery", &run).unwrap();
+    // FILE_SHARE_READ only: the folder can't be moved or emptied while this is open.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(dir.join("nookery.exe"))
+        .unwrap();
+
+    let result = install::remove(&sb.places, &mut |_| {});
+
+    drop(held);
+    assert!(result.is_err());
+    assert_eq!(
+        snapshot(&sb),
+        before,
+        "folder, shortcut and entry as they were"
+    );
+    assert_eq!(install::installed(&sb.places).unwrap().version, v("1.0.0"));
+    assert_eq!(sb.value(RUN_KEY, "Nookery"), Some(run));
+    assert_eq!(
+        names_in(&sb.places.programs),
+        ["Nookery"],
+        "nothing moved aside"
+    );
+
+    // Once it's closed, removing works.
+    install::remove(&sb.places, &mut |_| {}).unwrap();
+    assert!(names_in(&sb.places.programs).is_empty());
+    assert!(install::installed(&sb.places).is_none());
+}
+
+#[test]
+fn an_install_clears_old_shortcuts_an_earlier_setup_left() {
+    let sb = Sandbox::new();
+    let menu = &sb.places.start_menu;
+    fs::create_dir_all(menu).unwrap();
+    for name in ["Nookery.lnk.old", "Nookery.lnk.3.old", "Other.lnk.old"] {
+        fs::write(menu.join(name), b"x").unwrap();
+    }
+
+    sb.install(&payload("a"), "1.0.0").unwrap();
+
+    assert_eq!(names_in(menu), ["Nookery.lnk", "Other.lnk.old"]);
+}
+
+#[test]
+fn an_entry_that_points_elsewhere_isnt_ours() {
+    let sb = Sandbox::new();
+    sb.install(&payload("a"), "1.0.0").unwrap();
+    let elsewhere = sb.dir.path().join("elsewhere");
+    sb.places
+        .registry
+        .set(
+            UNINSTALL_KEY,
+            "InstallLocation",
+            &Value::String(elsewhere.display().to_string()),
+        )
+        .unwrap();
+
+    assert!(install::installed(&sb.places).is_none());
+
+    // The same folder written in another case is still ours.
+    let upper = sb.install_dir().display().to_string().to_uppercase();
+    sb.places
+        .registry
+        .set(UNINSTALL_KEY, "InstallLocation", &Value::String(upper))
+        .unwrap();
+    assert_eq!(
+        install::installed(&sb.places).unwrap().dir,
+        sb.install_dir()
+    );
 }

@@ -25,6 +25,7 @@ use registry::{CurrentUser, FileRegistry, Registry, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     FOLDERID_Programs, FOLDERID_UserProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
@@ -103,7 +104,16 @@ pub fn places(dev_rules: bool, sandbox: Option<&Path>) -> io::Result<Places> {
     })
 }
 
+/// How many times this process has looked up a real known folder through [`places`]. Tests
+/// check it stays 0.
+static REAL_FOLDER_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn real_folder_lookups() -> usize {
+    REAL_FOLDER_LOOKUPS.load(Ordering::SeqCst)
+}
+
 fn known_folder(id: &GUID) -> io::Result<PathBuf> {
+    REAL_FOLDER_LOOKUPS.fetch_add(1, Ordering::SeqCst);
     // SAFETY: `id` is a live GUID; no token (the current user).
     let raw = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }
         .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
@@ -122,14 +132,25 @@ pub struct Installed {
     pub version: Version,
 }
 
-/// The installed copy, if the Uninstall key names one with a version Nookery can read.
+/// The installed copy, if the Uninstall key names one with a version Nookery can read, in
+/// Nookery's own install folder ([`Places::dir`]). An entry whose `InstallLocation` is
+/// anywhere else isn't one this setup made, so it counts as nothing installed: setup never
+/// acts on a folder it doesn't own.
 pub fn installed(p: &Places) -> Option<Installed> {
     let string = |name| match p.registry.get(UNINSTALL_KEY, name) {
         Ok(Some(Value::String(s))) if !s.is_empty() => Some(s),
         _ => None,
     };
+    let location = string("InstallLocation")?;
+    let dir = p.dir();
+    let ours = dir
+        .to_str()
+        .is_some_and(|d| nookery_core::paths::same(&location, d));
+    if !ours {
+        return None;
+    }
     Some(Installed {
-        dir: PathBuf::from(string("InstallLocation")?),
+        dir,
         version: string("DisplayVersion")?.parse().ok()?,
     })
 }
@@ -204,6 +225,7 @@ fn put_in_place(
 
     progress(Step::AddingToStart);
     fs::create_dir_all(&p.start_menu)?;
+    clear_old_shortcuts(&p.start_menu);
     // Saved under another name first, so a failure never leaves half a shortcut.
     let temp = p.start_menu.join(format!("~{SHORTCUT}.new.lnk"));
     let _ = fs::remove_file(&temp);
@@ -277,32 +299,125 @@ fn today() -> String {
     format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay)
 }
 
-/// Removes the install, in this order: the shortcut, the Run values, the Installed apps entry,
-/// then the install folder. What isn't there is fine. Reports the install's steps as each is
-/// undone ([`Step::AddingToStart`], [`Step::Registering`], [`Step::Copying`], then
-/// [`Step::Done`]).
-pub fn remove(p: &Places, progress: &mut dyn FnMut(Step)) -> io::Result<()> {
-    progress(Step::AddingToStart);
-    for link in [
-        p.shortcut(),
-        p.start_menu.join(format!("~{SHORTCUT}.new.lnk")),
-    ] {
-        match fs::remove_file(&link) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+/// Removes `Nookery.lnk.old` and `Nookery.lnk.<n>.old` that an earlier setup couldn't delete
+/// in the Start menu folder. Nothing else there is touched.
+fn clear_old_shortcuts(start_menu: &Path) {
+    let Ok(entries) = fs::read_dir(start_menu) else {
+        return;
+    };
+    let prefix = format!("{SHORTCUT}.").to_ascii_lowercase();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with(&prefix)
+            && name.ends_with(".old")
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
         }
     }
+}
 
-    progress(Step::Registering);
-    p.registry.delete_value(RUN_KEY, RUN_VALUE)?;
-    p.registry.delete_value(STARTUP_APPROVED_KEY, RUN_VALUE)?;
-    p.registry.delete_key(UNINSTALL_KEY)?;
+/// The Installed apps entry's value names, for putting it back.
+const UNINSTALL_NAMES: [&str; 11] = [
+    "DisplayName",
+    "DisplayVersion",
+    "Publisher",
+    "DisplayIcon",
+    "InstallLocation",
+    "UninstallString",
+    "QuietUninstallString",
+    "NoModify",
+    "NoRepair",
+    "EstimatedSize",
+    "InstallDate",
+];
+
+/// Removes the install. The install folder is first moved aside to a sibling
+/// (`Nookery.removing-<n>`): if that fails (a file in it is open), nothing is changed. Then
+/// the shortcut, the Run values and the Installed apps entry go, and last the moved folder.
+/// If deleting the folder fails, it is moved back and the Installed apps entry put back, so
+/// Installed apps still offers the uninstall. What isn't there is fine. Reports the install's
+/// steps as each is undone ([`Step::Copying`] for the move, [`Step::AddingToStart`],
+/// [`Step::Registering`], [`Step::Copying`] for the delete, then [`Step::Done`]).
+pub fn remove(p: &Places, progress: &mut dyn FnMut(Step)) -> io::Result<()> {
+    progress(Step::Copying);
+    let dir = p.dir();
+    let aside = if dir.exists() {
+        let aside = free_sibling(&dir)?;
+        fs::rename(&dir, &aside)?;
+        Some(aside)
+    } else {
+        None
+    };
+    let move_back = |aside: &Option<PathBuf>| {
+        if let Some(aside) = aside {
+            let _ = fs::rename(aside, &dir);
+        }
+    };
+
+    let mut entry = Vec::new();
+    for name in UNINSTALL_NAMES {
+        match p.registry.get(UNINSTALL_KEY, name) {
+            Ok(value) => entry.push((name, value)),
+            Err(e) => {
+                move_back(&aside);
+                return Err(e);
+            }
+        }
+    }
+    let put_entry_back = || {
+        for (name, value) in &entry {
+            if let Some(value) = value {
+                let _ = p.registry.set(UNINSTALL_KEY, name, value);
+            }
+        }
+    };
+
+    let unregistered = (|| {
+        progress(Step::AddingToStart);
+        for link in [
+            p.shortcut(),
+            p.start_menu.join(format!("~{SHORTCUT}.new.lnk")),
+        ] {
+            match fs::remove_file(&link) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        clear_old_shortcuts(&p.start_menu);
+        progress(Step::Registering);
+        p.registry.delete_value(RUN_KEY, RUN_VALUE)?;
+        p.registry.delete_value(STARTUP_APPROVED_KEY, RUN_VALUE)?;
+        p.registry.delete_key(UNINSTALL_KEY)
+    })();
+    if let Err(e) = unregistered {
+        move_back(&aside);
+        return Err(e);
+    }
 
     progress(Step::Copying);
-    match fs::remove_dir_all(p.dir()) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+    if let Some(aside) = &aside
+        && let Err(e) = fs::remove_dir_all(aside)
+    {
+        move_back(&Some(aside.clone()));
+        put_entry_back();
+        return Err(e);
     }
     progress(Step::Done);
     Ok(())
+}
+
+/// A name beside `dir` that nothing has: `<dir>.removing-<n>`.
+fn free_sibling(dir: &Path) -> io::Result<PathBuf> {
+    for n in 0..100 {
+        let mut name = dir.as_os_str().to_owned();
+        name.push(format!(".removing-{n}"));
+        let candidate = PathBuf::from(name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::other(
+        "no free name to move the install folder to",
+    ))
 }
