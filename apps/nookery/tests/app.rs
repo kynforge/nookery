@@ -384,7 +384,10 @@ fn a_start_while_old_nooks_is_installed_hides_nothing_and_exits_2() {
         .prefix("nookery-old-")
         .tempdir()
         .unwrap();
-    fs::create_dir(old.path().join("Clearpane.Nooks")).unwrap();
+    // A fake 0.1.4 install: its exe, as an empty file.
+    let current = old.path().join("Clearpane.Nooks").join("current");
+    fs::create_dir_all(&current).unwrap();
+    fs::write(current.join("Nooks.exe"), b"").unwrap();
 
     let mut app = App(command(&sb, &[BACKGROUND])
         .env("NOOKERY_OLD_NOOKS_ROOT", old.path())

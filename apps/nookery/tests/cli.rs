@@ -324,7 +324,10 @@ fn a_start_while_old_nooks_is_installed_without_a_ui_writes_no_data_and_exits_2(
         .prefix("nookery-old-")
         .tempdir()
         .unwrap();
-    fs::create_dir(old.path().join("Clearpane.Nooks")).unwrap();
+    // A fake 0.1.4 install: its exe, as an empty file.
+    let current = old.path().join("Clearpane.Nooks").join("current");
+    fs::create_dir_all(&current).unwrap();
+    fs::write(current.join("Nooks.exe"), b"").unwrap();
 
     // Guard mode shows Welcome in the UI process: with none to start here, it exits 2 at
     // once (`tests/ui.rs` covers guard mode with a stub UI).

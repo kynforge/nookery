@@ -86,12 +86,15 @@ pub fn instance_name() -> String {
     }
 }
 
-/// 0.1.4's install folder, under `%LOCALAPPDATA%`.
-const OLD_NOOKS_FOLDER: &str = "Clearpane.Nooks";
+/// 0.1.4's exe, under `%LOCALAPPDATA%`: Velopack installed it as `current\Nooks.exe` in
+/// 0.1.4's install folder, `Clearpane.Nooks` (`pack-nooks.ps1`).
+const OLD_NOOKS_EXE: &str = r"Clearpane.Nooks\current\Nooks.exe";
 
-/// Whether Nooks 0.1.4 is installed: `%LOCALAPPDATA%\Clearpane.Nooks` exists. Only looks; it
-/// never reads or writes inside. A development build looks under `NOOKERY_OLD_NOOKS_ROOT`
-/// instead of `%LOCALAPPDATA%`, for tests, and sees nothing without it.
+/// Whether Nooks 0.1.4 is installed: `%LOCALAPPDATA%\Clearpane.Nooks\current\Nooks.exe` is a
+/// file. A `Clearpane.Nooks` folder without it (logs, a half-finished uninstall, an empty
+/// folder) doesn't count. Only looks, with one metadata call; it never reads inside or writes.
+/// A development build looks under `NOOKERY_OLD_NOOKS_ROOT` instead of `%LOCALAPPDATA%`, for
+/// tests, and sees nothing without it.
 pub fn old_nooks_installed() -> bool {
     // The test variable's name stays out of shipped builds.
     #[cfg(any(debug_assertions, feature = "measure"))]
@@ -106,7 +109,7 @@ pub const OLD_NOOKS_EXIT: i32 = 2;
 
 /// The 0.1.4 guard's decision, from what it reads: under the development rules it looks
 /// under `test_root` (`NOOKERY_OLD_NOOKS_ROOT`), otherwise under `local_app_data`
-/// (`%LOCALAPPDATA%`). `Some(OLD_NOOKS_EXIT)` when `Clearpane.Nooks` is there.
+/// (`%LOCALAPPDATA%`). `Some(OLD_NOOKS_EXIT)` when 0.1.4's exe is there.
 fn old_nooks_guard(
     dev_rules: bool,
     test_root: Option<std::ffi::OsString>,
@@ -118,20 +121,44 @@ fn old_nooks_guard(
         .then_some(OLD_NOOKS_EXIT)
 }
 
+/// Whether `root\Clearpane.Nooks\current\Nooks.exe` is a file.
 fn old_nooks_under(root: &std::path::Path) -> bool {
-    root.join(OLD_NOOKS_FOLDER).is_dir()
+    root.join(OLD_NOOKS_EXE).is_file()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A fake 0.1.4 install: `root\Clearpane.Nooks\current\Nooks.exe`, an empty file.
+    fn fake_0_1_4(root: &std::path::Path) {
+        let current = root.join("Clearpane.Nooks").join("current");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("Nooks.exe"), b"").unwrap();
+    }
+
     #[test]
-    fn old_nooks_installed_sees_a_fake_root() {
+    fn old_nooks_installed_needs_0_1_4s_exe() {
         let root = tempfile::tempdir().unwrap();
         assert!(!old_nooks_under(root.path()));
-        std::fs::create_dir(root.path().join("Clearpane.Nooks")).unwrap();
+        fake_0_1_4(root.path());
         assert!(old_nooks_under(root.path()));
+    }
+
+    #[test]
+    fn a_clearpane_nooks_folder_without_its_exe_is_not_0_1_4() {
+        // Only the folder.
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Clearpane.Nooks");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(!old_nooks_under(root.path()));
+        // Logs left behind.
+        std::fs::create_dir(folder.join("logs")).unwrap();
+        std::fs::write(folder.join("logs").join("x.log"), b"x").unwrap();
+        assert!(!old_nooks_under(root.path()));
+        // `Nooks.exe` that is a folder.
+        std::fs::create_dir_all(folder.join("current").join("Nooks.exe")).unwrap();
+        assert!(!old_nooks_under(root.path()));
     }
 
     #[test]
@@ -142,6 +169,8 @@ mod tests {
         // Release rules read LOCALAPPDATA only.
         assert_eq!(old_nooks_guard(false, None, os(local.path())), None);
         std::fs::create_dir(local.path().join("Clearpane.Nooks")).unwrap();
+        assert_eq!(old_nooks_guard(false, None, os(local.path())), None);
+        fake_0_1_4(local.path());
         assert_eq!(
             old_nooks_guard(false, None, os(local.path())),
             Some(OLD_NOOKS_EXIT)

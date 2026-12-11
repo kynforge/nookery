@@ -38,11 +38,12 @@
 
 use super::protocol::{Extra, MenuOutcome, Reply, Request, Verb, read_reply, write_request};
 use super::server::IDLE;
+use crate::child;
 use crate::render::IconPixels;
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::BufReader;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -52,23 +53,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, HWND, POINT, SetHandleInformation,
+    ERROR_BROKEN_PIPE, ERROR_GEN_FAILURE, GetLastError, HWND, POINT,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
-use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcessId,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_FORCEOFFFEEDBACK,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
-};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW};
 
 /// The helper's command-line verb.
@@ -95,15 +87,6 @@ const SHUTDOWN: Duration = Duration::from_secs(2);
 
 /// The error a request gets when its helper died, broke or couldn't be started first.
 pub const HELPER_GONE: u32 = ERROR_BROKEN_PIPE;
-
-/// Held while a helper's pipe ends are inheritable, so two lanes (or two hosts) starting
-/// helpers at once never hand each other's pipe ends to the wrong child. Each child gets only
-/// the handles in its own list anyway; this covers anything else this process starts with
-/// `CreateProcessW` through here. `std::process::Command` doesn't take it: a `Command` run
-/// at the same moment could inherit a helper's pipe end, which would only delay that helper
-/// seeing its pipe close until the other child exits. Nookery's main process starts no
-/// other children with inherited handles (the admin helper goes through `ShellExecuteExW`).
-static SPAWN: Mutex<()> = Mutex::new(());
 
 /// The answer to one [`ShellHost::request_icon`]. `icon` is None when the item has no icon,
 /// is missing, or the helper couldn't be reached, died or stuck first.
@@ -909,8 +892,7 @@ impl Shared {
 
 struct Helper {
     generation: u64,
-    pid: u32,
-    process: OwnedHandle,
+    process: child::Process,
     stdin: File,
     last_used: Instant,
     started: Instant,
@@ -923,22 +905,15 @@ impl Helper {
         if self.started.elapsed() >= SHORT_LIVED {
             return false;
         }
-        let mut code = 0u32;
-        // SAFETY: the process handle is open. A short wait lets an exit that closed the pipe
-        // finish, so its code is set.
-        unsafe {
-            WaitForSingleObject(self.process.as_raw_handle(), 200);
-            GetExitCodeProcess(self.process.as_raw_handle(), &mut code);
-        }
-        code != 0
+        // A short wait lets an exit that closed the pipe finish, so its code is set.
+        self.process.wait(Duration::from_millis(200));
+        self.process.exit_code().unwrap_or(0) != 0
     }
 
     /// Ends a helper that broke or stuck. One that is let go normally is just dropped: its
     /// stdin closes and it exits.
     fn kill(self) {
-        // SAFETY: the process handle is open; ending a process that already exited fails
-        // harmlessly.
-        unsafe { TerminateProcess(self.process.as_raw_handle(), 1) };
+        self.process.kill();
     }
 }
 
@@ -1037,7 +1012,7 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Job>) {
                             generation,
                             ..started
                         };
-                        shared.started(generation, started.pid);
+                        shared.started(generation, started.process.pid);
                         let reader = shared.clone();
                         let spawned = thread::Builder::new()
                             .name("nookery-shell-host-replies".into())
@@ -1073,7 +1048,7 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Job>) {
             if Kind::of(&job).shows_ui() {
                 // So the opened app, the menu or the dialog may come to the front.
                 // SAFETY: no preconditions.
-                unsafe { AllowSetForegroundWindow(h.pid) };
+                unsafe { AllowSetForegroundWindow(h.process.pid) };
             }
             match write_request(&mut h.stdin, &job.request) {
                 Ok(()) => {
@@ -1164,228 +1139,37 @@ fn make_job() -> Result<OwnedHandle, u32> {
     Ok(job)
 }
 
-/// Starts `exe --shell-host --parent <this pid>` in `exe`'s folder, with anonymous pipes for
-/// its stdin and stdout, no console window and no busy cursor, suspended until it is in
-/// `job`. `env` is its environment block, or None for this process's. Only the child's two
-/// pipe ends are inherited, by an explicit handle list; the parent's copies of them are
-/// closed here. Returns the helper (its stdin's write end) and its stdout's read end, or a
-/// Win32 error code.
+/// Starts `exe --shell-host --parent <this pid>` through [`child::spawn_with`]: in `exe`'s
+/// folder, with anonymous pipes for its stdin and stdout (the only handles it inherits), no
+/// console window and no busy cursor, suspended until it is in `job`. `env` is its
+/// environment block, or None for this process's. A failure to put it in `job` leaves it
+/// outside: it still exits when its stdin closes. Returns the helper (its stdin's write end)
+/// and its stdout's read end, or a Win32 error code.
 fn start(
     exe: &Path,
     job: Option<&OwnedHandle>,
     env: Option<Vec<u16>>,
 ) -> Result<(Helper, File), u32> {
     // SAFETY: no preconditions.
-    let parent = unsafe { GetCurrentProcessId() };
-    let mut line: Vec<u16> = quote(exe.as_os_str())
-        .into_iter()
-        .chain(format!(" {VERB} --parent {parent}").encode_utf16())
-        .chain(Some(0))
-        .collect();
-    let folder: Option<Vec<u16>> = exe
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect());
-
-    let (parent_in, parent_out, pi) = {
-        let _held = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        let (child_in, parent_in) = pipe()?;
-        let (parent_out, child_out) = pipe()?;
-        inheritable(&child_in)?;
-        inheritable(&child_out)?;
-
-        let handles: [HANDLE; 2] = [child_in.as_raw_handle(), child_out.as_raw_handle()];
-        let mut list = AttributeList::new(&handles)?;
-        // SAFETY: STARTUPINFOEXW is plain data; all zeros is a valid value.
-        let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
-        si.StartupInfo.hStdInput = handles[0];
-        si.StartupInfo.hStdOutput = handles[1];
-        si.StartupInfo.hStdError = ptr::null_mut();
-        si.lpAttributeList = list.ptr();
-        // SAFETY: PROCESS_INFORMATION is plain data.
-        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `line` is a writable NUL-terminated buffer; `folder` is NUL-terminated or
-        // absent; `si`, its attribute list and the handles in it are live for the call.
-        let ok = unsafe {
-            CreateProcessW(
-                ptr::null(),
-                line.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                CREATE_NO_WINDOW
-                    | CREATE_SUSPENDED
-                    | EXTENDED_STARTUPINFO_PRESENT
-                    | CREATE_UNICODE_ENVIRONMENT,
-                env.as_ref().map_or(ptr::null(), |e| e.as_ptr().cast()),
-                folder.as_ref().map_or(ptr::null(), |f| f.as_ptr()),
-                &si.StartupInfo,
-                &mut pi,
-            )
-        };
-        if ok == 0 {
-            return Err(last_error());
-        }
-        // The child has its own copies now; ours close here, inside the lock.
-        drop(list);
-        drop(child_in);
-        drop(child_out);
-        (parent_in, parent_out, pi)
-    };
-    // SAFETY: CreateProcessW gave us both handles, open and ours to close.
-    let (process, thread) = unsafe {
-        (
-            OwnedHandle::from_raw_handle(pi.hProcess),
-            OwnedHandle::from_raw_handle(pi.hThread),
-        )
-    };
-    if let Some(job) = job {
-        // A failure leaves the helper outside the job: it still exits when its stdin closes.
-        // SAFETY: both handles are open.
-        unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) };
-    }
-    // SAFETY: the thread handle is open; the process was made suspended.
-    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-        let code = last_error();
-        // SAFETY: the process handle is open.
-        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-        return Err(code);
-    }
-    drop(thread);
+    let parent = unsafe { GetCurrentProcessId() }.to_string();
+    let args = [
+        OsStr::new(VERB),
+        OsStr::new("--parent"),
+        OsStr::new(&parent),
+    ];
+    let job = job.map_or(child::Job::Outside, child::Job::Shared);
+    let started = child::spawn_with(exe, &args, env.as_deref(), job)
+        .map_err(|e| e.raw_os_error().map_or(ERROR_GEN_FAILURE, |c| c as u32))?;
     Ok((
         Helper {
             generation: 0,
-            pid: pi.dwProcessId,
-            process,
-            stdin: File::from(parent_in),
+            process: started.process,
+            stdin: started.stdin,
             last_used: Instant::now(),
             started: Instant::now(),
         },
-        File::from(parent_out),
+        started.stdout,
     ))
-}
-
-/// An anonymous pipe, (read end, write end), neither inheritable.
-fn pipe() -> Result<(OwnedHandle, OwnedHandle), u32> {
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: ptr::null_mut(),
-        bInheritHandle: 0,
-    };
-    let (mut read, mut write): (HANDLE, HANDLE) = (ptr::null_mut(), ptr::null_mut());
-    // SAFETY: the out pointers and attributes are live.
-    if unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) } == 0 {
-        return Err(last_error());
-    }
-    // SAFETY: both handles are new, open and ours.
-    Ok(unsafe {
-        (
-            OwnedHandle::from_raw_handle(read),
-            OwnedHandle::from_raw_handle(write),
-        )
-    })
-}
-
-fn inheritable(handle: &OwnedHandle) -> Result<(), u32> {
-    // SAFETY: the handle is open.
-    let ok = unsafe {
-        SetHandleInformation(
-            handle.as_raw_handle(),
-            HANDLE_FLAG_INHERIT,
-            HANDLE_FLAG_INHERIT,
-        )
-    };
-    if ok == 0 { Err(last_error()) } else { Ok(()) }
-}
-
-/// A process-thread attribute list naming the only handles a child inherits.
-struct AttributeList<'a> {
-    buffer: Vec<u64>,
-    _handles: &'a [HANDLE],
-}
-
-impl<'a> AttributeList<'a> {
-    fn new(handles: &'a [HANDLE]) -> Result<AttributeList<'a>, u32> {
-        let mut size = 0usize;
-        // SAFETY: asks for the size only; this call is documented to fail with
-        // ERROR_INSUFFICIENT_BUFFER.
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
-        if size == 0 {
-            return Err(last_error());
-        }
-        let mut list = AttributeList {
-            buffer: vec![0u64; size.div_ceil(8)],
-            _handles: handles,
-        };
-        // SAFETY: the buffer is at least `size` bytes and 8-aligned.
-        if unsafe { InitializeProcThreadAttributeList(list.ptr(), 1, 0, &mut size) } == 0 {
-            let code = last_error();
-            list.buffer.clear(); // nothing to delete
-            return Err(code);
-        }
-        // SAFETY: the list is initialised; `handles` outlives it (the borrow says so).
-        let ok = unsafe {
-            UpdateProcThreadAttribute(
-                list.ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_ptr().cast(),
-                std::mem::size_of_val(handles),
-                ptr::null_mut(),
-                ptr::null(),
-            )
-        };
-        if ok == 0 {
-            return Err(last_error());
-        }
-        Ok(list)
-    }
-
-    fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.buffer.as_mut_ptr().cast()
-    }
-}
-
-impl Drop for AttributeList<'_> {
-    fn drop(&mut self) {
-        if !self.buffer.is_empty() {
-            // SAFETY: the list was initialised.
-            unsafe { DeleteProcThreadAttributeList(self.ptr()) };
-        }
-    }
-}
-
-/// One argument quoted for `CommandLineToArgvW` and the Rust runtime's parser, as UTF-16.
-fn quote(arg: &std::ffi::OsStr) -> Vec<u16> {
-    let units: Vec<u16> = arg.encode_wide().collect();
-    let plain = !units.is_empty()
-        && !units
-            .iter()
-            .any(|&u| u == u16::from(b' ') || u == u16::from(b'\t') || u == u16::from(b'"'));
-    if plain {
-        return units;
-    }
-    let (backslash, quote) = (u16::from(b'\\'), u16::from(b'"'));
-    let mut out = vec![quote];
-    let mut backslashes = 0;
-    for u in units {
-        if u == backslash {
-            backslashes += 1;
-        } else if u == quote {
-            out.extend(std::iter::repeat_n(backslash, backslashes * 2 + 1));
-            out.push(quote);
-            backslashes = 0;
-        } else {
-            out.extend(std::iter::repeat_n(backslash, backslashes));
-            out.push(u);
-            backslashes = 0;
-        }
-    }
-    out.extend(std::iter::repeat_n(backslash, backslashes * 2));
-    out.push(quote);
-    out
 }
 
 fn last_error() -> u32 {

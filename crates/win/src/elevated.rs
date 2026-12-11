@@ -17,8 +17,12 @@ use crate::hider;
 use crate::path;
 use nookery_core::items::elevated_allowed;
 use nookery_core::paths::same;
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Instant;
 use std::{fs, iter, mem, ptr};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
@@ -51,6 +55,9 @@ pub enum Outcome {
     /// The user said no to the UAC prompt.
     Declined,
     Failed,
+    /// The prompt wasn't answered by the deadline ([`run_until`]). Its waiting thread was
+    /// left behind; the list file is gone.
+    Unanswered,
 }
 
 /// Exit codes of `handle`.
@@ -63,6 +70,14 @@ const LEFT_ALONE: i32 = 3;
 /// path holding a line break or tab would read back as something else, so it is an error and
 /// nothing is written.
 pub fn write_request(list_file: &Path, hide: &[String], show: &[String]) -> io::Result<()> {
+    let text = request_text(hide, show)?;
+    let mut file = fs::File::create(list_file)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+/// The list's text, as [`write_request`] writes it.
+fn request_text(hide: &[String], show: &[String]) -> io::Result<String> {
     let mut text = String::new();
     for (action, paths) in [("hide", hide), ("show", show)] {
         for path in paths {
@@ -78,9 +93,58 @@ pub fn write_request(list_file: &Path, hide: &[String], show: &[String]) -> io::
             text.push_str("\r\n");
         }
     }
-    let mut file = fs::File::create(list_file)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()
+    Ok(text)
+}
+
+/// The list file for one run, in a folder of the caller's, under a new random name. It is
+/// deleted when this drops, on every way out of a run: the elevated child may still be
+/// reading it then (after a deadline), and its open handle shares delete, so that's fine.
+struct ListFile(PathBuf);
+
+impl ListFile {
+    /// Writes the list into a new file in `folder`. Never opens a file that was already there.
+    fn write(folder: &Path, hide: &[String], show: &[String]) -> io::Result<ListFile> {
+        let text = request_text(hide, show)?;
+        let path = folder.join(format!("nookery-{}.txt", random_hex()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let list = ListFile(path);
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(list)
+    }
+}
+
+impl Drop for ListFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Reads the list without following a link: the list must be a plain file, not a junction
+/// or symbolic link (or any other reparse point), a folder, or a file with a second name.
+/// Its writer runs with fewer rights than the helper, and could otherwise point it at a file
+/// of another account's.
+fn read_list(list: &str) -> Option<String> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(list)
+        .ok()?;
+    let handle = file.as_raw_handle();
+    let tag: FILE_ATTRIBUTE_TAG_INFO = info_of(handle, FileAttributeTagInfo).ok()?;
+    if tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return None;
+    }
+    let standard: FILE_STANDARD_INFO = info_of(handle, FileStandardInfo).ok()?;
+    if standard.NumberOfLinks != 1 {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 /// The helper's side, run before anything else. `args` excludes the program name. Returns
@@ -93,7 +157,7 @@ pub fn handle(args: &[String], folders: &DesktopFolders) -> i32 {
     if verb != VERB {
         return MALFORMED;
     }
-    let Ok(text) = fs::read_to_string(list) else {
+    let Some(text) = read_list(list) else {
         return MALFORMED;
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -126,19 +190,59 @@ pub fn handle(args: &[String], folders: &DesktopFolders) -> i32 {
 }
 
 /// Asks Windows to run the helper as administrator, once for both lists, and waits for it.
-/// `exe` is Nookery's own executable. `log` gets a message and a Win32 error code.
+/// `exe` is Nookery's own executable. `log` gets a message and a Win32 error code. The list
+/// file, in `%TEMP%`, is always deleted before this returns.
 pub fn run(
     exe: &Path,
     hide: &[String],
     show: &[String],
     log: &dyn Fn(&str, Option<u32>),
 ) -> Outcome {
+    run_with(&std::env::temp_dir(), hide, show, log, |list| {
+        start_and_wait(exe, list, log)
+    })
+}
+
+/// As [`run`], giving up on an unanswered prompt at `deadline` when there is one: the prompt
+/// is then waited for on its own thread, which is left behind, and this returns
+/// [`Outcome::Unanswered`]. The list file is deleted as this returns, either way.
+pub fn run_until(
+    exe: &Path,
+    hide: &[String],
+    show: &[String],
+    deadline: Option<Instant>,
+    log: fn(&str, Option<u32>),
+) -> Outcome {
+    let Some(deadline) = deadline else {
+        return run(exe, hide, show, &log);
+    };
+    let exe = exe.to_owned();
+    run_with_deadline(
+        &std::env::temp_dir(),
+        hide,
+        show,
+        deadline,
+        log,
+        move |list| start_and_wait(&exe, &list, &log),
+    )
+}
+
+/// [`run`]'s steps with the list written in `temp` and `start` standing in for the prompt and
+/// the wait (tests use these, as the prompt can't be answered there). `start` gets the list
+/// file's path; the file is deleted after it returns, however it went. With nothing to hide
+/// or show, nothing is written or started.
+pub fn run_with(
+    temp: &Path,
+    hide: &[String],
+    show: &[String],
+    log: &dyn Fn(&str, Option<u32>),
+    start: impl FnOnce(&Path) -> Outcome,
+) -> Outcome {
     if hide.is_empty() && show.is_empty() {
         return Outcome::Done;
     }
-    let list = std::env::temp_dir().join(format!("nookery-{}.txt", random_hex()));
-    let outcome = match write_request(&list, hide, show) {
-        Ok(()) => start_and_wait(exe, &list, log),
+    match ListFile::write(temp, hide, show) {
+        Ok(list) => start(&list.0),
         Err(e) => {
             log(
                 "Couldn't write the admin helper's list.",
@@ -146,9 +250,44 @@ pub fn run(
             );
             Outcome::Failed
         }
-    };
-    let _ = fs::remove_file(&list);
-    outcome
+    }
+}
+
+/// [`run_until`]'s steps with a deadline, as [`run_with`]: `start` runs on its own thread,
+/// and if it hasn't returned by `deadline` it is left behind, the list file is deleted, and
+/// this returns [`Outcome::Unanswered`].
+pub fn run_with_deadline(
+    temp: &Path,
+    hide: &[String],
+    show: &[String],
+    deadline: Instant,
+    log: fn(&str, Option<u32>),
+    start: impl FnOnce(PathBuf) -> Outcome + Send + 'static,
+) -> Outcome {
+    run_with(temp, hide, show, &log, |list| {
+        let (send, receive) = mpsc::channel();
+        let path = list.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("nookery-admin-prompt".into())
+            .spawn(move || {
+                let _ = send.send(start(path));
+            });
+        if let Err(e) = spawned {
+            log(
+                "Couldn't start the admin helper's waiting thread.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+            return Outcome::Failed;
+        }
+        match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(outcome) => outcome,
+            Err(mpsc::RecvTimeoutError::Timeout) => Outcome::Unanswered,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                log("The admin helper's waiting thread stopped.", None);
+                Outcome::Failed
+            }
+        }
+    })
 }
 
 fn requested(lines: &[&str], action: &str) -> Vec<String> {
@@ -313,6 +452,27 @@ fn random_hex() -> String {
     format!("{:016x}{:016x}", part(1), part(2))
 }
 
+/// One of the plain-data information classes of `GetFileInformationByHandleEx`, for an open
+/// `handle`. Callers pass a plain-data struct `T` matching `class`.
+fn info_of<T>(handle: HANDLE, class: i32) -> Result<T, u32> {
+    // SAFETY: `T` is a plain-data struct matching `class`; all zeros is valid.
+    let mut value: T = unsafe { mem::zeroed() };
+    // SAFETY: the handle is open and `value` is live and its size given.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            class,
+            (&raw mut value).cast(),
+            mem::size_of::<T>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(last_error())
+    } else {
+        Ok(value)
+    }
+}
+
 /// An open handle, closed when dropped.
 struct OwnedHandle(HANDLE);
 
@@ -342,22 +502,7 @@ impl OwnedHandle {
 
     /// One of the plain-data information classes of `GetFileInformationByHandleEx`.
     fn info<T>(&self, class: i32) -> Result<T, u32> {
-        // SAFETY: callers pass a plain-data struct matching `class`; all zeros is valid.
-        let mut value: T = unsafe { mem::zeroed() };
-        // SAFETY: the handle is open and `value` is live and its size given.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                self.0,
-                class,
-                (&raw mut value).cast(),
-                mem::size_of::<T>() as u32,
-            )
-        };
-        if ok == 0 {
-            Err(last_error())
-        } else {
-            Ok(value)
-        }
+        info_of(self.0, class)
     }
 
     /// The path Windows opened, without the `\\?\` prefix it gives.

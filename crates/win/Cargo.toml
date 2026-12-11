@@ -71,3 +71,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
 ] }
+
+# The test binary is also the child it starts (`--stub`, or a stand-in shell helper), so it
+# has its own `main`.
+[[test]]
+name = "child"
+harness = false

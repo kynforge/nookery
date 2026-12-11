@@ -1,11 +1,9 @@
-//! Starting a child process that talks over anonymous pipes on its stdin and stdout, as the
-//! shell helper's client starts its helpers: only the two pipe ends are inherited (an explicit
-//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), no console window, no busy cursor, and, with
-//! `kill_with_parent`, a job object that ends the child when this process's handle to it
-//! closes: when the [`Process`] is dropped, or when this process ends, crashed or killed.
-//!
-//! *(The UI plan put this in `crates/win`, shared with the shell helper's client. It lives here
-//! for now, beside its one user, `ui_host`; the client keeps its own copy.)*
+//! Starting a child process that talks over anonymous pipes on its stdin and stdout: the
+//! main process's UI process (`ui_host`) and the shell helper's client's helpers. Only the two
+//! pipe ends are inherited (an explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), no console
+//! window, no busy cursor, and, with `kill_with_parent`, a job object that ends the child when
+//! this process's handle to it closes: when the [`Process`] is dropped, or when this process
+//! ends, crashed or killed.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -14,6 +12,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr;
+use std::sync::Mutex;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
@@ -27,11 +26,21 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-    ResumeThread, STARTF_FORCEOFFFEEDBACK, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_FORCEOFFFEEDBACK,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
+
+/// Held while a child's pipe ends are inheritable, so two threads starting children at once
+/// never hand each other's pipe ends to the wrong child. Each child gets only the handles in
+/// its own list anyway; this covers anything else this process starts with `CreateProcessW`
+/// through here. `std::process::Command` doesn't take it: a `Command` run at the same moment
+/// could inherit a pipe end, which would only delay its child seeing its pipe close until the
+/// other child exits. Nookery's main process starts no other children with inherited handles
+/// (the admin helper goes through `ShellExecuteExW`).
+static SPAWN: Mutex<()> = Mutex::new(());
 
 /// A started child: its pipes, and the process itself.
 pub struct Child {
@@ -55,70 +64,124 @@ impl Process {
         // SAFETY: the handle is open.
         unsafe { WaitForSingleObject(self.handle.as_raw_handle(), ms) == WAIT_OBJECT_0 }
     }
+
+    /// Its exit code as `GetExitCodeProcess` gives it (`STILL_ACTIVE`, 259, while it runs), or
+    /// None if that can't be read.
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut code = 0u32;
+        // SAFETY: the handle is open and `code` is live.
+        let ok = unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) };
+        (ok != 0).then_some(code)
+    }
+
+    /// Ends it, with exit code 1. Ending a process that already exited fails harmlessly.
+    pub fn kill(&self) {
+        // SAFETY: the handle is open.
+        unsafe { TerminateProcess(self.handle.as_raw_handle(), 1) };
+    }
+}
+
+/// Which job a child goes in.
+#[derive(Clone, Copy)]
+pub enum Job<'a> {
+    /// None of its own: it outlives this process.
+    Outside,
+    /// A job of its own, held by its [`Process`]: it ends when that drops, or when this
+    /// process ends. A child that can't be put in it is ended, and the start fails.
+    KillWithParent,
+    /// The caller's job, which the caller keeps and sets the limits of. If the child can't be
+    /// put in it, it runs outside it.
+    Shared(&'a OwnedHandle),
 }
 
 /// Starts `exe args…` in `exe`'s folder, suspended until it is in its job, with anonymous
 /// pipes for its stdin and stdout and nothing for stderr. Only those two pipe ends are
 /// inherited; this process's copies of them are closed here.
-pub fn spawn(exe: &Path, args: &[&str], kill_with_parent: bool) -> io::Result<Child> {
+pub fn spawn(exe: &Path, args: &[&OsStr], kill_with_parent: bool) -> io::Result<Child> {
+    let job = if kill_with_parent {
+        Job::KillWithParent
+    } else {
+        Job::Outside
+    };
+    spawn_with(exe, args, None, job)
+}
+
+/// As [`spawn`], with `env` as the child's environment block (UTF-16 `name=value` strings,
+/// each NUL-terminated, then one more NUL), or None for this process's, and the job `job`.
+pub fn spawn_with(
+    exe: &Path,
+    args: &[&OsStr],
+    env: Option<&[u16]>,
+    job: Job<'_>,
+) -> io::Result<Child> {
+    if env.is_some_and(|e| !e.ends_with(&[0, 0])) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "an environment block ends with two NULs",
+        ));
+    }
     let mut line: Vec<u16> = quote(exe.as_os_str());
     for arg in args {
         line.push(u16::from(b' '));
-        line.extend(quote(OsStr::new(arg)));
+        line.extend(quote(arg));
     }
     line.push(0);
     let folder: Option<Vec<u16>> = exe
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect());
-    let job = if kill_with_parent {
-        Some(make_job()?)
-    } else {
-        None
+    let own_job = match job {
+        Job::KillWithParent => Some(make_job()?),
+        Job::Outside | Job::Shared(_) => None,
     };
 
-    let (child_in, parent_in) = pipe()?;
-    let (parent_out, child_out) = pipe()?;
-    inheritable(&child_in)?;
-    inheritable(&child_out)?;
-    let handles: [HANDLE; 2] = [child_in.as_raw_handle(), child_out.as_raw_handle()];
-    let mut list = AttributeList::new(&handles)?;
-    // SAFETY: STARTUPINFOEXW is plain data; all zeros is a valid value.
-    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
-    si.StartupInfo.hStdInput = handles[0];
-    si.StartupInfo.hStdOutput = handles[1];
-    si.StartupInfo.hStdError = ptr::null_mut();
-    si.lpAttributeList = list.ptr();
-    // SAFETY: PROCESS_INFORMATION is plain data.
-    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `line` is a writable NUL-terminated buffer; `folder` is NUL-terminated or
-    // absent; `si`, its attribute list and the handles in it are live for the call.
-    let ok = unsafe {
-        CreateProcessW(
-            ptr::null(),
-            line.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            1,
-            CREATE_NO_WINDOW
-                | CREATE_SUSPENDED
-                | EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_UNICODE_ENVIRONMENT,
-            ptr::null(),
-            folder.as_ref().map_or(ptr::null(), |f| f.as_ptr()),
-            &si.StartupInfo,
-            &mut pi,
-        )
+    let (parent_in, parent_out, pi) = {
+        let _held = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let (child_in, parent_in) = pipe()?;
+        let (parent_out, child_out) = pipe()?;
+        inheritable(&child_in)?;
+        inheritable(&child_out)?;
+        let handles: [HANDLE; 2] = [child_in.as_raw_handle(), child_out.as_raw_handle()];
+        let mut list = AttributeList::new(&handles)?;
+        // SAFETY: STARTUPINFOEXW is plain data; all zeros is a valid value.
+        let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
+        si.StartupInfo.hStdInput = handles[0];
+        si.StartupInfo.hStdOutput = handles[1];
+        si.StartupInfo.hStdError = ptr::null_mut();
+        si.lpAttributeList = list.ptr();
+        // SAFETY: PROCESS_INFORMATION is plain data.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `line` is a writable NUL-terminated buffer; `env` is a block ending in two
+        // NULs or absent; `folder` is NUL-terminated or absent; `si`, its attribute list and
+        // the handles in it are live for the call.
+        let ok = unsafe {
+            CreateProcessW(
+                ptr::null(),
+                line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                CREATE_NO_WINDOW
+                    | CREATE_SUSPENDED
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT,
+                env.map_or(ptr::null(), |e| e.as_ptr().cast()),
+                folder.as_ref().map_or(ptr::null(), |f| f.as_ptr()),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The child has its own copies now; ours close here, inside the lock.
+        drop(list);
+        drop(child_in);
+        drop(child_out);
+        (parent_in, parent_out, pi)
     };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // The child has its own copies now.
-    drop(list);
-    drop(child_in);
-    drop(child_out);
     // SAFETY: CreateProcessW gave us both handles, open and ours to close.
     let (handle, thread) = unsafe {
         (
@@ -126,9 +189,16 @@ pub fn spawn(exe: &Path, args: &[&str], kill_with_parent: bool) -> io::Result<Ch
             OwnedHandle::from_raw_handle(pi.hThread),
         )
     };
-    if let Some(job) = &job {
+    let job_handle = match job {
+        Job::KillWithParent => own_job.as_ref(),
+        Job::Shared(shared) => Some(shared),
+        Job::Outside => None,
+    };
+    if let Some(job_handle) = job_handle {
         // SAFETY: both handles are open.
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), handle.as_raw_handle()) } == 0 {
+        let ok =
+            unsafe { AssignProcessToJobObject(job_handle.as_raw_handle(), handle.as_raw_handle()) };
+        if ok == 0 && own_job.is_some() {
             let e = io::Error::last_os_error();
             // SAFETY: the process handle is open; it never ran.
             unsafe { TerminateProcess(handle.as_raw_handle(), 1) };
@@ -148,7 +218,7 @@ pub fn spawn(exe: &Path, args: &[&str], kill_with_parent: bool) -> io::Result<Ch
         process: Process {
             pid: pi.dwProcessId,
             handle,
-            _job: job,
+            _job: own_job,
         },
     })
 }

@@ -6,7 +6,8 @@
 //! no tray icon and no nooks.
 //!
 //! - Welcome is served a [`Status`] with `old_nooks` set and no nooks. Every command but
-//!   `Welcomed` is refused; the ship plan's import commands too, until it handles them.
+//!   `Welcomed` is refused, `BringNooksOver` and `ShowLeftovers` too: 0.1.4's layout isn't
+//!   imported (decided 2026-12-11), so Welcome never offers them.
 //! - A second start brings Welcome forward; `--release-all` and the uninstall hook ask it to
 //!   exit, and it does at once.
 //! - It exits with [`OLD_NOOKS_EXIT`] when Welcome closes, when the UI dies or can't start
@@ -14,8 +15,8 @@
 //! - A `--background` start (Start with Windows, at sign-in) doesn't reach it: `main.rs`
 //!   exits 2 at once, so no invisible copy waits in the background with no tray icon.
 //!
-//! TODO(ship plan): `places::old_nooks_installed` only looks for the `Clearpane.Nooks`
-//! folder, so one that an uninstall left partly behind keeps guard mode on.
+//! 0.1.4 counts as installed only while its exe is there (`places::old_nooks_installed`), so a
+//! `Clearpane.Nooks` folder that an uninstall left partly behind doesn't keep guard mode on.
 
 use crate::app::{Signals, WM_WAKE};
 use crate::commands::{Command, Outcome, Status, WindowRequest};
@@ -110,7 +111,7 @@ pub fn run(instance: Instance, signals: Arc<Signals>) -> i32 {
     OLD_NOOKS_EXIT
 }
 
-/// What Welcome is told: 0.1.4 is installed, nothing to import yet, no nooks.
+/// What Welcome is told: 0.1.4 is installed, nothing to import, no nooks.
 fn status() -> Status {
     Status {
         old_nooks: Some(OldNooks {

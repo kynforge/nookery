@@ -4,7 +4,6 @@
 //! app itself (`app::run`).
 
 mod app;
-mod child;
 mod commands;
 mod guard;
 mod log;

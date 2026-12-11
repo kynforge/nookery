@@ -1,7 +1,7 @@
 //! The main process's side of the UI process (`nookery-ui.exe`): Settings, Welcome and the
 //! Tidy preview, shown by a separate Slint process that runs only while one of them is open.
 //!
-//! - **Starting.** [`UiHost::open`] starts the UI if none runs (see [`child`](crate::child):
+//! - **Starting.** [`UiHost::open`] starts the UI if none runs (see [`child`](nookery_win::child):
 //!   only its two pipe ends are inherited, and its job ends it with this process), with
 //!   `--window settings|welcome|tidy [--nook <id>] --parent <pid> [--sandbox]`. If one runs,
 //!   it is sent `Open` instead (or, before its `Hello`, the request waits for it).
@@ -43,10 +43,11 @@
 //! against a path slipping into the log). A message to the UI too big for a frame is left
 //! out, and logged.
 
-use crate::child::{self, Process};
 use crate::commands::WindowRequest;
 use crate::log;
 use nookery_ipc::{Connection, PROTOCOL, Sender, Status, ToMain, ToUi};
+use nookery_win::child::{self, Process};
+use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -347,6 +348,7 @@ impl UiHost {
         if self.sandbox {
             args.push("--sandbox");
         }
+        let args: Vec<&OsStr> = args.into_iter().map(OsStr::new).collect();
         let child = child::spawn(&exe, &args, true)?;
         // SAFETY: no preconditions.
         unsafe { AllowSetForegroundWindow(child.process.pid) };

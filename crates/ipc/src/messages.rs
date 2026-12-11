@@ -175,9 +175,9 @@ pub enum Command {
     Welcomed,
     /// Refused until the ship plan handles it; its switch is hidden until then.
     SetStartWithWindows(bool),
-    /// Refused until the ship plan handles it: imports 0.1.4's nooks.
+    /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Refused.
     BringNooksOver,
-    /// Refused until the ship plan handles it: shows what 0.1.4 left hidden.
+    /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Refused.
     ShowLeftovers,
     /// A command this build doesn't know: refused.
     #[serde(other)]
@@ -419,11 +419,12 @@ pub struct Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct OldNooks {
-    /// Its layout can be brought over.
+    /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Always false, so
+    /// Welcome shows no import controls.
     pub import_available: bool,
-    /// A copy of its layout has been taken already.
+    /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Always false.
     pub copy_taken: bool,
-    /// Items it left hidden on the desktop.
+    /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Always 0.
     pub leftovers: usize,
 }
 

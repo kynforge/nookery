@@ -187,3 +187,153 @@ fn the_admin_helper_leaves_a_hard_link_alone() {
     assert_eq!(handle(&sb, &list), 3);
     assert!(!hider::is_hidden(&original));
 }
+
+// ---- the admin list: read without following links ---------------------------------------------
+
+/// The foundation plan's "read the admin list without following links": a list that is a link
+/// could be pointed at another account's file, and the helper runs as administrator.
+#[test]
+fn an_admin_list_that_is_a_junction_is_refused() {
+    let sb = Sandbox::new();
+    let target = sb.new_folder("Target", "elsewhere");
+    let list = list_in(&sb);
+    sb.junction(&list, &target);
+
+    assert_eq!(handle(&sb, &list), 2);
+    fs::remove_dir(&list).unwrap(); // the link itself
+}
+
+#[test]
+fn an_admin_list_that_is_a_symbolic_link_is_refused() {
+    let sb = Sandbox::new();
+    let shortcut = sb.new_file("Game.lnk", "shared");
+    let real = format!(r"{}\real list.txt", sb.elsewhere());
+    elevated::write_request(Path::new(&real), &[shortcut.clone()], &[]).unwrap();
+    let list = list_in(&sb);
+    if let Err(e) = std::os::windows::fs::symlink_file(&real, &list) {
+        // Making a symbolic link needs Developer Mode or the privilege.
+        eprintln!("skipped: can't make a symbolic link here ({e})");
+        return;
+    }
+
+    assert_eq!(handle(&sb, &list), 2);
+    assert!(!hider::is_hidden(&shortcut));
+    // The real list, read directly, is fine.
+    assert_eq!(handle(&sb, &real), 0);
+}
+
+#[test]
+fn an_admin_list_with_a_second_name_is_refused() {
+    let sb = Sandbox::new();
+    let shortcut = sb.new_file("Game.lnk", "shared");
+    let real = format!(r"{}\real list.txt", sb.elsewhere());
+    elevated::write_request(Path::new(&real), &[shortcut.clone()], &[]).unwrap();
+    let list = list_in(&sb);
+    fs::hard_link(&real, &list).unwrap();
+
+    assert_eq!(handle(&sb, &list), 2);
+    assert!(!hider::is_hidden(&shortcut));
+}
+
+// ---- the admin list is always removed ----------------------------------------------------------
+//
+// `run` raises a UAC prompt, so these go through `run_with` and `run_with_deadline`, which
+// write the list into a stand-in for `%TEMP%` and hand it to a fake prompt.
+
+fn temp_in(sb: &Sandbox) -> std::path::PathBuf {
+    let temp = Path::new(&sb.root()).join("temp");
+    fs::create_dir_all(&temp).unwrap();
+    temp
+}
+
+fn is_empty(folder: &Path) -> bool {
+    fs::read_dir(folder).unwrap().next().is_none()
+}
+
+fn no_log(_: &str, _: Option<u32>) {}
+
+#[test]
+fn the_admin_list_is_removed_when_the_elevated_run_ends() {
+    let sb = Sandbox::new();
+    let temp = temp_in(&sb);
+    let a = format!(r"{}\a.lnk", sb.shared());
+    let b = format!(r"{}\b.lnk", sb.shared());
+
+    let outcome = elevated::run_with(&temp, &[a.clone()], &[b.clone()], &no_log, |list| {
+        assert!(list.starts_with(&temp));
+        assert_eq!(
+            fs::read_to_string(list).unwrap(),
+            format!("hide\t{a}\r\nshow\t{b}\r\n")
+        );
+        elevated::Outcome::Done
+    });
+
+    assert_eq!(outcome, elevated::Outcome::Done);
+    assert!(is_empty(&temp));
+}
+
+#[test]
+fn the_admin_list_is_removed_when_the_prompt_is_declined_or_the_run_fails() {
+    let sb = Sandbox::new();
+    let temp = temp_in(&sb);
+    let a = format!(r"{}\a.lnk", sb.shared());
+
+    for told in [elevated::Outcome::Declined, elevated::Outcome::Failed] {
+        let outcome = elevated::run_with(&temp, &[a.clone()], &[], &no_log, |list| {
+            assert!(list.is_file());
+            told
+        });
+        assert_eq!(outcome, told);
+        assert!(is_empty(&temp));
+    }
+}
+
+#[test]
+fn the_admin_list_is_removed_when_the_prompt_times_out_while_its_thread_still_waits() {
+    let sb = Sandbox::new();
+    let temp = temp_in(&sb);
+    let a = format!(r"{}\a.lnk", sb.shared());
+    let (started, is_started) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+
+    let outcome = elevated::run_with_deadline(&temp, &[a], &[], deadline, no_log, move |list| {
+        let _ = started.send(list.is_file());
+        // An unanswered prompt: the thread is left behind.
+        let _ = released.recv_timeout(std::time::Duration::from_secs(30));
+        elevated::Outcome::Done
+    });
+
+    assert_eq!(outcome, elevated::Outcome::Unanswered);
+    assert!(is_started.recv().unwrap(), "the list was there");
+    assert!(
+        is_empty(&temp),
+        "removed while the waiting thread is still blocked"
+    );
+    let _ = release.send(());
+}
+
+#[test]
+fn an_answer_before_the_deadline_is_its_outcome_and_the_list_goes() {
+    let sb = Sandbox::new();
+    let temp = temp_in(&sb);
+    let a = format!(r"{}\a.lnk", sb.shared());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+    let outcome = elevated::run_with_deadline(&temp, &[a], &[], deadline, no_log, |list| {
+        assert!(list.is_file());
+        elevated::Outcome::Declined
+    });
+
+    assert_eq!(outcome, elevated::Outcome::Declined);
+    assert!(is_empty(&temp));
+}
+
+#[test]
+fn nothing_to_change_writes_no_list() {
+    let sb = Sandbox::new();
+    let temp = temp_in(&sb);
+    let outcome = elevated::run_with(&temp, &[], &[], &no_log, |_| panic!("no prompt"));
+    assert_eq!(outcome, elevated::Outcome::Done);
+    assert!(is_empty(&temp));
+}

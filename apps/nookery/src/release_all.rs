@@ -19,7 +19,6 @@ use nookery_core::model::Layout;
 use nookery_win::elevated::{self, Outcome};
 use nookery_win::engine::{DesktopEngine, EngineDeps};
 use nookery_win::instance;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// How long a running copy has to close for `--release-all`: long enough for it to finish
@@ -171,35 +170,17 @@ fn run_admin_before(deadline: Option<Instant>, hide: &[String], show: &[String])
             return false;
         }
     };
-    let (hide, show) = (hide.to_vec(), show.to_vec());
-    let counts = (hide.len(), show.len());
-    let (send, receive) = mpsc::channel();
-    // The prompt is waited for on its own thread, so an unanswered one can be left behind.
-    std::thread::spawn(move || {
-        let _ = send.send(elevated::run(&exe, &hide, &show, &log::report));
-    });
-    let outcome = match deadline {
-        // Without a deadline, the only way to get nothing is the waiting thread failing.
-        None => match receive.recv() {
-            Ok(outcome) => Some(outcome),
-            Err(_) => {
-                log::line("The admin helper's waiting thread stopped.");
-                return false;
-            }
-        },
-        Some(at) => receive
-            .recv_timeout(at.saturating_duration_since(Instant::now()))
-            .ok(),
-    };
-    match outcome {
-        None => {
+    // An unanswered prompt's waiting thread is left behind; the list file goes either way.
+    match elevated::run_until(&exe, hide, show, deadline, log::report) {
+        Outcome::Unanswered => {
             log::line("The admin prompt wasn't answered in time.");
             false
         }
-        Some(outcome) => {
+        outcome => {
             log::line(&format!(
                 "Admin helper (hide {}, show {}): {outcome:?}.",
-                counts.0, counts.1
+                hide.len(),
+                show.len()
             ));
             outcome == Outcome::Done
         }

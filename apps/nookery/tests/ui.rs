@@ -230,6 +230,10 @@ mod tests {
                 guard_mode_without_the_ui_exits_2,
             ),
             (
+                "an_empty_clearpane_nooks_folder_starts_normally",
+                an_empty_clearpane_nooks_folder_starts_normally,
+            ),
+            (
                 "a_first_start_opens_welcome",
                 a_first_start_opens_welcome,
             ),
@@ -891,11 +895,38 @@ mod tests {
 
     const TEST_WHAT_RUNS: u32 = WM_APP + 49;
 
-    /// A fake 0.1.4 install inside the sandbox (never the real `%LOCALAPPDATA%`).
+    /// A fake 0.1.4 install inside the sandbox (never the real `%LOCALAPPDATA%`): its exe,
+    /// `Clearpane.Nooks\current\Nooks.exe`, as an empty file.
     fn old_root(sb: &Sandbox) -> PathBuf {
         let root = sb.path().join("old");
-        fs::create_dir_all(root.join("Clearpane.Nooks")).unwrap();
+        let current = root.join("Clearpane.Nooks").join("current");
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join("Nooks.exe"), b"").unwrap();
         root
+    }
+
+    /// A `Clearpane.Nooks` folder without 0.1.4's exe (logs, or a half-finished uninstall)
+    /// isn't 0.1.4: the app starts as usual.
+    fn an_empty_clearpane_nooks_folder_starts_normally() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        let root = sb.path().join("old");
+        fs::create_dir_all(root.join("Clearpane.Nooks")).unwrap();
+        let root = root.to_str().unwrap().to_owned();
+
+        let app = sb.start(&[("NOOKERY_OLD_NOOKS_ROOT", &root)]);
+
+        // Not guard mode (bit 0); a tray icon (bit 1) and an engine (bit 2).
+        let mut runs = 0;
+        assert!(
+            eventually(Duration::from_secs(10), || {
+                runs = app.ask(TEST_WHAT_RUNS, 0);
+                runs & 0b111 == 0b110
+            }),
+            "what runs: {runs:#b}"
+        );
+        assert!(windows_of(app.pid(), "Nookery.Guard").is_empty());
+        sb.release_all(app);
     }
 
     fn guard_command(sb: &Sandbox, args: &[&str]) -> Process {
