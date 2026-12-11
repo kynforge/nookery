@@ -28,7 +28,10 @@ impl<'de> Deserialize<'de> for HiddenJournal {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(match Stored::deserialize(deserializer)? {
             Stored::Current { entries, ids } => Self { entries, ids },
-            Stored::FirstFormat(entries) => Self { entries, ids: PathMap::new() },
+            Stored::FirstFormat(entries) => Self {
+                entries,
+                ids: PathMap::new(),
+            },
         })
     }
 }
@@ -81,7 +84,9 @@ impl HiddenJournal {
         }
         for p in hidden {
             let key = PathKey::from(p.as_str());
-            let Some(nook) = desired.get(&key) else { continue };
+            let Some(nook) = desired.get(&key) else {
+                continue;
+            };
             next.entries.insert(key.clone(), nook.clone());
             if let Some(id) = id_of(p) {
                 next.ids.insert(key, id);

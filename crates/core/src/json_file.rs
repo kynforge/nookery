@@ -14,7 +14,11 @@ use std::time::Duration;
 /// indexers can hold a file for a moment).
 const RETRY_DELAYS_MS: [u64; 5] = [15, 25, 40, 60, 100];
 
-pub fn load<T: DeserializeOwned>(path: &Path, fallback: impl FnOnce() -> T, log: &dyn Fn(&str)) -> io::Result<T> {
+pub fn load<T: DeserializeOwned>(
+    path: &Path,
+    fallback: impl FnOnce() -> T,
+    log: &dyn Fn(&str),
+) -> io::Result<T> {
     let bytes = match read_with_retries(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(fallback()),
@@ -65,7 +69,10 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temp = with_suffix(path, &format!(".{}.{}.tmp", std::process::id(), random_hex()));
+    let temp = with_suffix(
+        path,
+        &format!(".{}.{}.tmp", std::process::id(), random_hex()),
+    );
     let result = write_new(&temp, &json).and_then(|()| move_into_place(&temp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -74,7 +81,10 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 }
 
 fn write_new(temp: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(temp)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)?;
     file.write_all(bytes)?;
     // On disk before the rename, so a power cut can't leave the new name on an empty file.
     file.sync_all()
@@ -102,7 +112,9 @@ fn category(e: &serde_json::Error) -> &'static str {
 }
 
 fn file_name(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {

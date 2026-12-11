@@ -3,7 +3,9 @@ mod common;
 use common::{at, at_on, second};
 use nookery_core::journal::HiddenJournal;
 use nookery_core::json_file;
-use nookery_core::model::{Category, IconSize, Layout, Nook, NookKind, NookTint, Rect, Settings, SortOrder};
+use nookery_core::model::{
+    Category, IconSize, Layout, Nook, NookKind, NookTint, Rect, Settings, SortOrder,
+};
 use nookery_core::paths::PathKey;
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
@@ -11,7 +13,10 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 fn sandbox() -> (TempDir, impl Fn(&str) -> PathBuf) {
-    let dir = tempfile::Builder::new().prefix("nookery-store-").tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("nookery-store-")
+        .tempdir()
+        .unwrap();
     let root = dir.path().to_path_buf();
     (dir, move |name| root.join(name))
 }
@@ -71,33 +76,78 @@ fn a_layout_round_trips_and_creates_its_folder() {
     assert_eq!(loaded.nooks.len(), 2);
     let a = &loaded.nooks[0];
     assert_eq!(
-        (a.title.as_str(), a.rolled_up, a.tint, a.collects, a.items.as_slice()),
-        ("Work", true, NookTint::Rose, Some(Category::Documents), [r"C:\D\x.txt".to_string()].as_slice())
+        (
+            a.title.as_str(),
+            a.rolled_up,
+            a.tint,
+            a.collects,
+            a.items.as_slice()
+        ),
+        (
+            "Work",
+            true,
+            NookTint::Rose,
+            Some(Category::Documents),
+            [r"C:\D\x.txt".to_string()].as_slice()
+        )
     );
-    assert_eq!(a.placement.rect, Rect { x: 10.0, y: 20.0, width: 300.0, height: 200.0 });
+    assert_eq!(
+        a.placement.rect,
+        Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0
+        }
+    );
     let b = &loaded.nooks[1];
-    assert_eq!((b.kind, b.sort, b.placement.display_id.as_str()), (NookKind::Folder, SortOrder::DateModified, "DISPLAY2"));
+    assert_eq!(
+        (b.kind, b.sort, b.placement.display_id.as_str()),
+        (NookKind::Folder, SortOrder::DateModified, "DISPLAY2")
+    );
 }
 
 #[test]
 fn the_journal_round_trips_without_case_mattering() {
     let (_dir, path_for) = sandbox();
-    json_file::save(&path_for("hidden.json"), &HiddenJournal::empty().with(r"C:\D\A.txt", "n1", None)).unwrap();
+    json_file::save(
+        &path_for("hidden.json"),
+        &HiddenJournal::empty().with(r"C:\D\A.txt", "n1", None),
+    )
+    .unwrap();
 
     let loaded = load_journal(&path_for("hidden.json"));
 
-    assert_eq!(loaded.entries.get(&PathKey::from(r"c:\d\a.TXT")).map(String::as_str), Some("n1"));
+    assert_eq!(
+        loaded
+            .entries
+            .get(&PathKey::from(r"c:\d\a.TXT"))
+            .map(String::as_str),
+        Some("n1")
+    );
 }
 
 #[test]
 fn the_journal_keeps_file_identities_and_still_reads_the_first_format() {
     let (_dir, path_for) = sandbox();
-    json_file::save(&path_for("hidden.json"), &HiddenJournal::empty().with(r"C:\D\A.txt", "n1", Some("vol:42"))).unwrap();
-    assert_eq!(load_journal(&path_for("hidden.json")).id_of(r"c:\d\a.txt"), Some("vol:42"));
+    json_file::save(
+        &path_for("hidden.json"),
+        &HiddenJournal::empty().with(r"C:\D\A.txt", "n1", Some("vol:42")),
+    )
+    .unwrap();
+    assert_eq!(
+        load_journal(&path_for("hidden.json")).id_of(r"c:\d\a.txt"),
+        Some("vol:42")
+    );
 
     fs::write(path_for("old.json"), r#"{ "C:\\D\\B.txt": "n2" }"#).unwrap();
     let old = load_journal(&path_for("old.json"));
-    assert_eq!(old.entries.get(&PathKey::from(r"C:\D\B.txt")).map(String::as_str), Some("n2"));
+    assert_eq!(
+        old.entries
+            .get(&PathKey::from(r"C:\D\B.txt"))
+            .map(String::as_str),
+        Some("n2")
+    );
     assert!(old.ids.is_empty());
 }
 
@@ -113,14 +163,21 @@ fn a_corrupt_file_is_set_aside_rather_than_lost() {
     fs::write(path_for("layout.json"), "{ not json").unwrap();
     let log = std::cell::RefCell::new(Vec::<String>::new());
 
-    let loaded = json_file::load(&path_for("layout.json"), Layout::default, &|m| log.borrow_mut().push(m.to_string())).unwrap();
+    let loaded = json_file::load(&path_for("layout.json"), Layout::default, &|m| {
+        log.borrow_mut().push(m.to_string())
+    })
+    .unwrap();
 
     assert!(loaded.nooks.is_empty());
     assert!(path_for("layout.json.bad").exists());
     assert!(!path_for("layout.json").exists());
     let log = log.borrow();
     assert_eq!(log.len(), 1);
-    assert!(log[0].starts_with("layout.json was unreadable and has been reset (syntax)."), "{}", log[0]);
+    assert!(
+        log[0].starts_with("layout.json was unreadable and has been reset (syntax)."),
+        "{}",
+        log[0]
+    );
     assert!(log[0].ends_with("The old file is layout.json.bad."));
 }
 
@@ -139,7 +196,10 @@ fn settings_default_to_the_friendly_choices() {
 #[test]
 fn a_0_1_4_layout_round_trips_to_the_same_json() {
     let (_dir, path_for) = sandbox();
-    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/layout-0.1.4.json");
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/layout-0.1.4.json"
+    );
     let layout = load_layout(std::path::Path::new(fixture));
     assert_eq!(layout.nooks.len(), 2);
     assert_eq!(layout.nooks[0].collects, Some(Category::Documents));
@@ -149,15 +209,23 @@ fn a_0_1_4_layout_round_trips_to_the_same_json() {
 
     json_file::save(&path_for("layout.json"), &layout).unwrap();
 
-    let before: serde_json::Value = serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
-    let after: serde_json::Value = serde_json::from_str(&fs::read_to_string(path_for("layout.json")).unwrap()).unwrap();
+    let before: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path_for("layout.json")).unwrap()).unwrap();
     assert_eq!(before, after);
 }
 
 #[test]
 fn paths_match_without_case_the_way_ntfs_does() {
-    assert_eq!(PathKey::from(r"C:\D\Ärger.TXT"), PathKey::from(r"c:\d\ärger.txt"));
-    assert_ne!(PathKey::from(r"C:\D\straße.txt"), PathKey::from(r"C:\D\STRASSE.txt"));
+    assert_eq!(
+        PathKey::from(r"C:\D\Ärger.TXT"),
+        PathKey::from(r"c:\d\ärger.txt")
+    );
+    assert_ne!(
+        PathKey::from(r"C:\D\straße.txt"),
+        PathKey::from(r"C:\D\STRASSE.txt")
+    );
 }
 
 #[test]
@@ -169,12 +237,22 @@ fn a_path_key_keeps_its_spelling() {
 fn a_save_that_cannot_finish_leaves_the_old_file_whole_and_no_temp_files() {
     let (dir, path_for) = sandbox();
     let path = path_for("layout.json");
-    let old = Layout { nooks: vec![nook("old", "Old")], ..Layout::default() };
-    let new = Layout { nooks: vec![nook("new", "New")], ..Layout::default() };
+    let old = Layout {
+        nooks: vec![nook("old", "Old")],
+        ..Layout::default()
+    };
+    let new = Layout {
+        nooks: vec![nook("new", "New")],
+        ..Layout::default()
+    };
     json_file::save(&path, &old).unwrap();
 
     // Share for reading only: nothing can replace the file while the handle is open.
-    let held = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
     assert!(json_file::save(&path, &new).is_err());
     drop(held);
 
@@ -197,14 +275,24 @@ fn files_from_other_versions_load_with_unknown_fields_ignored_and_missing_ones_d
 
     assert_eq!(layout.version, 1);
     let n = &layout.nooks[0];
-    assert_eq!((n.kind, n.icon_size, n.sort, n.tint), (NookKind::Group, IconSize::Medium, SortOrder::Manual, NookTint::None));
+    assert_eq!(
+        (n.kind, n.icon_size, n.sort, n.tint),
+        (
+            NookKind::Group,
+            IconSize::Medium,
+            SortOrder::Manual,
+            NookTint::None
+        )
+    );
     assert!(n.items.is_empty() && n.collects.is_none() && n.folder_path.is_none() && !n.rolled_up);
     assert!(!path_for("layout.json.bad").exists());
 }
 
 #[test]
 fn the_journal_follows_renames_and_applies_hides_and_unhides() {
-    let j = HiddenJournal::empty().with(r"C:\D\A.txt", "n1", Some("id1")).with(r"C:\D\B.txt", "n1", None);
+    let j = HiddenJournal::empty()
+        .with(r"C:\D\A.txt", "n1", Some("id1"))
+        .with(r"C:\D\B.txt", "n1", None);
 
     let renamed = j.moved(r"c:\d\a.txt", r"C:\D\C.txt");
     assert_eq!(renamed.id_of(r"C:\D\C.txt"), Some("id1"));
@@ -214,9 +302,26 @@ fn the_journal_follows_renames_and_applies_hides_and_unhides() {
     let mut desired = nookery_core::paths::PathMap::new();
     desired.insert(PathKey::from(r"C:\D\B.txt"), "n2".to_string());
     desired.insert(PathKey::from(r"C:\D\E.txt"), "n2".to_string());
-    let applied = j.apply(&desired, &[r"C:\D\E.txt".to_string()], &[r"c:\d\a.txt".to_string()], &|p| Some(format!("id:{p}")));
-    assert_eq!(applied.entries.get(&PathKey::from(r"C:\D\B.txt")).map(String::as_str), Some("n2"));
-    assert_eq!(applied.entries.get(&PathKey::from(r"C:\D\E.txt")).map(String::as_str), Some("n2"));
+    let applied = j.apply(
+        &desired,
+        &[r"C:\D\E.txt".to_string()],
+        &[r"c:\d\a.txt".to_string()],
+        &|p| Some(format!("id:{p}")),
+    );
+    assert_eq!(
+        applied
+            .entries
+            .get(&PathKey::from(r"C:\D\B.txt"))
+            .map(String::as_str),
+        Some("n2")
+    );
+    assert_eq!(
+        applied
+            .entries
+            .get(&PathKey::from(r"C:\D\E.txt"))
+            .map(String::as_str),
+        Some("n2")
+    );
     assert_eq!(applied.id_of(r"C:\D\E.txt"), Some(r"id:C:\D\E.txt"));
     assert_eq!(applied.entries.len(), 2);
     assert_eq!(applied.id_of(r"C:\D\A.txt"), None);
@@ -227,12 +332,19 @@ fn the_journal_follows_renames_and_applies_hides_and_unhides() {
 fn a_file_that_cannot_be_read_is_an_error_and_is_left_alone() {
     let (_dir, path_for) = sandbox();
     let path = path_for("layout.json");
-    let old = Layout { nooks: vec![nook("old", "Old")], ..Layout::default() };
+    let old = Layout {
+        nooks: vec![nook("old", "Old")],
+        ..Layout::default()
+    };
     json_file::save(&path, &old).unwrap();
     let bytes = fs::read(&path).unwrap();
 
     // Share nothing: no one else can open the file while the handle is held.
-    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
     assert!(json_file::load(&path, Layout::default, &|_| {}).is_err());
     drop(held);
 
@@ -246,7 +358,10 @@ fn a_null_document_loads_the_fallback() {
     fs::write(path_for("layout.json"), "null").unwrap();
     let logged = std::cell::Cell::new(false);
 
-    let loaded = json_file::load(&path_for("layout.json"), Layout::default, &|_| logged.set(true)).unwrap();
+    let loaded = json_file::load(&path_for("layout.json"), Layout::default, &|_| {
+        logged.set(true)
+    })
+    .unwrap();
 
     assert!(loaded.nooks.is_empty());
     assert!(path_for("layout.json").exists());
@@ -262,8 +377,14 @@ fn an_unreadable_file_that_cannot_be_set_aside_is_an_error_and_stays() {
     let log = std::cell::RefCell::new(Vec::<String>::new());
 
     // Readable, but not renamable: load reaches the parse step, then cannot set the file aside.
-    let held = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
-    let result = json_file::load(&path, Layout::default, &|m| log.borrow_mut().push(m.to_string()));
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let result = json_file::load(&path, Layout::default, &|m| {
+        log.borrow_mut().push(m.to_string())
+    });
     drop(held);
 
     assert!(result.is_err());

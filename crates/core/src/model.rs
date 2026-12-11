@@ -170,7 +170,10 @@ fn one() -> i32 {
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { version: 1, nooks: vec![] }
+        Self {
+            version: 1,
+            nooks: vec![],
+        }
     }
 }
 
@@ -199,6 +202,12 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { quick_hide: true, keep_tidy: true, has_welcomed: false, auto_start_decided: false, check_for_updates: true }
+        Self {
+            quick_hide: true,
+            keep_tidy: true,
+            has_welcomed: false,
+            auto_start_decided: false,
+            check_for_updates: true,
+        }
     }
 }
