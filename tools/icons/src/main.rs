@@ -1,7 +1,7 @@
 //! `icons`: never shipped. Renders `assets/icon`'s SVGs with resvg and writes:
 //!
-//! - `nookery-<d>.ico` for each candidate `d` (a, b, c) at [`APP_SIZES`]. Sizes up to
-//!   [`SMALL_UP_TO`] come from `nookery-<d>-small.svg` when there is one.
+//! - `nookery-<d>.ico` for the candidate that ships, [`SHIPPED`], at [`APP_SIZES`]. Sizes up
+//!   to [`SMALL_UP_TO`] come from `nookery-<d>-small.svg` when there is one.
 //! - `tray-<d>-dark.ico` (white, for a dark taskbar) and `tray-<d>-light.ico` (`#1C1C1C`, for a
 //!   light one) at [`TRAY_SIZES`]: 16 px from the pixel-fitted `tray-<d>-px16.svg`, the rest
 //!   from `tray-<d>.svg`.
@@ -24,6 +24,9 @@ pub const TRAY_SIZES: [u32; 4] = [16, 20, 24, 32];
 pub const SMALL_UP_TO: u32 = 20;
 /// The candidates, in the contact sheet's order.
 pub const CANDIDATES: [&str; 3] = ["a", "b", "c"];
+/// The candidate Matt picked (B, "Stacked nooks"): the only one written as `.ico` files. The
+/// others stay as SVG, for the contact sheet.
+pub const SHIPPED: &str = "b";
 /// The tray glyph's colour on a light taskbar. The SVGs draw it white, for a dark one.
 pub const LIGHT_TASKBAR_INK: &str = "#1C1C1C";
 
@@ -139,22 +142,21 @@ fn as_ico(images: &[(u32, Pixmap)]) -> Vec<u8> {
     ico(&pngs)
 }
 
-/// Writes every candidate's `.ico` files into `dir`.
+/// Writes the shipped candidate's `.ico` files into `dir`.
 pub fn write_icons(dir: &Path) -> Result<(), String> {
-    for d in CANDIDATES {
-        let write = |name: String, bytes: Vec<u8>| {
-            std::fs::write(dir.join(&name), bytes).map_err(|e| format!("{name}: {e}"))
-        };
-        write(format!("nookery-{d}.ico"), as_ico(&app_icon(dir, d)?))?;
-        write(
-            format!("tray-{d}-dark.ico"),
-            as_ico(&tray_icon(dir, d, false)?),
-        )?;
-        write(
-            format!("tray-{d}-light.ico"),
-            as_ico(&tray_icon(dir, d, true)?),
-        )?;
-    }
+    let d = SHIPPED;
+    let write = |name: String, bytes: Vec<u8>| {
+        std::fs::write(dir.join(&name), bytes).map_err(|e| format!("{name}: {e}"))
+    };
+    write(format!("nookery-{d}.ico"), as_ico(&app_icon(dir, d)?))?;
+    write(
+        format!("tray-{d}-dark.ico"),
+        as_ico(&tray_icon(dir, d, false)?),
+    )?;
+    write(
+        format!("tray-{d}-light.ico"),
+        as_ico(&tray_icon(dir, d, true)?),
+    )?;
     Ok(())
 }
 

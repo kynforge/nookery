@@ -4,16 +4,16 @@
 #pragma code_page(65001)
 
 // The app icon, id 1 (IDI_NOOKERY): Explorer and the Start menu show the lowest id.
-// Matt picks one of three candidates (assets/icon/nookery-a, -b, -c): this name, and the tray
-// glyphs' below, are the whole swap. `cargo run -p nookery-icons` makes the .ico files.
+// Matt picked B, "Stacked nooks" (assets/icon/nookery-b); A and C stay as SVG only. This name
+// and the tray glyphs' below are the whole swap; `cargo run -p nookery-icons` makes the .ico files.
 #define IDI_NOOKERY 1
-IDI_NOOKERY ICON "../../assets/icon/nookery-a.ico"
+IDI_NOOKERY ICON "../../assets/icon/nookery-b.ico"
 
 // The tray's flat glyph (tray.rs): near-black for a light taskbar, white for a dark one.
 #define IDI_TRAY_LIGHT 2
 #define IDI_TRAY_DARK 3
-IDI_TRAY_LIGHT ICON "../../assets/icon/tray-a-light.ico"
-IDI_TRAY_DARK ICON "../../assets/icon/tray-a-dark.ico"
+IDI_TRAY_LIGHT ICON "../../assets/icon/tray-b-light.ico"
+IDI_TRAY_DARK ICON "../../assets/icon/tray-b-dark.ico"
 
 #define NOOKERY_FILE_DESCRIPTION "Nookery"
 #define NOOKERY_ORIGINAL_FILENAME "nookery.exe"
