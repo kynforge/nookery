@@ -1072,6 +1072,7 @@ fn a_peek_stays_open_from_an_item_right_click_until_the_menu_closes() {
 #[test]
 fn the_hover_timer_runs_only_while_the_pointer_rests_on_an_item_and_fires_once() {
     let mut f = window();
+    f.window.set_warm_hover(true);
     let (x, y) = first_item_centre();
     let hovers = |f: &Fixture| {
         f.calls()
@@ -1131,6 +1132,93 @@ fn the_wheel_scrolls_within_range() {
     assert!(max > one);
     f.send(WM_MOUSEWHEEL, ((120u32) << 16) as WPARAM, 0);
     assert!((f.window.probe().scroll - (max - one)).abs() < 1e-6);
+}
+
+#[test]
+fn without_warm_hover_the_hover_timer_never_runs() {
+    let mut f = window();
+    let (x, y) = first_item_centre();
+    f.pointer(f.screen(x, y));
+    f.send(WM_MOUSEMOVE, 0, f.client(x, y));
+    assert!(
+        !f.window.probe().hover_timer,
+        "off by default (group nooks)"
+    );
+
+    f.window.set_warm_hover(true);
+    assert!(f.window.probe().hover_timer, "resting on an item already");
+    f.window.set_warm_hover(false);
+    assert!(!f.window.probe().hover_timer);
+    f.send(WM_TIMER, nook_window::HOVER_TIMER, 0);
+    assert!(f.calls().is_empty());
+}
+
+/// A host that holds its window and tells it the menu closed from inside `icon`, while the
+/// window is busy drawing, as a host mustn't but might.
+struct Closer {
+    window: RefCell<Option<NookWindow>>,
+    close_in_icon: std::cell::Cell<bool>,
+}
+
+impl NookHost for Closer {
+    fn others(&self, _id: &str) -> Vec<Rect> {
+        Vec::new()
+    }
+    fn work_area(&self, _r: Rect) -> Rect {
+        r(0.0, 0.0, 1600.0, 900.0)
+    }
+    fn commit(&mut self, _id: &str, _r: Rect) {}
+    fn toggle_rolled_up(&mut self, _id: &str) {}
+    fn open(&mut self, _paths: &[String]) {}
+    fn hide_shared_now(&mut self) {}
+    fn nook_menu(&mut self, _id: &str, _at: POINT) {}
+    fn item_menu(&mut self, _id: &str, _paths: &[String], _at: POINT, _extended: bool) {}
+    fn hover_item(&mut self, _id: &str, _path: &str) {}
+    fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
+        if self.close_in_icon.replace(false)
+            && let Ok(mut w) = self.window.try_borrow_mut()
+            && let Some(w) = w.as_mut()
+        {
+            w.menu_closed();
+        }
+        Some(Arc::new(IconPixels {
+            width: px,
+            height: px,
+            pixels: vec![0x80; (px * px * 4) as usize],
+        }))
+    }
+}
+
+#[test]
+fn a_menu_closed_while_the_window_is_busy_is_applied_once_it_is_free() {
+    per_monitor_v2();
+    let closer = Rc::new(RefCell::new(Closer {
+        window: RefCell::new(None),
+        close_in_icon: std::cell::Cell::new(false),
+    }));
+    let host: Rc<RefCell<dyn NookHost>> = closer.clone();
+    let w = NookWindow::create_unattached(&nook(6, false), items(6, false), START, false, host)
+        .expect("window");
+    let hwnd = w.hwnd();
+    let s = f64::from(w.probe().dpi) / 96.0;
+    *closer.borrow().window.borrow_mut() = Some(w);
+    let probe = || closer.borrow().window.borrow().as_ref().unwrap().probe();
+    let client = |x: f64, y: f64| lparam((x * s).round() as i32, (y * s).round() as i32);
+
+    let (x, y) = first_item_centre();
+    unsafe { SendMessageW(hwnd, WM_RBUTTONUP, 0, client(x, y)) };
+    assert!(probe().menu_open);
+
+    // The next draw (a redraw from the host) tells the window, busy drawing, its menu closed.
+    closer.borrow().close_in_icon.set(true);
+    unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, 0, client(100.0, 250.0)) };
+    unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, 0, client(x, y)) };
+    assert!(!closer.borrow().close_in_icon.get(), "told while drawing");
+    pump(Duration::from_millis(100));
+    assert!(!probe().menu_open, "applied once free");
+
+    let window = closer.borrow().window.borrow_mut().take();
+    drop(window);
 }
 
 // ---- a busy host, re-entrancy and destruction -------------------------------------------------------

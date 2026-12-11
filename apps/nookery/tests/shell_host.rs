@@ -118,6 +118,9 @@ fn opening_a_missing_file_logs_an_error_code_and_no_path() {
 #[test]
 fn killing_the_helper_mid_request_gives_blank_icons_and_the_next_request_starts_a_new_one() {
     let (host, woken, _) = host();
+    // Killed on purpose, young: no backoff before the next one.
+    #[cfg(debug_assertions)]
+    host.set_restart_backoff(Duration::ZERO);
     host.request_icon(&notepad(), 32);
     assert!(replies(&host, &woken, 1)[0].icon.is_some());
     let first = host.helper_pid().expect("a helper is running");
@@ -466,11 +469,50 @@ mod switches {
     }
 
     #[test]
+    fn a_helper_that_ends_at_once_is_not_started_again_for_a_while() {
+        let (_dir, a, _) = sandbox();
+        let (host, woken, logged) = shell_host();
+        host.set_helper_env(&[("NOOKERY_TEST_EXIT_AT_ONCE", "1")]);
+
+        // A hover's warm-up starts a helper, which ends at once.
+        host.prepare(std::slice::from_ref(&a));
+        let deadline = Instant::now() + WAIT;
+        while host.shell_helper_starts() == 0 {
+            assert!(Instant::now() < deadline, "no helper was started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+
+        // A right-click now is answered at once with an error, and starts nothing.
+        let ticket = host.menu(std::slice::from_ref(&a), AT, false, Vec::new());
+        let got = shell_replies(&host, &woken, 1);
+        assert_eq!(got, vec![(ticket, Reply::Menu(Err(HELPER_GONE)))]);
+        // Nor do more warm-ups.
+        for _ in 0..5 {
+            host.prepare(std::slice::from_ref(&a));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(host.shell_helper_starts(), 1, "not started again");
+        assert!(host.shell_helper_pid().is_none());
+        assert!(
+            logged
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m.contains("soon after starting")),
+            "{:?}",
+            logged.lock().unwrap()
+        );
+    }
+
+    #[test]
     fn killing_the_shell_helper_mid_menu_answers_it_with_an_error_and_leaves_the_other_lanes_alone()
     {
         let (_dir, a, _) = sandbox();
         let log = tempfile::tempdir().unwrap();
         let (host, woken, _) = shell_host();
+        // Killed on purpose, young: no backoff before the next one.
+        host.set_restart_backoff(Duration::ZERO);
         host.set_helper_env(&[
             // A safety net only: the test kills the helper long before.
             ("NOOKERY_TEST_MENU_CLOSE_MS", "10000"),
@@ -941,6 +983,8 @@ mod switches {
                 ("NOOKERY_TEST_LOG", log.path().to_str().unwrap()),
             ],
         );
+        // Killed on purpose, young: no backoff before the next one.
+        host.set_restart_backoff(Duration::ZERO);
         let ticket = host.transfer(&[s(&from.join("a.txt"))], &s(&to), false);
         let deadline = Instant::now() + WAIT;
         let pid = loop {

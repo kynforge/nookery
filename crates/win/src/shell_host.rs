@@ -22,7 +22,7 @@ pub mod protocol;
 mod server;
 
 pub use cache::{IconCache, MAX_BYTES, MAX_ENTRIES};
-pub use client::{HANG, HELPER_GONE, IconReply, ShellHost, Ticket, VERB};
+pub use client::{BACKOFF, HANG, HELPER_GONE, IconReply, SHORT_LIVED, ShellHost, Ticket, VERB};
 #[doc(hidden)]
 pub use menu::run_verb;
 pub use protocol::{

@@ -801,6 +801,8 @@ impl App {
                     let host: Rc<RefCell<dyn NookHost>> = host;
                     match NookWindow::create(nook, items, rect, self.dark, host) {
                         Ok(mut window) => {
+                            // Only folder views' menus are Explorer's, worth warming up.
+                            window.set_warm_hover(nook.kind == NookKind::Folder);
                             if !self.hidden {
                                 window.show(true);
                             }
@@ -821,6 +823,9 @@ impl App {
                 Some(shown) => {
                     let old = std::mem::replace(&mut shown.nook, nook.clone());
                     shown.window.update(nook, items);
+                    if old.kind != nook.kind {
+                        shown.window.set_warm_hover(nook.kind == NookKind::Folder);
+                    }
                     for path in &changed_icons {
                         shown.window.icon_changed(path);
                     }

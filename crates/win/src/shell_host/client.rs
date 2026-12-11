@@ -23,6 +23,12 @@
 //! helper idle almost as long as its own idle exit is let go before it is used again, so a
 //! request never races its exit.
 //!
+//! A helper that can't be started, or that dies on its own (not by an idle exit) within
+//! [`SHORT_LIVED`] of starting, puts its lane in a [`BACKOFF`]: for that long no helper is
+//! started for it, and its requests are answered at once as if the helper had died (an icon
+//! with none, a hover warm-up dropped, a menu with an error). A helper that crashes at start
+//! is so never respawned in a tight loop by the next hover or right-click.
+//!
 //! Each lane's helpers are in a job object that ends them if Nookery's process ends without
 //! dropping its [`ShellHost`] (a crash), even mid-hang. Dropping the host is the graceful
 //! shutdown: each dispatcher closes its helper's stdin, then clears the job's kill-on-close
@@ -58,9 +64,10 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcessId,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_FORCEOFFFEEDBACK,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW};
 
@@ -76,6 +83,12 @@ const STALE: Duration = Duration::from_secs(IDLE.as_secs() - 10);
 /// How often a dispatcher looks again while only requests with no hang limit are in flight,
 /// in case one with a limit has come to the front meanwhile.
 const RECHECK: Duration = Duration::from_secs(1);
+
+/// A helper that dies on its own this soon after it started counts as a failed start.
+pub const SHORT_LIVED: Duration = Duration::from_secs(5);
+
+/// How long a lane starts no helper after a failed or short-lived start.
+pub const BACKOFF: Duration = Duration::from_secs(30);
 
 /// How long dropping a [`ShellHost`] waits for each lane to let its helper go.
 const SHUTDOWN: Duration = Duration::from_secs(2);
@@ -391,6 +404,26 @@ impl ShellHost {
         }
     }
 
+    /// Development builds only, for tests: how long a lane starts no helper after a failed or
+    /// short-lived start ([`BACKOFF`] unless changed). Zero for tests that kill helpers on
+    /// purpose and want the next request to start a new one at once.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_restart_backoff(&self, backoff: Duration) {
+        for lane in [&self.icons, &self.opens, &self.shell] {
+            lane.shared
+                .backoff_ms
+                .store(backoff.as_millis() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Development builds only, for tests: how many helpers the shell lane has started.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn shell_helper_starts(&self) -> u64 {
+        self.shell.shared.starts.load(Ordering::Relaxed)
+    }
+
     /// Development builds only, for tests: environment variables (the helper's test
     /// switches) set for the helpers started from now on, on top of this process's own.
     #[cfg(debug_assertions)]
@@ -434,6 +467,8 @@ impl Lane {
             out,
             log,
             hang_ms: AtomicU64::new(HANG.as_millis() as u64),
+            backoff_ms: AtomicU64::new(BACKOFF.as_millis() as u64),
+            starts: AtomicU64::new(0),
             env: Mutex::new(Vec::new()),
         });
         let (requests, queue) = mpsc::channel();
@@ -520,6 +555,10 @@ struct Shared {
     out: Arc<Out>,
     log: Box<Log>,
     hang_ms: AtomicU64,
+    /// [`BACKOFF`], changeable by tests.
+    backoff_ms: AtomicU64,
+    /// Helpers started, for tests.
+    starts: AtomicU64,
     /// Environment variables set for helpers on top of this process's (tests only).
     env: Mutex<Vec<(String, String)>>,
 }
@@ -874,9 +913,26 @@ struct Helper {
     process: OwnedHandle,
     stdin: File,
     last_used: Instant,
+    started: Instant,
 }
 
 impl Helper {
+    /// It died on its own soon after starting: not an idle exit (which ends with 0), and not
+    /// one this client ended (it is still running then, and is killed after this is asked).
+    fn died_young(&self) -> bool {
+        if self.started.elapsed() >= SHORT_LIVED {
+            return false;
+        }
+        let mut code = 0u32;
+        // SAFETY: the process handle is open. A short wait lets an exit that closed the pipe
+        // finish, so its code is set.
+        unsafe {
+            WaitForSingleObject(self.process.as_raw_handle(), 200);
+            GetExitCodeProcess(self.process.as_raw_handle(), &mut code);
+        }
+        code != 0
+    }
+
     /// Ends a helper that broke or stuck. One that is let go normally is just dropped: its
     /// stdin closes and it exits.
     fn kill(self) {
@@ -892,6 +948,15 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Job>) {
     let mut helper: Option<Helper> = None;
     let mut generation = 0u64;
     let mut start_failing = false;
+    // No helper is started before this (a failed or short-lived start).
+    let mut backoff_until: Option<Instant> = None;
+    let back_off = |until: &mut Option<Instant>, why: &str| {
+        let wait = Duration::from_millis(shared.backoff_ms.load(Ordering::Relaxed));
+        if !wait.is_zero() {
+            (shared.log)(why, None);
+            *until = Some(Instant::now() + wait);
+        }
+    };
     loop {
         // With something in flight that may hang, wait no longer than until it would count as
         // stuck; with only requests that wait for the user, look again now and then; with
@@ -942,10 +1007,20 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Job>) {
                 } else if !shared.is_live(h.generation)
                     && let Some(h) = helper.take()
                 {
+                    if h.died_young() {
+                        back_off(
+                            &mut backoff_until,
+                            "The shell helper ended soon after starting: not starting it again for a while.",
+                        );
+                    }
                     h.kill();
                 }
             }
             if helper.is_none() {
+                if backoff_until.is_some_and(|t| Instant::now() < t) {
+                    break; // answered at once below
+                }
+                backoff_until = None;
                 generation += 1;
                 let job_object = job_object.get_or_insert_with(|| {
                     let made = make_job();
@@ -957,6 +1032,7 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Job>) {
                 match start(exe, job_object.as_ref(), shared.env_block()) {
                     Ok((started, stdout)) => {
                         start_failing = false;
+                        shared.starts.fetch_add(1, Ordering::Relaxed);
                         let started = Helper {
                             generation,
                             ..started
@@ -982,6 +1058,10 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Job>) {
                             (shared.log)("Couldn't start the shell helper.", Some(code));
                             start_failing = true;
                         }
+                        back_off(
+                            &mut backoff_until,
+                            "Not starting the shell helper again for a while.",
+                        );
                         break;
                     }
                 }
@@ -1008,6 +1088,12 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Job>) {
                     shared.unpush(h.generation);
                     shared.fail(h.generation);
                     if let Some(h) = helper.take() {
+                        if h.died_young() {
+                            back_off(
+                                &mut backoff_until,
+                                "The shell helper ended soon after starting: not starting it again for a while.",
+                            );
+                        }
                         h.kill();
                     }
                 }
@@ -1175,6 +1261,7 @@ fn start(
             process,
             stdin: File::from(parent_in),
             last_used: Instant::now(),
+            started: Instant::now(),
         },
         File::from(parent_out),
     ))

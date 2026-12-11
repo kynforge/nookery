@@ -143,6 +143,9 @@ thread_local! {
     static RENDERER: OnceCell<Rc<Renderer>> = const { OnceCell::new() };
     /// DPI changes that arrived while their window was busy: (dpi, suggested rectangle).
     static DPI_LATER: RefCell<HashMap<isize, (u32, RECT)>> = RefCell::new(HashMap::new());
+    /// Windows told their menu closed while they were busy: applied once they're free.
+    static MENU_CLOSED_LATER: RefCell<std::collections::HashSet<isize>> =
+        RefCell::new(std::collections::HashSet::new());
 }
 
 /// Development only (and sandbox measurement builds): `NOOKERY_TOPMOST=1` floats nooks above
@@ -403,6 +406,7 @@ impl NookWindow {
             tip_target: None,
             tip: tip::Tip::default(),
             hover_timer: false,
+            warm_hover: false,
             hover_target: None,
             hover_fired: false,
             menu_open: false,
@@ -550,13 +554,26 @@ impl NookWindow {
 
     /// The item menu asked for with [`NookHost::item_menu`] is over (its reply arrived, or the
     /// helper failed): a peek may close again and hovering warms up menus again.
+    ///
+    /// Called while the window is busy (from inside one of its host calls), it is noted and
+    /// applied as soon as the window is free, so the menu state never sticks.
     pub fn menu_closed(&mut self) {
+        if !self.is_alive() {
+            return;
+        }
+        match self.state.try_borrow_mut() {
+            Ok(mut s) => per_monitor_v2(|| s.close_menu()),
+            Err(_) => close_menu_later(self.hwnd),
+        }
+    }
+
+    /// Whether resting on an item warms up its menu ([`NookHost::hover_item`]): only where
+    /// the menu is Explorer's (folder views). Off, the hover timer never runs. Off at first.
+    pub fn set_warm_hover(&mut self, on: bool) {
         self.with(|s| {
-            s.menu_open = false;
-            s.peek.menu_closed(Instant::now());
-            s.arm_peek();
-            // The menu's loop may have taken the leave message.
-            s.maybe_left();
+            s.warm_hover = on;
+            let target = s.hover_target;
+            s.set_hover_target(target);
         });
     }
 
@@ -719,6 +736,8 @@ struct State {
     tip_target: Option<TipTarget>,
     tip: tip::Tip,
     hover_timer: bool,
+    /// Resting on an item warms up its menu (see [`NookWindow::set_warm_hover`]).
+    warm_hover: bool,
     /// The item the pointer rests on, for the hover warm-up.
     hover_target: Option<usize>,
     /// The warm-up for `hover_target` has been asked for.
@@ -1126,7 +1145,7 @@ impl State {
             self.hover_target = target;
             self.hover_fired = false;
         }
-        if self.hover_target.is_some() && !self.hover_fired && !self.menu_open {
+        if self.warm_hover && self.hover_target.is_some() && !self.hover_fired && !self.menu_open {
             // Setting it again restarts the wait: the pointer must rest.
             unsafe { SetTimer(self.hwnd, HOVER_TIMER, HOVER_MS, None) };
             self.hover_timer = true;
@@ -1145,12 +1164,21 @@ impl State {
     fn on_hover_timer(&mut self) -> Option<Effect> {
         unsafe { KillTimer(self.hwnd, HOVER_TIMER) };
         self.hover_timer = false;
-        if self.menu_open || self.hover_fired {
+        if self.menu_open || self.hover_fired || !self.warm_hover {
             return None;
         }
         let path = self.view.items().get(self.hover_target?)?.info.path.clone();
         self.hover_fired = true;
         Some(Effect::Hover(path))
+    }
+
+    /// The menu is over: a peek may close again, and hovering warms up menus again.
+    fn close_menu(&mut self) {
+        self.menu_open = false;
+        self.peek.menu_closed(Instant::now());
+        self.arm_peek();
+        // The menu's loop may have taken the leave message.
+        self.maybe_left();
     }
 
     /// A menu opens: a peek stays open and no warm-up fires until it closes.
@@ -1631,6 +1659,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // Destroyed, by `Drop` or by anything else: the window is gone.
         forget(hwnd);
         DPI_LATER.with(|d| d.borrow_mut().remove(&(hwnd as isize)));
+        MENU_CLOSED_LATER.with(|m| m.borrow_mut().remove(&(hwnd as isize)));
     }
     if let Some(state) = lookup(hwnd) {
         if (msg == WM_MOVING || msg == WM_SIZING)
@@ -1730,6 +1759,12 @@ fn snap(state: &Rc<RefCell<State>>, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
 /// Once the host is free: runs effects that waited for it and draws the icons a busy draw
 /// left out.
 fn catch_up(state: &Rc<RefCell<State>>) {
+    // A menu that closed while the window was busy.
+    if let Ok(mut s) = state.try_borrow_mut()
+        && MENU_CLOSED_LATER.with(|m| m.borrow_mut().remove(&(s.hwnd as isize)))
+    {
+        per_monitor_v2(|| s.close_menu());
+    }
     let pending: Vec<Effect> = match state.try_borrow_mut() {
         Ok(mut s) if !s.host_busy() => {
             s.flush_posted = false;
@@ -1791,12 +1826,9 @@ fn run_effects(state: &Rc<RefCell<State>>, effects: Vec<Effect>) {
             Effect::Menu(at) => {
                 h.nook_menu(&id, at);
                 drop(h);
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    s.menu_open = false;
-                    s.peek.menu_closed(Instant::now());
-                    s.arm_peek();
-                    // The menu's loop may have taken the leave message.
-                    s.maybe_left();
+                match state.try_borrow_mut() {
+                    Ok(mut s) => s.close_menu(),
+                    Err(_) => close_menu_later(hwnd),
                 }
             }
         }
@@ -1804,6 +1836,13 @@ fn run_effects(state: &Rc<RefCell<State>>, effects: Vec<Effect>) {
 }
 
 // ---- small helpers -------------------------------------------------------------------------------
+
+/// Notes that `hwnd`'s menu closed while it was busy, and wakes it to apply that (see
+/// `catch_up`).
+fn close_menu_later(hwnd: HWND) {
+    MENU_CLOSED_LATER.with(|m| m.borrow_mut().insert(hwnd as isize));
+    unsafe { PostMessageW(hwnd, WM_NOOK_FLUSH, 0, 0) };
+}
 
 /// A rectangle a window can show: finite, within reach, and at least a nook's minimum size.
 fn sanitize(r: Rect) -> Rect {

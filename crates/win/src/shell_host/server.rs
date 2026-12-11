@@ -75,6 +75,11 @@ pub const MAX_ICON_PX: u32 = 1024;
 /// fixed at start-up, aren't covered.
 #[doc(hidden)]
 pub fn host_main(args: &[String]) -> i32 {
+    // Development builds, for tests: a helper that ends at once, as one crashing at start.
+    #[cfg(debug_assertions)]
+    if std::env::var("NOOKERY_TEST_EXIT_AT_ONCE").is_ok_and(|v| v == "1") {
+        return 3;
+    }
     if let Some(pid) = args
         .iter()
         .position(|a| a == "--parent")
