@@ -35,6 +35,14 @@ fn main() -> ExitCode {
         return exit_code(code);
     }
 
+    // The shell helper: makes icons and opens files for the running copy, over stdin and
+    // stdout, then exits when stdin closes or after a minute with no request. Handled before
+    // Velopack, which never starts Nookery with this argument, so the helper does nothing
+    // else: no lock, no engine, no log (its client logs what goes wrong).
+    if args.first().map(String::as_str) == Some(nookery_win::shell_host::VERB) {
+        return exit_code(nookery_win::shell_host::host_main());
+    }
+
     // Development builds only, for tests: whether the embedded manifest made this process
     // Per-Monitor v2. Prints `per-monitor-v2` or `other`.
     #[cfg(debug_assertions)]

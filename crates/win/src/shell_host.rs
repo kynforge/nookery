@@ -1,0 +1,21 @@
+//! The shell helper: `nookery.exe --shell-host`, a short-lived process that makes icons and
+//! opens files for the main process, as the spike decided. Shell imaging loads thumbnail
+//! providers and other apps' shell add-ons, and about 6 MB with them; in the helper they go
+//! away when it exits, 60 s after its last request.
+//!
+//! - [`protocol`]: the messages and their length-prefixed framing.
+//! - [`serve`] and [`load_icon`]: the helper's side ([`host_main`] is its whole run).
+//! - [`ShellHost`]: the main process's side, which starts helpers and never blocks the UI.
+//! - [`IconCache`]: icons kept by path, size and last change, bounded by entries and bytes.
+//!
+//! Ported from 0.1.4's `ShellIcons.cs` and `IconCache.cs` and the spike's `helper.rs`.
+
+mod cache;
+mod client;
+pub mod protocol;
+mod server;
+
+pub use cache::{IconCache, MAX_BYTES, MAX_ENTRIES};
+pub use client::{IconReply, ShellHost, VERB};
+pub use protocol::{Reply, Request, read_reply, read_request, write_reply, write_request};
+pub use server::{IDLE, MAX_ICON_PX, host_main, load_icon, serve};

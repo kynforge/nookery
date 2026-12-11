@@ -10,4 +10,5 @@ pub mod identity;
 pub mod instance;
 pub mod path;
 pub mod render;
+pub mod shell_host;
 pub mod watcher;
