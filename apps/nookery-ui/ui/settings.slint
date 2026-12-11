@@ -108,7 +108,9 @@ component NavItem inherits Rectangle {
     height: 34px;
     border-radius: 4px;
     background: root.selected ? Palette.control-background : (touch.has-hover ? Palette.control-background.transparentize(0.5) : transparent);
-    accessible-role: button;
+    // A tab in the sidebar's tab list: UI Automation's SelectionItem pattern, whose Select
+    // runs the default action.
+    accessible-role: tab;
     accessible-label: root.text;
     accessible-item-selectable: true;
     accessible-item-selected: root.selected;
@@ -677,6 +679,8 @@ export component SettingsWindow inherits NookeryWindow {
             Rectangle {
                 width: 200px;
                 background: Palette.alternate-background;
+                accessible-role: tab-list;
+                accessible-label: "Pages";
                 ScrollView {
                     VerticalLayout {
                         padding: 8px;

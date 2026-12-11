@@ -207,7 +207,10 @@ export component NookPage inherits ScrollView {
                             step: 5;
                             value: root.nook.transparency;
                             accessible-label: "Transparency";
-                            accessible-value: root.shown-transparency + "% see-through";
+                            // A number (what the label shows), so UI Automation offers
+                            // RangeValue: percent see-through, 0 to 90.
+                            accessible-value: root.shown-transparency;
+                            accessible-description: "Percent see-through";
                             changed(value) => {
                                 root.dragging = true;
                                 root.transparency-moved(Math.round(value / 5) * 5);

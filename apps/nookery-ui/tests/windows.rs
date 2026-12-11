@@ -7,7 +7,7 @@
 //! copied into a folder as `nookery.exe` the binary is the stub main process that a lone
 //! `nookery-ui.exe` starts (it writes `started` beside itself and exits).
 
-use i_slint_backend_testing::{ElementHandle, ElementRoot};
+use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementRoot};
 use nookery_core::model::{Gradient, NookKind, NookTint};
 use nookery_core::model::{Look, Settings};
 use nookery_ipc::{
@@ -728,7 +728,7 @@ fn settings_with(status: Status) -> (Rc<Windows>, SettingsWindow, Sent) {
 /// The control labelled `label` (not a text that merely reads the same).
 fn find(w: &SettingsWindow, label: &str) -> ElementHandle {
     ElementHandle::find_by_accessible_label(w, label)
-        .find(|e| e.accessible_role() != Some(i_slint_backend_testing::AccessibleRole::Text))
+        .find(|e| e.accessible_role() != Some(AccessibleRole::Text))
         .unwrap_or_else(|| {
             let all: Vec<String> = w
                 .root_element()
@@ -778,8 +778,13 @@ fn settings_delete_asks_then_sends_delete_nook_now() {
 
 fn settings_switches_send_one_setting() {
     let (windows, w, sent) = settings_with(two_nooks());
+    // Switches, with their state (Toggle in UI Automation).
+    let quick = find(&w, "Double-click the desktop to hide everything");
+    assert_eq!(quick.accessible_role(), Some(AccessibleRole::Switch));
+    assert_eq!(quick.accessible_checked(), Some(false));
     click(&w, "Keep my desktop tidy");
     click(&w, "Double-click the desktop to hide everything");
+    assert_eq!(quick.accessible_checked(), Some(true));
     assert_eq!(
         *sent.borrow(),
         [
@@ -1077,6 +1082,20 @@ fn nook_page_opens_from_nook_settings_and_highlights_its_nook() {
     assert_eq!(model.get_page(), "bb02");
     assert_eq!(find(&w, "Games").accessible_item_selected(), Some(true));
     assert_eq!(find(&w, "General").accessible_item_selected(), Some(false));
+    // Sidebar entries are tabs in a tab list (SelectionItem in UI Automation), and
+    // selecting one runs its default action.
+    assert_eq!(
+        find(&w, "General").accessible_role(),
+        Some(AccessibleRole::Tab)
+    );
+    assert_eq!(
+        find(&w, "Pages").accessible_role(),
+        Some(AccessibleRole::TabList)
+    );
+    find(&w, "About").invoke_accessible_default_action();
+    assert_eq!(model.get_page(), "about");
+    assert_eq!(find(&w, "About").accessible_item_selected(), Some(true));
+    model.set_page("bb02".into());
     assert_eq!(
         find(&w, "Title").accessible_value().as_deref(),
         Some("Games")
@@ -1175,15 +1194,18 @@ fn nook_page_slider_keys_and_words() {
     status.nooks[0].transparency = 45;
     let (windows, _session, w, sent) = nook_page_with(status, "aa01");
     let slider = find(&w, "Transparency");
+    // A number, so UI Automation offers RangeValue; the description says what it counts.
+    assert_eq!(slider.accessible_role(), Some(AccessibleRole::Slider));
+    assert_eq!(slider.accessible_value().as_deref(), Some("45"));
     assert_eq!(
-        slider.accessible_value().as_deref(),
-        Some("45% see-through")
+        slider.accessible_description().as_deref(),
+        Some("Percent see-through")
     );
     slider.invoke_accessible_increment_action();
     assert_eq!(transparencies(&sent), [50]);
     assert_eq!(
         find(&w, "Transparency").accessible_value().as_deref(),
-        Some("50% see-through")
+        Some("50")
     );
     windows.close_all();
 }
@@ -1389,13 +1411,13 @@ fn nook_page_page_up_and_down() {
     pointer(&w, "up", centre);
     let before = transparencies(&sent).len();
     press(&w, Key::PageUp);
-    assert_eq!(value_of(&w, "Transparency"), "65% see-through");
+    assert_eq!(value_of(&w, "Transparency"), "65");
     press(&w, Key::PageDown);
     press(&w, Key::PageDown);
-    assert_eq!(value_of(&w, "Transparency"), "25% see-through");
+    assert_eq!(value_of(&w, "Transparency"), "25");
     press(&w, Key::PageDown);
     press(&w, Key::PageDown);
-    assert_eq!(value_of(&w, "Transparency"), "0% see-through", "held at 0");
+    assert_eq!(value_of(&w, "Transparency"), "0", "held at 0");
     assert_eq!(transparencies(&sent)[before..], [65, 45, 25, 5, 0]);
     windows.close_all();
 }
@@ -1407,7 +1429,7 @@ fn nook_page_a_status_mid_drag_leaves_the_thumb() {
     pointer(&w, "down", centre);
     pointer(&w, "move", right);
     let dragged = value_of(&w, "Transparency");
-    assert_ne!(dragged, "45% see-through", "it was dragged");
+    assert_ne!(dragged, "45", "it was dragged");
     // A Status from elsewhere mid-drag, before anything is sent: the thumb stays under the
     // pointer.
     show(&windows, with_transparency(0));
@@ -1418,20 +1440,20 @@ fn nook_page_a_status_mid_drag_leaves_the_thumb() {
     assert_eq!(value_of(&w, "Transparency"), dragged);
     pointer(&w, "up", right);
     let last = *transparencies(&sent).last().unwrap();
-    assert_eq!(value_of(&w, "Transparency"), format!("{last}% see-through"));
+    assert_eq!(value_of(&w, "Transparency"), last.to_string());
 
     // After it's let go, a Status for an earlier step doesn't move it back...
     show(&windows, with_transparency(first.saturating_sub(5)));
-    assert_eq!(value_of(&w, "Transparency"), format!("{last}% see-through"));
+    assert_eq!(value_of(&w, "Transparency"), last.to_string());
     // ...nor once it says the same and every command is answered.
     show(&windows, with_transparency(last));
     for _ in 0..transparencies(&sent).len() {
         windows.answered(&Outcome::Done);
     }
-    assert_eq!(value_of(&w, "Transparency"), format!("{last}% see-through"));
+    assert_eq!(value_of(&w, "Transparency"), last.to_string());
     // Then a Status from elsewhere moves it.
     show(&windows, with_transparency(10));
-    assert_eq!(value_of(&w, "Transparency"), "10% see-through");
+    assert_eq!(value_of(&w, "Transparency"), "10");
     windows.close_all();
 }
 
@@ -1449,16 +1471,13 @@ fn nook_page_losing_focus_mid_drag_ends_it() {
     w.window()
         .dispatch_event(WindowEvent::WindowActiveChanged(false));
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
-    assert_eq!(
-        format!("{}% see-through", transparencies(&sent).last().unwrap()),
-        dragged
-    );
+    assert_eq!(transparencies(&sent).last().unwrap().to_string(), dragged);
     // Answered: a Status moves the slider again.
     for _ in 0..transparencies(&sent).len() {
         windows.answered(&Outcome::Done);
     }
     show(&windows, with_transparency(20));
-    assert_eq!(value_of(&w, "Transparency"), "20% see-through");
+    assert_eq!(value_of(&w, "Transparency"), "20");
     windows.close_all();
 }
 
@@ -1598,7 +1617,7 @@ fn tidy_with(status: Status) -> (Rc<Windows>, TidyWindow, Sent) {
 
 fn control(root: &impl ComponentHandle, label: &str) -> Option<ElementHandle> {
     ElementHandle::find_by_accessible_label(root, label)
-        .find(|e| e.accessible_role() != Some(i_slint_backend_testing::AccessibleRole::Text))
+        .find(|e| e.accessible_role() != Some(AccessibleRole::Text))
 }
 
 fn tap(root: &impl ComponentHandle, label: &str) {
