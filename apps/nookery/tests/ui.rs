@@ -111,6 +111,9 @@ mod stub {
                     write_body(raw.as_bytes());
                 } else if *line == "read" {
                     start_reading(got.clone(), ignore_close);
+                } else if *line == "exit" {
+                    // The user closed its last window.
+                    std::process::exit(0);
                 }
             }
             done = lines.len();
@@ -201,6 +204,22 @@ mod tests {
             (
                 "an_undo_windows_wont_allow_yet_can_be_tried_again",
                 an_undo_windows_wont_allow_yet_can_be_tried_again,
+            ),
+            (
+                "guard_mode_shows_welcome_and_touches_nothing",
+                guard_mode_shows_welcome_and_touches_nothing,
+            ),
+            (
+                "guard_mode_a_second_start_brings_welcome_forward",
+                guard_mode_a_second_start_brings_welcome_forward,
+            ),
+            (
+                "guard_mode_release_all_ends_it_at_once",
+                guard_mode_release_all_ends_it_at_once,
+            ),
+            (
+                "guard_mode_without_the_ui_exits_2",
+                guard_mode_without_the_ui_exits_2,
             ),
             (
                 "a_first_start_opens_welcome",
@@ -858,6 +877,202 @@ mod tests {
             (Some(Gradient::Aurora), Look::Neon, 40)
         );
         sb.release_all(app);
+    }
+
+    // ---- guard mode: Nooks 0.1.4 is installed ------------------------------------------------
+
+    const TEST_WHAT_RUNS: u32 = WM_APP + 49;
+
+    /// A fake 0.1.4 install inside the sandbox (never the real `%LOCALAPPDATA%`).
+    fn old_root(sb: &Sandbox) -> PathBuf {
+        let root = sb.path().join("old");
+        fs::create_dir_all(root.join("Clearpane.Nooks")).unwrap();
+        root
+    }
+
+    fn guard_command(sb: &Sandbox, args: &[&str]) -> Process {
+        let mut c = sb.command(args);
+        c.env("NOOKERY_OLD_NOOKS_ROOT", old_root(sb));
+        c
+    }
+
+    /// Guard mode, once its window is up.
+    fn start_guard(sb: &Sandbox, extra: &[(&str, &str)]) -> App {
+        let mut c = guard_command(sb, &[]);
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        let child = c.spawn().expect("start nookery.exe");
+        let pid = child.id();
+        let mut app = App {
+            child,
+            hwnd: std::ptr::null_mut(),
+        };
+        assert!(
+            eventually(Duration::from_secs(10), || {
+                app.hwnd = windows_of(pid, "Nookery.Guard")
+                    .first()
+                    .copied()
+                    .unwrap_or(std::ptr::null_mut());
+                !app.hwnd.is_null()
+            }),
+            "guard mode's window"
+        );
+        app
+    }
+
+    fn exit_code_within(app: &mut App, wait: Duration) -> Option<i32> {
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(status) = app.child.try_wait().unwrap() {
+                return status.code();
+            }
+            if Instant::now() > until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The data folder's files (logs apart), with their sizes and times.
+    fn data_files(sb: &Sandbox) -> Vec<(String, u64, std::time::SystemTime)> {
+        let mut files: Vec<_> = fs::read_dir(sb.path().join("data"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name() != "logs")
+            .map(|e| {
+                let meta = e.metadata().unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    meta.len(),
+                    meta.modified().unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn guard_mode_shows_welcome_and_touches_nothing() {
+        let sb = Sandbox::new();
+        let files = [sb.file("a.txt"), sb.file("b.txt")];
+        sb.nooks(&files[..1], "group");
+        let before = data_files(&sb);
+        assert!(before.iter().any(|f| f.0 == "layout.json"));
+
+        let mut app = start_guard(&sb, &[]);
+
+        assert!(
+            eventually(Duration::from_secs(10), || started_with(&sb, "welcome")
+                == 1),
+            "Welcome"
+        );
+        let pid = stub_pids(&sb)[0];
+        let mut status = Value::Null;
+        assert!(eventually(Duration::from_secs(5), || {
+            status = received(&sb, pid)
+                .into_iter()
+                .find(|m| m["type"] == "Status")
+                .unwrap_or(Value::Null);
+            !status.is_null()
+        }));
+        assert_eq!(
+            status["OldNooks"],
+            serde_json::json!({"ImportAvailable": false, "CopyTaken": false, "Leftovers": 0})
+        );
+        assert_eq!(status["Nooks"], serde_json::json!([]));
+        // No engine, no tray icon, no nooks.
+        assert_eq!(app.ask(TEST_WHAT_RUNS, 0), 1);
+        assert!(windows_of(app.pid(), "Nookery.Nook").is_empty());
+        assert!(windows_of(app.pid(), "Nookery.App").is_empty());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(files.iter().all(|f| !hider::is_hidden(f)), "nothing hidden");
+
+        // Everything but Welcomed is refused.
+        send(&sb, pid, 1, Command::Tidy { shown: None });
+        assert_eq!(
+            outcome(&sb, pid, 1)["Refused"],
+            "Nooks 0.1.4 is still installed"
+        );
+        send(&sb, pid, 2, Command::ReleaseEverything);
+        assert_eq!(
+            outcome(&sb, pid, 2)["Refused"],
+            "Nooks 0.1.4 is still installed"
+        );
+        send(&sb, pid, 3, Command::BringNooksOver);
+        assert_eq!(
+            outcome(&sb, pid, 3)["Refused"],
+            "Nooks 0.1.4 is still installed"
+        );
+        send(&sb, pid, 4, Command::Welcomed);
+        assert_eq!(outcome(&sb, pid, 4), "Done");
+
+        // Welcome closes: the UI exits, and so does guard mode, with 2.
+        tell(&sb, pid, "exit");
+        assert_eq!(exit_code_within(&mut app, Duration::from_secs(5)), Some(2));
+        assert_eq!(data_files(&sb), before, "no data file created or touched");
+        assert!(files.iter().all(|f| !hider::is_hidden(f)));
+    }
+
+    fn guard_mode_a_second_start_brings_welcome_forward() {
+        let sb = Sandbox::new();
+        let mut app = start_guard(&sb, &[]);
+        assert!(eventually(Duration::from_secs(10), || started_with(
+            &sb, "welcome"
+        ) == 1));
+        let pid = stub_pids(&sb)[0];
+        assert!(eventually(Duration::from_secs(5), || received(&sb, pid)
+            .iter()
+            .any(|m| m["type"] == "Hello")));
+
+        let second = guard_command(&sb, &[]).status().unwrap();
+
+        assert_eq!(second.code(), Some(0));
+        assert!(
+            eventually(Duration::from_secs(5), || received(&sb, pid)
+                .iter()
+                .any(|m| m["type"] == "Open" && m["Window"] == "Welcome")),
+            "{}",
+            got(&sb, pid)
+        );
+        assert_eq!(stub_pids(&sb).len(), 1, "the same UI");
+        tell(&sb, pid, "exit");
+        assert_eq!(exit_code_within(&mut app, Duration::from_secs(5)), Some(2));
+    }
+
+    fn guard_mode_release_all_ends_it_at_once() {
+        let sb = Sandbox::new();
+        let mut app = start_guard(&sb, &[]);
+        assert!(eventually(Duration::from_secs(10), || started_with(
+            &sb, "welcome"
+        ) == 1));
+
+        let began = Instant::now();
+        let mut release = guard_command(&sb, &["--release-all"]).spawn().unwrap();
+
+        assert_eq!(exit_code_within(&mut app, Duration::from_secs(2)), Some(2));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert_eq!(release.wait().unwrap().code(), Some(0));
+    }
+
+    fn guard_mode_without_the_ui_exits_2() {
+        let sb = Sandbox::new();
+        let before = data_files(&sb);
+        let missing = sb.path().join("no-ui.exe");
+        let mut c = guard_command(&sb, &[]);
+        c.env("NOOKERY_UI_EXE", &missing);
+        let mut app = App {
+            child: c.spawn().unwrap(),
+            hwnd: std::ptr::null_mut(),
+        };
+
+        assert_eq!(exit_code_within(&mut app, Duration::from_secs(10)), Some(2));
+        assert!(
+            sb.log().contains("Couldn't start the UI process."),
+            "{}",
+            sb.log()
+        );
+        assert_eq!(data_files(&sb), before);
     }
 
     /// The last `Status` stub `pid` got before its outcome for `seq`.

@@ -104,7 +104,7 @@ use windows_sys::core::w;
 
 /// Something is waiting: desktop changes, a folder nook's folder changed, or a request from
 /// another start.
-const WM_WAKE: u32 = WM_APP + 1;
+pub(crate) const WM_WAKE: u32 = WM_APP + 1;
 /// The shell helper has answers.
 const WM_ICONS: u32 = WM_APP + 2;
 /// The tray icon was clicked; lParam is the mouse message.
@@ -249,7 +249,10 @@ mod test_messages {
     pub const UI_PID: u32 = WM_APP + 47;
     /// Development builds: the tray's "Tidy my desktop…".
     pub const TRAY_TIDY: u32 = WM_APP + 48;
-    pub const LAST: u32 = TRAY_TIDY;
+    /// What runs: bit 0 guard mode, bit 1 a tray icon, bit 2 an engine, bit 3 a nook window
+    /// (`guard.rs` answers 1).
+    pub const WHAT_RUNS: u32 = WM_APP + 49;
+    pub const LAST: u32 = WHAT_RUNS;
 
     /// The commands `COMMAND` runs, by wParam.
     #[cfg(any(debug_assertions, feature = "measure"))]
@@ -306,6 +309,21 @@ impl Signals {
     pub fn request_exit(&self) {
         self.exit.store(true, Ordering::SeqCst);
         self.wake();
+    }
+
+    /// The window the signals wake (posting it `WM_WAKE`).
+    pub(crate) fn set_window(&self, hwnd: HWND) {
+        self.hwnd.store(hwnd as usize, Ordering::SeqCst);
+    }
+
+    /// Another start asked for a window: true once per request.
+    pub(crate) fn take_show(&self) -> bool {
+        self.show.swap(false, Ordering::SeqCst)
+    }
+
+    /// `--release-all` or the uninstall hook asked this copy to exit.
+    pub(crate) fn exit_requested(&self) -> bool {
+        self.exit.load(Ordering::SeqCst)
     }
 
     fn wake(&self) {
@@ -3407,6 +3425,12 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         }
         #[cfg(debug_assertions)]
         test_messages::UI_PID => a.ui.pid().map_or(0, |p| p as LRESULT),
+        #[cfg(debug_assertions)]
+        test_messages::WHAT_RUNS => {
+            let tray = if a.tray.is_added() { 2 } else { 0 };
+            let nooks = if a.windows.is_empty() { 0 } else { 8 };
+            tray | 4 | nooks
+        }
         #[cfg(debug_assertions)]
         test_messages::TRAY_TIDY => {
             a.run_tray_command(TrayCommand::Tidy);

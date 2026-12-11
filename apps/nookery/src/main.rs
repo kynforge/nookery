@@ -6,6 +6,7 @@
 mod app;
 mod child;
 mod commands;
+mod guard;
 mod log;
 mod menus;
 mod places;
@@ -77,7 +78,7 @@ fn main() -> ExitCode {
     exit_code(code)
 }
 
-/// The normal start: one copy at a time, and nothing at all while Nooks 0.1.4 is installed.
+/// The normal start: one copy at a time, and only guard mode while Nooks 0.1.4 is installed.
 /// Then the app runs until it's closed. `background`: `--background` was passed (Start with
 /// Windows), so Welcome waits for a start someone asked for.
 fn normal_start(background: bool) -> i32 {
@@ -87,13 +88,9 @@ fn normal_start(background: bool) -> i32 {
         eprintln!("A development build of Nookery needs NOOKERY_SANDBOX.");
         return 1;
     }
-    // Checked before the lock is taken, so a copy stopped here (with its message box up)
-    // never blocks release-all or ignores another start's request to show itself; and before
-    // the engine reads or writes anything, and before any log line. It only looks for a folder.
-    if places::old_nooks_installed() {
-        tell_old_nooks_is_installed();
-        return places::OLD_NOOKS_EXIT;
-    }
+    // Checked before the engine reads or writes anything. It only looks for a folder: while
+    // 0.1.4 is installed, Nookery runs in guard mode (Welcome says why) and changes nothing.
+    let old_nooks = places::old_nooks_installed();
     // Requests from other starts arrive on the lock's own thread; the app picks them up.
     let signals = app::Signals::new();
     let (show, exit) = (signals.clone(), signals.clone());
@@ -114,6 +111,9 @@ fn normal_start(background: bool) -> i32 {
             return 1;
         }
     };
+    if old_nooks {
+        return guard::run(instance, signals);
+    }
     // OLE on the UI thread, for the nooks' drag and drop. Without it they just take no drops.
     let ole = nookery_win::dragdrop::ole();
     if let Err(e) = &ole {
@@ -125,34 +125,6 @@ fn normal_start(background: bool) -> i32 {
     let code = app::run(instance, signals, background);
     drop(ole);
     code
-}
-
-/// Says why Nookery won't start. Release builds only: a development build is run by tests.
-fn tell_old_nooks_is_installed() {
-    if places::dev_rules() {
-        eprintln!("Nooks 0.1.4 is installed: Nookery starts nothing.");
-        return;
-    }
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
-    let wide = |s: &str| {
-        s.encode_utf16()
-            .chain(std::iter::once(0))
-            .collect::<Vec<u16>>()
-    };
-    let text = wide(concat!(
-        "Nooks 0.1.4 is still installed, and it looks after your desktop until it's ",
-        "uninstalled. Nookery hasn't changed anything.\n\nUninstall Nooks, then start ",
-        "Nookery again.",
-    ));
-    let caption = wide("Nookery");
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            caption.as_ptr(),
-            MB_OK | MB_ICONINFORMATION,
-        )
-    };
 }
 
 fn exit_code(code: i32) -> ExitCode {

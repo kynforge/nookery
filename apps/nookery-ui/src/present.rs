@@ -573,6 +573,8 @@ pub enum TidyState {
     AlreadyTidy,
     /// "All tidy", after Tidy ran.
     Done,
+    /// Clearpane Nooks 0.1.4 is installed: Welcome says so, with the import offer.
+    Guard,
 }
 
 impl TidyState {
@@ -581,6 +583,7 @@ impl TidyState {
             TidyState::Plan => "plan",
             TidyState::AlreadyTidy => "tidy",
             TidyState::Done => "done",
+            TidyState::Guard => "guard",
         }
     }
 }
@@ -594,10 +597,46 @@ pub struct TidyView {
     pub rows: Vec<(String, usize, Argb)>,
     pub note: String,
     pub can_undo: bool,
+    /// Guard mode's sections: each one's words, or empty when it isn't shown.
+    pub import: String,
+    pub copy_taken: String,
+    pub leftovers: String,
 }
 
 pub fn tidy_view(status: &Status, welcome: bool, done: bool) -> TidyView {
     let plan = &status.tidy;
+    let empty = TidyView {
+        state: TidyState::Plan,
+        body: String::new(),
+        rows: Vec::new(),
+        note: String::new(),
+        can_undo: false,
+        import: String::new(),
+        copy_taken: String::new(),
+        leftovers: String::new(),
+    };
+    if let Some(old) = status.old_nooks {
+        return TidyView {
+            state: TidyState::Guard,
+            body: words::GUARD_BODY.to_owned(),
+            import: if old.import_available && !old.copy_taken {
+                words::IMPORT_EXPLANATION.to_owned()
+            } else {
+                String::new()
+            },
+            copy_taken: if old.copy_taken {
+                words::COPY_TAKEN.to_owned()
+            } else {
+                String::new()
+            },
+            leftovers: if old.leftovers > 0 {
+                words::leftovers(old.leftovers)
+            } else {
+                String::new()
+            },
+            ..empty
+        };
+    }
     if done {
         return TidyView {
             state: TidyState::Done,
@@ -605,6 +644,7 @@ pub fn tidy_view(status: &Status, welcome: bool, done: bool) -> TidyView {
             rows: Vec::new(),
             note: words::tidy_tips(status.start_with_windows),
             can_undo: status.can_undo,
+            ..empty
         };
     }
     if plan.loose == 0 {
@@ -614,6 +654,7 @@ pub fn tidy_view(status: &Status, welcome: bool, done: bool) -> TidyView {
             rows: Vec::new(),
             note: String::new(),
             can_undo: false,
+            ..empty
         };
     }
     TidyView {
@@ -632,6 +673,7 @@ pub fn tidy_view(status: &Status, welcome: bool, done: bool) -> TidyView {
             .collect(),
         note: words::tidy_note(plan.shared),
         can_undo: false,
+        ..empty
     }
 }
 

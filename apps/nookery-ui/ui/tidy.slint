@@ -2,7 +2,9 @@
 // mode (welcome.slint). Three states:
 // - "plan": what Tidy will do, a row per category, following the Status live;
 // - "tidy": nothing is loose, so the desktop is already tidy;
-// - "done": "All tidy", once the Tidy command's Outcome arrives.
+// - "done": "All tidy", once the Tidy command's Outcome arrives;
+// - "guard": Clearpane Nooks 0.1.4 is installed (Welcome in guard mode), with the import
+//   offer's sections, each shown only when the main process reports it.
 // Every sentence comes from words.rs; windows.rs fills `TidyModel` from each Status.
 
 import { Palette, Button } from "std-widgets.slint";
@@ -26,6 +28,12 @@ export global TidyModel {
     in property <bool> busy;
     // Why the plan is shown again (the desktop changed), or "".
     in property <string> notice;
+    // Guard mode's sections: their words, or "" when hidden.
+    in property <string> import;
+    in property <string> copy-taken;
+    in property <string> leftovers;
+    callback bring-nooks-over();
+    callback show-leftovers();
     // "Tidy my desktop".
     callback tidy();
     // "New empty nook", or Welcome's "Start with an empty nook".
@@ -72,6 +80,28 @@ component PlanRow inherits Rectangle {
     }
 }
 
+// One of guard mode's offers: what it is, and its button on the right.
+component OfferRow inherits VerticalLayout {
+    in property <string> text;
+    in property <string> button;
+    callback clicked();
+    padding-top: 14px;
+    HorizontalLayout {
+        spacing: 16px;
+        SecondaryText {
+            text: root.text;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        Button {
+            text: root.button;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+}
+
 // The window's content. Enter does what the accent button does, unless a button has the
 // focus; Esc closes.
 export component TidyContent inherits FocusScope {
@@ -110,7 +140,7 @@ export component TidyContent inherits FocusScope {
         padding-bottom: 24px;
         alignment: start;
         Text {
-            text: TidyModel.state == "done" ? "All tidy" : TidyModel.welcome ? "Welcome to Nookery" : "Tidy my desktop";
+            text: TidyModel.state == "done" ? "All tidy" : (TidyModel.welcome || TidyModel.state == "guard") ? "Welcome to Nookery" : "Tidy my desktop";
             font-size: 24px;
             font-weight: 600;
             wrap: word-wrap;
@@ -140,6 +170,27 @@ export component TidyContent inherits FocusScope {
             accessible-label: "What goes where";
             for r in TidyModel.rows: PlanRow {
                 entry: r;
+            }
+        }
+        if TidyModel.state == "guard" && TidyModel.import != "": OfferRow {
+            text: TidyModel.import;
+            button: "Bring my nooks over";
+            clicked => {
+                TidyModel.bring-nooks-over();
+            }
+        }
+        if TidyModel.state == "guard" && TidyModel.copy-taken != "": OfferRow {
+            text: TidyModel.copy-taken;
+            button: "Copy them again";
+            clicked => {
+                TidyModel.bring-nooks-over();
+            }
+        }
+        if TidyModel.state == "guard" && TidyModel.leftovers != "": OfferRow {
+            text: TidyModel.leftovers;
+            button: "Show them";
+            clicked => {
+                TidyModel.show-leftovers();
             }
         }
         if TidyModel.note != "": VerticalLayout {
@@ -194,6 +245,14 @@ export component TidyContent inherits FocusScope {
                 min-width: 90px;
                 clicked => {
                     TidyModel.undo();
+                }
+            }
+            if TidyModel.state == "guard": Button {
+                text: "Close";
+                primary: true;
+                min-width: 150px;
+                clicked => {
+                    TidyModel.close();
                 }
             }
             if TidyModel.state == "done": Button {

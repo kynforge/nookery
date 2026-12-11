@@ -318,7 +318,7 @@ fn a_debug_start_without_a_sandbox_exits_before_touching_the_data_folder() {
 }
 
 #[test]
-fn a_start_while_old_nooks_is_installed_starts_nothing_and_exits_2() {
+fn a_start_while_old_nooks_is_installed_without_a_ui_writes_no_data_and_exits_2() {
     let sb = sandbox();
     let old = tempfile::Builder::new()
         .prefix("nookery-old-")
@@ -326,14 +326,21 @@ fn a_start_while_old_nooks_is_installed_starts_nothing_and_exits_2() {
         .unwrap();
     fs::create_dir(old.path().join("Clearpane.Nooks")).unwrap();
 
+    // Guard mode shows Welcome in the UI process: with none to start here, it exits 2 at
+    // once (`tests/ui.rs` covers guard mode with a stub UI).
     let status = Command::new(env!("CARGO_BIN_EXE_nookery"))
         .env("NOOKERY_SANDBOX", sb.path())
         .env("NOOKERY_OLD_NOOKS_ROOT", old.path())
+        .env("NOOKERY_UI_EXE", sb.path().join("no-ui.exe"))
         .status()
         .unwrap();
 
     assert_eq!(status.code(), Some(2));
-    assert!(!sb.path().join("data").exists());
+    // Only the log of why: no data file.
+    let data: Vec<_> = fs::read_dir(sb.path().join("data"))
+        .map(|d| d.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(data.iter().all(|n| n == "logs"), "{data:?}");
 }
 
 #[test]

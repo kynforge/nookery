@@ -20,6 +20,12 @@ pub struct Tray {
 }
 
 impl Tray {
+    /// Whether the icon is in the notification area (for the test messages).
+    #[cfg(debug_assertions)]
+    pub fn is_added(&self) -> bool {
+        self.added
+    }
+
     /// Adds the icon. If the taskbar isn't there yet, [`add`](Self::add) again when Explorer
     /// broadcasts `TaskbarCreated`.
     pub fn new(hwnd: HWND, message: u32, tip: &str) -> Tray {

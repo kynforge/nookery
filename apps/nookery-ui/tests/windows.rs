@@ -199,6 +199,14 @@ fn main() {
             tidy_asked_for_again_while_all_tidy_keeps_undo,
         ),
         (
+            "guard_welcome_shows_exactly_its_controls",
+            guard_welcome_shows_exactly_its_controls,
+        ),
+        (
+            "guard_welcome_buttons_send_their_commands",
+            guard_welcome_buttons_send_their_commands,
+        ),
+        (
             "welcome_sends_welcomed_once_however_it_closes",
             welcome_sends_welcomed_once_however_it_closes,
         ),
@@ -1874,4 +1882,106 @@ fn tidy_shown() -> Command {
     Command::Tidy {
         shown: Some(loose_status().tidy),
     }
+}
+
+// ---- Welcome while 0.1.4 is installed ---------------------------------------------------------
+
+fn guard_status(old: nookery_ipc::OldNooks) -> Status {
+    Status {
+        old_nooks: Some(old),
+        ..Status::default()
+    }
+}
+
+fn guard_welcome(old: nookery_ipc::OldNooks) -> (Rc<Windows>, WelcomeWindow, Sent) {
+    let (windows, sent) = recording_windows();
+    windows.show_status(guard_status(old));
+    windows.open(Kind::Welcome).unwrap();
+    let w = windows.welcome().unwrap();
+    pump();
+    (windows, w, sent)
+}
+
+const GUARD_CONTROLS: [&str; 7] = [
+    "Bring my nooks over",
+    "Copy them again",
+    "Show them",
+    "Close",
+    "Tidy my desktop",
+    "Not now",
+    "Start with an empty nook",
+];
+
+fn guard_welcome_shows_exactly_its_controls() {
+    use nookery_ipc::OldNooks;
+    let old = |import_available, copy_taken, leftovers| OldNooks {
+        import_available,
+        copy_taken,
+        leftovers,
+    };
+    let cases: [(OldNooks, &[&str]); 5] = [
+        // This plan's only value: no import button.
+        (old(false, false, 0), &["Close"]),
+        (old(true, false, 0), &["Bring my nooks over", "Close"]),
+        (old(true, true, 0), &["Copy them again", "Close"]),
+        (old(false, false, 3), &["Show them", "Close"]),
+        (
+            old(true, true, 2),
+            &["Copy them again", "Show them", "Close"],
+        ),
+    ];
+    for (o, expected) in cases {
+        let (_windows, w, _sent) = guard_welcome(o);
+        let shown: Vec<&str> = GUARD_CONTROLS
+            .iter()
+            .copied()
+            .filter(|c| control(&w, c).is_some())
+            .collect();
+        assert_eq!(shown, expected, "{o:?}");
+        assert_eq!(heading(&w), "Welcome to Nookery");
+        let m = w.global::<TidyModel>();
+        assert_eq!(m.get_body(), nookery_ui::words::GUARD_BODY);
+        let text = |t: &str| {
+            ElementHandle::find_by_accessible_label(&w, t)
+                .next()
+                .is_some()
+        };
+        assert_eq!(
+            text(nookery_ui::words::IMPORT_EXPLANATION),
+            o.import_available && !o.copy_taken
+        );
+        assert_eq!(text(nookery_ui::words::COPY_TAKEN), o.copy_taken);
+        assert_eq!(
+            text(&nookery_ui::words::leftovers(o.leftovers)),
+            o.leftovers > 0
+        );
+    }
+}
+
+fn guard_welcome_buttons_send_their_commands() {
+    use nookery_ipc::OldNooks;
+    let (windows, w, sent) = guard_welcome(OldNooks {
+        import_available: true,
+        copy_taken: false,
+        leftovers: 2,
+    });
+    tap(&w, "Bring my nooks over");
+    tap(&w, "Show them");
+    assert_eq!(
+        *sent.borrow(),
+        [Command::BringNooksOver, Command::ShowLeftovers]
+    );
+    assert!(windows.is_open(Kind::Welcome), "they don't close it");
+
+    let (windows, w, sent) = guard_welcome(OldNooks {
+        import_available: true,
+        copy_taken: true,
+        leftovers: 0,
+    });
+    tap(&w, "Copy them again");
+    assert_eq!(*sent.borrow(), [Command::BringNooksOver]);
+    // Enter is Close; closing says welcomed, as ever.
+    key(&w, Key::Return);
+    assert!(!windows.is_open(Kind::Welcome));
+    assert_eq!(*sent.borrow(), [Command::BringNooksOver, Command::Welcomed]);
 }

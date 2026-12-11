@@ -186,3 +186,18 @@ fn the_start_with_windows_sentence_shows_only_when_the_switch_is_known() {
     assert!(!tips.contains("Start with Windows") && !tips.contains("start with Windows"));
     assert!(words::tidy_tips(Some(true)).ends_with("(you can change this in Settings)."));
 }
+
+#[test]
+fn guard_mode_says_0_1_4_is_installed_and_counts_its_leftovers() {
+    assert_eq!(
+        words::GUARD_BODY,
+        "Clearpane Nooks 0.1.4 is still installed, and it looks after your desktop until it's uninstalled. Nookery hasn't changed anything."
+    );
+    assert!(words::IMPORT_EXPLANATION.starts_with("Nookery copies your nooks' layout now."));
+    assert_eq!(
+        words::COPY_TAKEN,
+        "Your nooks are copied. Now uninstall Clearpane Nooks from Installed apps."
+    );
+    assert_eq!(words::leftovers(1), "Clearpane Nooks left 1 item hidden.");
+    assert_eq!(words::leftovers(3), "Clearpane Nooks left 3 items hidden.");
+}

@@ -284,6 +284,11 @@ impl UiHost {
         }
     }
 
+    /// Whether a UI runs (or is starting).
+    pub fn running(&self) -> bool {
+        self.link.is_some()
+    }
+
     /// The running UI's process id, if one runs (for the test messages).
     #[cfg(debug_assertions)]
     pub fn pid(&self) -> Option<u32> {

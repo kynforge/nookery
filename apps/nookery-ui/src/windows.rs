@@ -351,6 +351,9 @@ impl Windows {
             )));
             m.set_note(view.note.as_str().into());
             m.set_can_undo(view.can_undo);
+            m.set_import(view.import.as_str().into());
+            m.set_copy_taken(view.copy_taken.as_str().into());
+            m.set_leftovers(view.leftovers.as_str().into());
             m.set_busy(self.tidy_busy.get()[kind.index()]);
             m.set_notice(
                 if self.tidy_replanned.get()[kind.index()] && view.state != present::TidyState::Done
@@ -396,6 +399,19 @@ impl Windows {
             if let Some(w) = me.upgrade() {
                 w.send(Command::UndoTidy);
                 w.close(kind);
+            }
+        });
+        // Guard mode's offer: the main process answers (refused until the ship plan).
+        let me = self.me.clone();
+        m.on_bring_nooks_over(move || {
+            if let Some(w) = me.upgrade() {
+                w.send(Command::BringNooksOver);
+            }
+        });
+        let me = self.me.clone();
+        m.on_show_leftovers(move || {
+            if let Some(w) = me.upgrade() {
+                w.send(Command::ShowLeftovers);
             }
         });
         let me = self.me.clone();
