@@ -1,3 +1,8 @@
+pub mod journal;
+pub mod json_file;
+pub mod model;
+pub mod paths;
+
 pub const APP_NAME: &str = "Nookery";
 
 #[cfg(test)]
