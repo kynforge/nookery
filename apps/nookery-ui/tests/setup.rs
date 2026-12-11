@@ -1,35 +1,38 @@
-//! The installer's screens (`ui/setup.slint`), rendered offscreen with Slint's software
-//! renderer in each of the three looks Matt picks from, dark and light, at 100% and 150%.
+//! The installer's screens (`ui/setup.slint`, look C "Night shift"), rendered offscreen with
+//! Slint's software renderer in both colour variants, dark and light, at 100% and 150%.
 //!
-//! - Always: every screen's layout fits the fixed 560 × 420 window, so no text is clipped.
-//!   (In a layout, a Text's minimum is its whole line when it doesn't wrap, and its longest
-//!   word and wrapped height when it does, so a layout whose minimum fits clips nothing.)
-//! - With `NOOKERY_SETUP_SHOTS=<folder>`: every render is saved there as a PNG, with one
-//!   contact sheet per look (`installer-A.png`…): the flow left to right, dark on top, light
-//!   below. Nothing is written without it.
+//! - Always: every screen's words fit below the stage in the fixed 720 × 480 window, so no text
+//!   is clipped. (In a layout, a Text's minimum is its whole line when it doesn't wrap, and its
+//!   longest word and wrapped height when it does, so a layout whose minimum fits clips
+//!   nothing.) With motion off every screen is a still frame, and a settled screen draws
+//!   nothing more.
+//! - With `NOOKERY_SETUP_SHOTS=<folder>`: every render is saved there as a PNG, with a sheet per
+//!   variant (`installer-C2-<variant>.png`: the flow left to right, dark on top, light below)
+//!   and a 20 fps film of the dark flow (`installer-C2-<variant>.gif`). Each film's frame cost
+//!   at 150% goes to stderr. Nothing is written without it. (Run it with `--release`: the GIF
+//!   encoder is slow unoptimised.)
 //!
-//! Debug builds only, like the other screenshot runners. One test function: Slint's platform
-//! is set once per process, and its components live on one thread.
-#![cfg(debug_assertions)]
+//! One test function: Slint's platform is set once per process, and its components live on
+//! one thread.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nookery_ui::present;
-use nookery_ui::ui::{self, SetupLook, SetupScreen, SetupWindow, Shell};
+use nookery_ui::ui::{SetupLook, SetupScreen, SetupWindow, Shell};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, ModelRc, PhysicalSize, PlatformError, Rgb8Pixel, VecModel};
+use slint::{ComponentHandle, PhysicalSize, PlatformError, Rgb8Pixel};
 
-const WIDTH: f32 = 560.0;
-const HEIGHT: f32 = 420.0;
+const WIDTH: f32 = 720.0;
+const HEIGHT: f32 = 480.0;
+/// The films' frame time: 20 fps.
+const FRAME_MS: u64 = 50;
 
-const LOOKS: [(SetupLook, &str); 3] = [
-    (SetupLook::GlassDesk, "A"),
-    (SetupLook::QuietFluent, "B"),
-    (SetupLook::NightShift, "C"),
+const LOOKS: [(SetupLook, &str); 2] = [
+    (SetupLook::IceEmber, "C2-ice-ember"),
+    (SetupLook::Ember, "C2-ember"),
 ];
 
 /// Every screen, with its file name.
@@ -52,7 +55,7 @@ const SCREENS: [(SetupScreen, &str); 16] = [
     (SetupScreen::ReleaseFailed, "16-release-failed"),
 ];
 
-/// The contact sheet's flow, left to right.
+/// The sheet's flow, left to right.
 const SHEET: [SetupScreen; 7] = [
     SetupScreen::Welcome,
     SetupScreen::Installing,
@@ -63,8 +66,18 @@ const SHEET: [SetupScreen; 7] = [
     SetupScreen::Uninstalled,
 ];
 
+/// The film: each screen and how long it shows. `true`: a new window opens (its intro plays).
+const FILM: [(SetupScreen, u64, bool); 6] = [
+    (SetupScreen::Welcome, 3000, true),
+    (SetupScreen::Installing, 2200, false),
+    (SetupScreen::Finished, 2600, false),
+    (SetupScreen::UninstallConfirm, 2200, true),
+    (SetupScreen::PuttingBack, 2600, false),
+    (SetupScreen::Uninstalled, 2600, false),
+];
+
 thread_local! {
-    /// Slint's clock, in ms: moved on by hand so every animation has finished when drawn.
+    /// Slint's clock, in ms: moved on by hand.
     static CLOCK: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -81,15 +94,28 @@ impl Platform for Offscreen {
     }
 }
 
-/// Runs change handlers and lets every animation finish.
-fn settle() {
-    for _ in 0..3 {
-        CLOCK.with(|c| c.set(c.get() + 2_000));
+/// Moves the clock on in frame steps, running timers, change handlers and animations.
+fn tick(ms: u64) {
+    let mut left = ms;
+    loop {
+        let step = left.min(FRAME_MS);
+        CLOCK.with(|c| c.set(c.get() + step));
         slint::platform::update_timers_and_animations();
+        left -= step;
+        if left == 0 {
+            break;
+        }
     }
-    // Fluent's working bar loops every 2 s: stop where it shows, a third of the way in.
-    CLOCK.with(|c| c.set((c.get() / 2_000 + 1) * 2_000 + 1_300));
-    slint::platform::update_timers_and_animations();
+}
+
+/// How long after a screen shows its still is taken: mid-stream for the moving screens, so
+/// the sheet shows the show; settled for the rest.
+fn still_at(screen: SetupScreen) -> u64 {
+    match screen {
+        SetupScreen::Installing | SetupScreen::PuttingBack => 1_100,
+        SetupScreen::Finished | SetupScreen::Uninstalled => 650,
+        _ => 3_000,
+    }
 }
 
 /// The fake data each screen shows.
@@ -113,16 +139,15 @@ fn show(ui: &SetupWindow, screen: SetupScreen) {
     ui.set_licence_text(LICENCE.into());
 }
 
-const LICENCE: &str = "Nookery is free and open source under the MIT licence.\n\n\
-MIT License\n\nCopyright (c) 2026 Matt Kynaston\n\n\
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software \
-and associated documentation files (the \u{201C}Software\u{201D}), to deal in the Software without \
-restriction, subject to the conditions in the full text.\n\n\
-Third-party notices\n\nSlint (GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0), windows-sys \
-(MIT OR Apache-2.0), serde (MIT OR Apache-2.0), and the other crates listed in \
-THIRD-PARTY-NOTICES.txt.";
+const LICENCE: &str = "Nookery \u{00A9} 2026 Matt Kynaston.\n\n\
+Third-party notices\n\n\
+Nookery is built with these open-source parts, each under its own licence:\n\n\
+Slint (GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0), windows-sys (MIT OR Apache-2.0), \
+serde (MIT OR Apache-2.0), and the other crates listed in THIRD-PARTY-NOTICES.txt, with \
+their full texts.";
 
 /// A frame, as packed RGB.
+#[derive(Clone, PartialEq)]
 struct Frame {
     width: usize,
     height: usize,
@@ -141,8 +166,31 @@ fn render(window: &MinimalSoftwareWindow) -> Frame {
     Frame { width, height, rgb }
 }
 
+/// Whether the window wants drawing again `ms` after it was last drawn.
+fn draws_again(window: &MinimalSoftwareWindow, ms: u64) -> bool {
+    // A real draw first: drawing is what records what the frame depends on.
+    render(window);
+    tick(ms);
+    window.draw_if_needed(|_| {})
+}
+
+fn set_scale(window: &MinimalSoftwareWindow, scale: f32) {
+    window.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
+    window.set_size(PhysicalSize::new(
+        (WIDTH * scale) as u32,
+        (HEIGHT * scale) as u32,
+    ));
+}
+
+fn set_dark(ui: &SetupWindow, dark: bool) {
+    ui.global::<Shell>()
+        .set_scheme_override(if dark { 2 } else { 1 });
+}
+
 #[test]
-fn every_setup_screen_fits_its_window_in_every_look_and_scale() {
+fn every_setup_screen_fits_moves_and_settles() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Offscreen {
         window: window.clone(),
@@ -155,54 +203,83 @@ fn every_setup_screen_fits_its_window_in_every_look_and_scale() {
     if let Some(dir) = &shots {
         std::fs::create_dir_all(dir).expect("the shots folder");
     }
+
+    // Motion off: every screen is its final frame at once, and stays so.
+    set_scale(&window, 1.0);
+    set_dark(&ui, true);
+    ui.set_motion(false);
+    for screen in [
+        SetupScreen::Welcome,
+        SetupScreen::Installing,
+        SetupScreen::Finished,
+        SetupScreen::PuttingBack,
+    ] {
+        show(&ui, screen);
+        ui.invoke_replay_intro();
+        tick(1);
+        let first = render(&window);
+        tick(3_000);
+        assert!(
+            first == render(&window),
+            "{screen:?}: with motion off the first frame is the last"
+        );
+    }
+    ui.set_motion(true);
+
+    // Settled, a screen draws nothing; a moving one draws on only while the window is active.
+    for (screen, active, moves) in [
+        (SetupScreen::Welcome, false, false),
+        (SetupScreen::Finished, false, false),
+        (SetupScreen::Installing, true, true),
+        (SetupScreen::Installing, false, false),
+    ] {
+        ui.set_active(active);
+        show(&ui, screen);
+        tick(6_000);
+        assert_eq!(
+            draws_again(&window, 200),
+            moves,
+            "{screen:?}, active {active}: draws again"
+        );
+    }
+    ui.set_active(true);
+
     let mut misfits = Vec::new();
     let mut checked = 0;
-    for (look, letter) in LOOKS {
+    for (look, name) in LOOKS {
         ui.set_look(look);
         // Two rows for the sheet: dark, then light.
         let mut rows: Vec<Vec<Frame>> = Vec::new();
         for dark in [true, false] {
-            ui.global::<Shell>()
-                .set_scheme_override(if dark { 2 } else { 1 });
-            let cards: Vec<ui::LookCard> = present::look_cards(dark)
-                .iter()
-                .map(ui::LookCard::from)
-                .collect();
-            ui.set_cards(ModelRc::new(VecModel::from(cards)));
+            set_dark(&ui, dark);
             let mut row = Vec::new();
             for scale in [1.0_f32, 1.5] {
-                window.dispatch_event(WindowEvent::ScaleFactorChanged {
-                    scale_factor: scale,
-                });
-                window.set_size(PhysicalSize::new(
-                    (WIDTH * scale) as u32,
-                    (HEIGHT * scale) as u32,
-                ));
-                for (screen, name) in SCREENS {
+                set_scale(&window, scale);
+                for (screen, file) in SCREENS {
                     show(&ui, screen);
-                    settle();
-                    assert_eq!(ui.get_dark(), dark, "{letter} {name}: the theme follows");
+                    tick(still_at(screen));
+                    assert_eq!(ui.get_dark(), dark, "{name} {file}: the theme follows");
                     let (w, h) = (ui.get_need_width(), ui.get_need_height());
                     if w > WIDTH || h > HEIGHT {
                         misfits.push(format!(
-                            "{letter} {} {name} at {}%: needs {w}x{h}",
+                            "{name} {} {file} at {}%: needs {w}x{h}",
                             if dark { "dark" } else { "light" },
                             scale * 100.0
                         ));
                     }
                     assert!(
                         !ui.get_page().heading.is_empty(),
-                        "{letter} {name}: every screen has a heading"
+                        "{name} {file}: every screen has a heading"
                     );
                     checked += 1;
                     let Some(dir) = &shots else { continue };
                     let frame = render(&window);
-                    let file = format!(
-                        "{letter}-{}-{}-{name}.png",
-                        if dark { "dark" } else { "light" },
-                        (scale * 100.0) as u32
+                    let theme = if dark { "dark" } else { "light" };
+                    let percent = (scale * 100.0) as u32;
+                    write_png(
+                        &dir.join(format!("{name}-{theme}-{percent}-{file}.png")),
+                        &frame,
                     );
-                    write_png(&dir.join(file), &frame);
                     if scale == 1.0 && SHEET.contains(&screen) {
                         row.push((SHEET.iter().position(|s| *s == screen), frame));
                     }
@@ -213,19 +290,69 @@ fn every_setup_screen_fits_its_window_in_every_look_and_scale() {
         }
         if let Some(dir) = &shots {
             write_png(
-                &dir.join(format!("installer-{letter}.png")),
+                &dir.join(format!("installer-{name}.png")),
                 &contact_sheet(&rows),
             );
+            set_dark(&ui, true);
+            set_scale(&window, 1.5);
+            let cost = film(&ui, &window).1;
+            eprintln!(
+                "{name}: frame cost at 150%, full redraw: {:.1} ms average, {:.1} ms worst",
+                cost.iter().sum::<f64>() / cost.len() as f64,
+                cost.iter().cloned().fold(0.0, f64::max)
+            );
+            set_scale(&window, 1.0);
+            let (frames, _) = film(&ui, &window);
+            // Every tenth frame as a PNG too: GIF viewers differ, and the GIF's 256 colours band.
+            let stills = dir.join(format!("film-{name}"));
+            std::fs::create_dir_all(&stills).expect("the film's folder");
+            for (i, f) in frames.iter().enumerate().step_by(10) {
+                write_png(&stills.join(format!("{i:03}.png")), f);
+            }
+            write_gif(&dir.join(format!("installer-{name}.gif")), &frames);
         }
     }
-    assert_eq!(checked, 3 * 2 * 2 * SCREENS.len());
+    assert_eq!(checked, LOOKS.len() * 2 * 2 * SCREENS.len());
     assert!(misfits.is_empty(), "screens that don't fit: {misfits:#?}");
+}
+
+/// The dark flow, frame by frame: the frames, and each one's render time in ms.
+fn film(ui: &SetupWindow, window: &MinimalSoftwareWindow) -> (Vec<Frame>, Vec<f64>) {
+    let mut frames = Vec::new();
+    let mut cost = Vec::new();
+    for (screen, ms, opens) in FILM {
+        show(ui, screen);
+        if opens {
+            ui.invoke_replay_intro();
+        }
+        for f in 0..ms / FRAME_MS {
+            if screen == SetupScreen::Installing {
+                let p = (f * FRAME_MS) as f32 / 1_700.0;
+                ui.set_progress(p.min(1.0));
+                ui.set_step(
+                    if p < 0.45 {
+                        "Copying Nookery\u{2026}"
+                    } else if p < 0.9 {
+                        "Adding it to Start\u{2026}"
+                    } else {
+                        "Done"
+                    }
+                    .into(),
+                );
+            }
+            tick(FRAME_MS);
+            let start = Instant::now();
+            frames.push(render(window));
+            cost.push(start.elapsed().as_secs_f64() * 1_000.0);
+        }
+    }
+    (frames, cost)
 }
 
 /// The frames in rows, with a gutter round each.
 fn contact_sheet(rows: &[Vec<Frame>]) -> Frame {
     const GUTTER: usize = 32;
-    const BACKDROP: [u8; 3] = [0x5A, 0x60, 0x6B];
+    const BACKDROP: [u8; 3] = [0x3A, 0x3F, 0x4A];
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     let (fw, fh) = (rows[0][0].width, rows[0][0].height);
     let width = GUTTER + cols * (fw + GUTTER);
@@ -242,6 +369,64 @@ fn contact_sheet(rows: &[Vec<Frame>]) -> Frame {
         }
     }
     Frame { width, height, rgb }
+}
+
+// ---- the films: each frame stores only the box that changed --------------------------------------
+
+fn changed_box(a: &Frame, b: &Frame) -> Option<(usize, usize, usize, usize)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    for y in 0..a.height {
+        let row = y * a.width * 3;
+        for x in 0..a.width {
+            let i = row + x * 3;
+            if a.rgb[i..i + 3] != b.rgb[i..i + 3] {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    (x0 != usize::MAX).then(|| (x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+}
+
+fn write_gif(path: &Path, frames: &[Frame]) {
+    let (w, h) = (frames[0].width, frames[0].height);
+    let file = std::fs::File::create(path).expect("the GIF file");
+    let mut gif = gif::Encoder::new(file, w as u16, h as u16, &[]).expect("a GIF encoder");
+    gif.set_repeat(gif::Repeat::Infinite).expect("it loops");
+    let delay = (FRAME_MS / 10) as u16;
+    let mut pending: Option<gif::Frame> = None;
+    for (i, f) in frames.iter().enumerate() {
+        let changed = if i == 0 {
+            Some((0, 0, w, h))
+        } else {
+            changed_box(&frames[i - 1], f)
+        };
+        let Some((x, y, bw, bh)) = changed else {
+            if let Some(p) = pending.as_mut() {
+                p.delay += delay;
+            }
+            continue;
+        };
+        if let Some(p) = pending.take() {
+            gif.write_frame(&p).expect("a GIF frame");
+        }
+        let mut part = Vec::with_capacity(bw * bh * 3);
+        for row in y..y + bh {
+            let at = (row * w + x) * 3;
+            part.extend_from_slice(&f.rgb[at..at + bw * 3]);
+        }
+        let mut frame = gif::Frame::from_rgb_speed(bw as u16, bh as u16, &part, 10);
+        frame.left = x as u16;
+        frame.top = y as u16;
+        frame.delay = delay;
+        frame.dispose = gif::DisposalMethod::Keep;
+        pending = Some(frame);
+    }
+    if let Some(p) = pending {
+        gif.write_frame(&p).expect("the last GIF frame");
+    }
 }
 
 // ---- a small PNG writer: fixed-Huffman deflate with run matches ---------------------------------
