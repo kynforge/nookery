@@ -20,15 +20,20 @@ pub fn is_sandbox() -> bool {
     sandbox().is_some()
 }
 
-/// `%LOCALAPPDATA%\Nookery`, or `<sandbox>\data`.
-pub fn data_dir() -> PathBuf {
+/// Not `%LOCALAPPDATA%\Nookery`: Velopack installs the app there, and uninstalling deletes
+/// that folder, which would take the record of what's still hidden with it.
+const DATA_FOLDER: &str = "Nookery Data";
+
+/// `%LOCALAPPDATA%\Nookery Data`, or `<sandbox>\data`. With no `LOCALAPPDATA` there's no data
+/// folder: a stand-in would look like an empty journal, and a release would show nothing.
+pub fn data_dir() -> io::Result<PathBuf> {
     if let Some(root) = sandbox() {
-        return root.join("data");
+        return Ok(root.join("data"));
     }
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    local.join(nookery_core::APP_NAME)
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(|local| PathBuf::from(local).join(DATA_FOLDER))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA isn't set"))
 }
 
 /// The real desktop folders, or `<sandbox>\user` and `<sandbox>\shared`.

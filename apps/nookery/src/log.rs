@@ -14,9 +14,9 @@ static GATE: Mutex<()> = Mutex::new(());
 pub fn line(message: &str) {
     // One writer at a time, so lines don't interleave and only one thread starts a new file.
     let _held = GATE.lock().unwrap_or_else(|e| e.into_inner());
-    let folder = places::data_dir().join("logs");
-    let path = folder.join("nookery.log");
     let _ = (|| -> std::io::Result<()> {
+        let folder = places::data_dir()?.join("logs");
+        let path = folder.join("nookery.log");
         fs::create_dir_all(&folder)?;
         if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
             fs::rename(&path, folder.join("nookery.log.1"))?;

@@ -348,3 +348,42 @@ fn releasing_an_item_no_nook_holds_still_shows_it() {
     assert!(!hidden(&a));
     assert!(!journal_has(&engine, &a));
 }
+
+/// Not in 0.1.4's tests: releasing everything starts by catching up, which never hides
+/// anything, so an uninstaller stopped part-way can't leave an item hidden that wasn't.
+#[test]
+fn catching_up_before_a_release_hides_nothing() {
+    let h = Harness::new();
+    let a = h.new_file("a.txt", None);
+    let mut engine = h.engine(
+        Some(Layout {
+            nooks: vec![nook("n", None, &[&a])],
+            ..Layout::default()
+        }),
+        None,
+    );
+
+    engine.catch_up();
+
+    assert!(!hidden(&a));
+    assert!(!journal_has(&engine, &a));
+    assert!(engine.release_everything());
+    assert!(!hidden(&a));
+}
+
+/// Not in 0.1.4's tests: a record Nookery has to keep means that item may still be hidden,
+/// so the release isn't reported as complete.
+#[test]
+fn a_kept_record_means_not_everything_is_back() {
+    let h = Harness::new();
+    let a = h.new_file("a.txt", None);
+    h.sb.set_attributes(&a, HIDDEN);
+    h.deny(&a);
+    let mut engine = h.engine(None, Some(HiddenJournal::empty().with(&a, "n", None)));
+
+    assert!(!engine.release_everything());
+
+    assert!(hidden(&a));
+    assert!(journal_has(&engine, &a));
+    h.sb.allow_write_attributes(&a);
+}

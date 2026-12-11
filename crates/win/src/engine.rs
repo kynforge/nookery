@@ -145,6 +145,16 @@ impl DesktopEngine {
     /// identity (renamed or moved while Nookery wasn't running, or the Desktop folder itself
     /// moved). Then what's in nooks is hidden and what isn't is shown.
     pub fn start(&mut self) {
+        self.catch_up();
+        self.sync_claims(false);
+        self.save_layout();
+    }
+
+    /// The first half of `start`: follows what was renamed or moved while Nookery wasn't
+    /// running, and fills in missing identities, but hides and shows nothing. Releasing
+    /// everything starts with this alone, so it never hides an item just before showing it
+    /// (an uninstaller stopped in between would leave it hidden).
+    pub fn catch_up(&mut self) {
         let missing = self.missing_items();
         if !missing.is_empty() {
             self.follow_missing(&missing, false);
@@ -168,9 +178,6 @@ impl DesktopEngine {
             let journal = self.journal.clone();
             self.try_save_journal(&journal);
         }
-
-        self.sync_claims(false);
-        self.save_layout();
     }
 
     /// Looks at everything again, as at startup: finds items renamed or moved without the
@@ -250,13 +257,21 @@ impl DesktopEngine {
             .collect();
         // Often allowed without admin rights.
         let need_admin = hider::set_hidden(&shared, false).need_admin;
+        // The admin helper only changes items directly on a desktop (see `sync_claims`).
+        let as_admin: Vec<String> = need_admin
+            .iter()
+            .filter(|p| self.folders.is_on_desktop(p))
+            .cloned()
+            .collect();
 
         // Everything else comes back now. Always applied, even when the layout is unchanged,
         // so items only the journal knows of are shown too.
         let next = only_holding(&self.layout, &need_admin);
         self.set_layout(next, false);
         if !need_admin.is_empty() {
-            (self.deps.run_admin)(&[], &need_admin);
+            if !as_admin.is_empty() {
+                (self.deps.run_admin)(&[], &as_admin);
+            }
             let still: Vec<String> = need_admin
                 .iter()
                 .filter(|p| hider::is_hidden(p))
@@ -265,7 +280,9 @@ impl DesktopEngine {
             let next = only_holding(&self.layout, &still);
             self.set_layout(next, false);
         }
-        self.layout.nooks.is_empty() && self.stuck_count() == 0
+        // Every record gone means every item is showing. One kept (its drive couldn't be
+        // reached, or it wouldn't show) may still be hidden, so that isn't everything.
+        self.layout.nooks.is_empty() && self.journal.entries.is_empty()
     }
 
     /// Shows Nookery's own items before they're recycled or moved into a folder, so they

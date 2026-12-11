@@ -68,7 +68,7 @@ enum Released {
 }
 
 fn release(deadline: Option<Instant>) -> std::io::Result<Released> {
-    let data = places::data_dir();
+    let data = places::data_dir()?;
     let folders = places::desktop_folders()?;
     let layout_path = data.join("layout.json");
     let journal_path = data.join("hidden.json");
@@ -96,8 +96,9 @@ fn release(deadline: Option<Instant>) -> std::io::Result<Released> {
             on_event: Box::new(|_| {}),
         },
     );
-    // Finds anything renamed or moved since, so it can be shown wherever it is now.
-    engine.start();
+    // Finds anything renamed or moved since, so it can be shown wherever it is now. Not
+    // `start`, which would hide what's in nooks first.
+    engine.catch_up();
     let everything = engine.release_everything();
     Ok(if reset.get() {
         Released::JournalReset

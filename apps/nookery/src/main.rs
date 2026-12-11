@@ -16,10 +16,29 @@ use velopack::VelopackApp;
 const UNINSTALL_DEADLINE: Duration = Duration::from_secs(25);
 
 fn main() -> ExitCode {
-    // Must run first: when the installer starts Nookery to install, update or uninstall it,
-    // Velopack handles that here and exits. Uninstalling puts everything back on the desktop,
-    // so no file is left hidden by an app that's gone. Updates are applied only when Nookery
-    // asks, never on a start like the admin helper or --release-all.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Run as administrator to hide or show shared desktop shortcuts: just that, with no UI,
+    // then exit. Handled before Velopack, which never starts Nookery with this argument, so
+    // the elevated run does nothing else. It writes nothing of its own, not even a log line:
+    // the user can write to the log folder, and could point it somewhere else. Its exit code
+    // is all it reports, and the unelevated caller logs that.
+    //
+    // An elevated start is given a fresh environment, not the caller's, so it doesn't see
+    // NOOKERY_SANDBOX: in a sandbox it works on the real folders' rules and refuses the
+    // sandbox's paths. Sandbox tests of shared items stop at the admin prompt.
+    if args.first().map(String::as_str) == Some(nookery_win::elevated::VERB) {
+        let code = match places::admin_folders() {
+            Ok(folders) => nookery_win::elevated::handle(&args, &folders),
+            Err(_) => 1,
+        };
+        return exit_code(code);
+    }
+
+    // When the installer starts Nookery to install, update or uninstall it, Velopack handles
+    // that here and exits. Uninstalling puts everything back on the desktop, so no file is
+    // left hidden by an app that's gone. Updates are applied only when Nookery asks, never on
+    // a start like --release-all.
     VelopackApp::build()
         .set_auto_apply_on_startup(false)
         .on_before_uninstall_fast_callback(|_version| {
@@ -27,19 +46,13 @@ fn main() -> ExitCode {
         })
         .run();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
-        // Run as administrator to hide or show shared desktop shortcuts: just that, with no
-        // UI, then exit.
-        // It runs elevated, so it writes nothing of its own, not even a log line: the user can
-        // write to the log folder, and could point it somewhere else. Its exit code is all
-        // it reports, and the unelevated caller logs that.
-        Some(nookery_win::elevated::VERB) => match places::admin_folders() {
-            Ok(folders) => nookery_win::elevated::handle(&args, &folders),
-            Err(_) => 1,
-        },
         Some("--release-all") => release_all::run(None),
         _ => 0,
     };
+    exit_code(code)
+}
+
+fn exit_code(code: i32) -> ExitCode {
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

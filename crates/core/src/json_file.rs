@@ -75,7 +75,9 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 
 fn write_new(temp: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(temp)?;
-    file.write_all(bytes)
+    file.write_all(bytes)?;
+    // On disk before the rename, so a power cut can't leave the new name on an empty file.
+    file.sync_all()
 }
 
 fn move_into_place(temp: &Path, path: &Path) -> io::Result<()> {
