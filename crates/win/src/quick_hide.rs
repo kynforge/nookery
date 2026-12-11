@@ -34,12 +34,15 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetDoubleClickTime, VK_LBUTTON, VK_RBUTTON,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW,
     GetSystemMetrics, HC_ACTION, HHOOK, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_LBUTTONDOWN, WM_QUIT, WM_USER, WindowFromPoint,
+    PostThreadMessageW, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SM_SWAPBUTTON, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_LBUTTONDOWN, WM_QUIT,
+    WM_USER, WindowFromPoint,
 };
 
 /// To the watcher's thread: a double-click completed at (`wParam`, `lParam`).
@@ -50,6 +53,10 @@ const WM_SPOT: u32 = WM_APP + 2;
 /// To the watcher's thread: put the mouse hook in now (tests).
 const WM_ARM: u32 = WM_APP + 3;
 
+/// An empty-spot answer that comes back later than this after the double-click is ignored:
+/// hiding the desktop well after the click would surprise.
+pub const SPOT_STALE_MS: u32 = 1000;
+
 /// How far up the accessibility tree the empty-spot test looks for the icon list.
 const MAX_DEPTH: usize = 16;
 
@@ -57,6 +64,12 @@ const MAX_DEPTH: usize = 16;
 /// has run.
 pub fn should_arm(foreground_class: &str) -> bool {
     matches!(foreground_class, "Progman" | "WorkerW")
+}
+
+/// Whether an empty-spot answer asked for at tick `asked_at` still counts at tick `now`. Tick
+/// counts wrap, so the gap is taken with wrapping arithmetic.
+pub fn answer_is_fresh(asked_at: u32, now: u32) -> bool {
+    now.wrapping_sub(asked_at) <= SPOT_STALE_MS
 }
 
 /// The tracker with Windows' own rules: the double-click time, and half the double-click
@@ -169,7 +182,8 @@ struct Watch {
 
 impl Watch {
     /// Puts the mouse hook in. With `seed`, the pointer is where the click that focused the
-    /// desktop was: it counts as the first half of a double-click.
+    /// desktop was: it counts as the first half of a double-click. (Only for a click: the
+    /// desktop also takes the focus from Win+D or a closed window, with no click at all.)
     fn arm(&mut self, seed: bool) {
         if !self.hook.is_null() {
             return;
@@ -268,6 +282,12 @@ fn run(ready: &mpsc::Sender<io::Result<u32>>, watch: Watch) {
 
     // Spot checks still running when the watcher stops answer no one.
     let alive = Arc::new(AtomicBool::new(true));
+    // One spot check at a time: double-clicks while one runs are dropped.
+    let busy = Arc::new(AtomicBool::new(false));
+    // The last check asked for: its number and when. Only its answer counts, and only while
+    // it is fresh.
+    let mut asked: u32 = 0;
+    let mut pending: Option<(u32, u32)> = None;
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
         match msg.message {
             WM_DOUBLE => {
@@ -275,7 +295,14 @@ fn run(ready: &mpsc::Sender<io::Result<u32>>, watch: Watch) {
                     x: msg.wParam as u32 as i32,
                     y: msg.lParam as i32,
                 };
-                if let Err(e) = check_spot(me, alive.clone(), pt) {
+                if busy.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                asked = asked.wrapping_add(1) & SEQ_MASK;
+                pending = Some((asked, unsafe { GetTickCount() }));
+                if let Err(e) = check_spot(me, alive.clone(), busy.clone(), asked, pt) {
+                    busy.store(false, Ordering::SeqCst);
+                    pending = None;
                     with_watch(|w| {
                         (w.log)(
                             "Couldn't check a double-click on the desktop.",
@@ -284,14 +311,24 @@ fn run(ready: &mpsc::Sender<io::Result<u32>>, watch: Watch) {
                     });
                 }
             }
-            WM_SPOT => with_watch(|w| match msg.wParam {
-                1 => (w.on_double_click)(),
-                2 => (w.log)(
-                    "Couldn't tell what was under the pointer.",
-                    Some(msg.lParam as u32),
-                ),
-                _ => {}
-            }),
+            WM_SPOT => {
+                let seq = (msg.wParam >> 2) as u32;
+                let Some((_, asked_at)) = pending.filter(|&(s, _)| s == seq) else {
+                    continue; // an answer to an older check
+                };
+                pending = None;
+                if !answer_is_fresh(asked_at, unsafe { GetTickCount() }) {
+                    continue;
+                }
+                with_watch(|w| match msg.wParam & 3 {
+                    1 => (w.on_double_click)(),
+                    2 => (w.log)(
+                        "Couldn't tell what was under the pointer.",
+                        Some(msg.lParam as u32),
+                    ),
+                    _ => {}
+                });
+            }
             WM_ARM => with_watch(|w| w.arm(false)),
             _ => unsafe {
                 DispatchMessageW(&msg);
@@ -320,7 +357,7 @@ unsafe extern "system" fn on_foreground(
     let desktop = !hwnd.is_null() && should_arm(&desktop_layer::class_of(hwnd));
     with_watch(|w| {
         if desktop {
-            w.arm(true);
+            w.arm(primary_button_down());
         } else {
             w.disarm();
         }
@@ -353,9 +390,31 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// Asks whether `pt` is an empty spot on a thread of its own, which posts the answer to the
-/// watcher's thread (`watcher`) unless it has stopped meanwhile.
-fn check_spot(watcher: u32, alive: Arc<AtomicBool>, pt: POINT) -> io::Result<()> {
+/// Check numbers fit in `WM_SPOT`'s wParam above its two answer bits.
+const SEQ_MASK: u32 = 0x3FFF_FFFF;
+
+/// True while the primary mouse button is down (the left one, unless they are swapped): the
+/// desktop took the focus from a click.
+fn primary_button_down() -> bool {
+    let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    };
+    let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+    state < 0
+}
+
+/// Asks whether `pt` is an empty spot on a thread of its own, which clears `busy` and posts
+/// the answer (numbered `seq`) to the watcher's thread (`watcher`) unless it has stopped
+/// meanwhile.
+fn check_spot(
+    watcher: u32,
+    alive: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
+    seq: u32,
+    pt: POINT,
+) -> io::Result<()> {
     std::thread::Builder::new()
         .name("quick-hide spot".to_owned())
         .spawn(move || {
@@ -364,8 +423,10 @@ fn check_spot(watcher: u32, alive: Arc<AtomicBool>, pt: POINT) -> io::Result<()>
                 Ok(false) => (0, 0),
                 Err(code) => (2, code),
             };
+            busy.store(false, Ordering::SeqCst);
             if alive.load(Ordering::SeqCst) {
-                unsafe { PostThreadMessageW(watcher, WM_SPOT, answer, error as LPARAM) };
+                let wparam = answer | (seq as WPARAM) << 2;
+                unsafe { PostThreadMessageW(watcher, WM_SPOT, wparam, error as LPARAM) };
             }
         })
         .map(drop)
@@ -451,5 +512,24 @@ impl Var {
 impl Drop for Var {
     fn drop(&mut self) {
         let _ = unsafe { VariantClear(&mut self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SPOT_STALE_MS, answer_is_fresh};
+
+    #[test]
+    fn an_answer_counts_only_within_a_second_of_the_double_click() {
+        assert!(answer_is_fresh(5_000, 5_000));
+        assert!(answer_is_fresh(5_000, 5_000 + SPOT_STALE_MS));
+        assert!(!answer_is_fresh(5_000, 5_001 + SPOT_STALE_MS));
+        assert!(!answer_is_fresh(5_000, 60_000));
+    }
+
+    #[test]
+    fn freshness_survives_the_tick_count_wrapping() {
+        assert!(answer_is_fresh(u32::MAX - 100, 200));
+        assert!(!answer_is_fresh(u32::MAX - 100, 2_000));
     }
 }

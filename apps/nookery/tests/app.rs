@@ -39,6 +39,13 @@ fn sandbox() -> TempDir {
     for d in ["user", "shared", "folder"] {
         fs::create_dir(sb.path().join(d)).unwrap();
     }
+    // Quick-hide off, so no test watches the real desktop unless it tests quick-hide.
+    fs::create_dir(sb.path().join("data")).unwrap();
+    fs::write(
+        sb.path().join("data").join("settings.json"),
+        r#"{"QuickHide": false}"#,
+    )
+    .unwrap();
     sb
 }
 
@@ -1534,6 +1541,13 @@ fn set(hwnd: HWND, setting: usize, on: bool) {
     );
 }
 
+/// A sandbox with quick-hide on, as a new install has it.
+fn sandbox_with_quick_hide() -> TempDir {
+    let sb = sandbox();
+    fs::write(data(&sb, "settings.json"), r#"{"QuickHide": true}"#).unwrap();
+    sb
+}
+
 fn saved_settings(sb: &TempDir) -> Option<Settings> {
     json_file::load(
         &data(sb, "settings.json"),
@@ -1546,11 +1560,11 @@ fn saved_settings(sb: &TempDir) -> Option<Settings> {
 #[test]
 fn turning_quick_hide_off_stops_its_watcher_and_saves_and_on_starts_it_again() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let sb = sandbox();
+    let sb = sandbox_with_quick_hide();
     let files = two_nooks(&sb);
     let mut app = App::start(&sb);
     let hwnd = app_window(&app);
-    assert_eq!(state(hwnd) & WATCHING, WATCHING, "on by default");
+    assert_eq!(state(hwnd) & WATCHING, WATCHING, "on");
 
     set(hwnd, SETTING_QUICK_HIDE, false);
 
@@ -1567,7 +1581,7 @@ fn turning_quick_hide_off_stops_its_watcher_and_saves_and_on_starts_it_again() {
 #[test]
 fn a_double_click_toggles_the_nooks_only_while_quick_hide_is_on() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let sb = sandbox();
+    let sb = sandbox_with_quick_hide();
     let files = two_nooks(&sb);
     let mut app = App::start(&sb);
     let hwnd = app_window(&app);

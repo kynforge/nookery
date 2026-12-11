@@ -86,7 +86,9 @@ const WM_ICONS: u32 = WM_APP + 2;
 const WM_TRAY: u32 = WM_APP + 3;
 /// The shell helper has open or shell answers (menus, verbs).
 const WM_SHELL: u32 = WM_APP + 4;
-/// Posted by quick-hide's thread: a double-click on an empty spot of the desktop.
+/// Posted by quick-hide's thread: a double-click on an empty spot of the desktop (wParam 0),
+/// or log lines waiting (wParam 1), which are written here so that thread never waits on
+/// the log file.
 const WM_QUICK_HIDE: u32 = WM_APP + 5;
 
 /// `ERROR_CANCELLED`: the user said no (at the admin prompt, say). Not a failure.
@@ -485,6 +487,9 @@ enum Waiting {
     },
 }
 
+/// A log line from another thread: a message and maybe an error code.
+type LogLine = (String, Option<u32>);
+
 /// A notice a nook shows, waiting for its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asking {
@@ -528,6 +533,8 @@ pub struct App {
     keep_tidy: Rc<Cell<bool>>,
     /// Quick-hide's watcher: runs while the setting is on.
     quick_hide: Option<QuickHide>,
+    /// Log lines from quick-hide's thread, written on this one.
+    quick_hide_log: (mpsc::Sender<LogLine>, mpsc::Receiver<LogLine>),
     windows: HashMap<String, Shown>,
     desktop_watcher: Option<DesktopWatcher>,
     changes: mpsc::Receiver<DesktopChange>,
@@ -660,6 +667,7 @@ impl App {
                 settings_path,
                 keep_tidy,
                 quick_hide: None,
+                quick_hide_log: mpsc::channel(),
                 windows: HashMap::new(),
                 desktop_watcher: None,
                 changes,
@@ -810,6 +818,9 @@ impl App {
         if inbox(|i| &i.settings) {
             self.on_settings_changed();
         }
+        while let Ok((message, code)) = self.quick_hide_log.1.try_recv() {
+            log::report(&message, code);
+        }
         if inbox(|i| &i.double_click) {
             self.on_double_click();
         }
@@ -908,12 +919,17 @@ impl App {
             return;
         }
         let wake = self.hwnd as usize;
+        let lines = self.quick_hide_log.0.clone();
+        // SAFETY (both): posting to a window that has gone fails harmlessly.
         match QuickHide::start(
-            // SAFETY: posting to a window that has gone fails harmlessly.
             move || unsafe {
                 PostMessageW(wake as HWND, WM_QUICK_HIDE, 0, 0);
             },
-            log::report,
+            move |message, code| {
+                if lines.send((message.to_owned(), code)).is_ok() {
+                    unsafe { PostMessageW(wake as HWND, WM_QUICK_HIDE, 1, 0) };
+                }
+            },
         ) {
             Ok(watcher) => {
                 self.quick_hide = Some(watcher);
@@ -2067,7 +2083,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             pump(hwnd);
         }
         WM_QUICK_HIDE => {
-            flag(|i| &i.double_click);
+            if wparam == 0 {
+                flag(|i| &i.double_click);
+            }
             pump(hwnd);
         }
         WM_TIMER => {
