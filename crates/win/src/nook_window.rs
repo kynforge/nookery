@@ -21,7 +21,13 @@
 //!
 //! Animations play from [`run_message_loop`], paced by the compositor clock (see `frames`);
 //! no timer runs while nothing animates. The peek timer is armed only while
-//! [`Peek::deadline`] is set, the tooltip timer only while the pointer rests on an item.
+//! [`Peek::deadline`] is set, the tooltip and hover timers only while the pointer rests on an
+//! item.
+//!
+//! A right-click on an item (or the menu key) asks the host for the item menu
+//! ([`NookHost::item_menu`]), which returns at once; the window counts the menu as open, so a
+//! peek stays open and no hover warm-up fires, until the host calls
+//! [`NookWindow::menu_closed`].
 
 mod frames;
 mod tip;
@@ -66,16 +72,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_CONTEXTMENU, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING,
     WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZING, WM_TIMER, WM_USER,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT,
-    WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZING, WM_SYSKEYDOWN, WM_TIMER,
+    WM_USER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+    WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 use windows_sys::core::w;
 
 /// The app's side of a nook window. Called on the UI thread. `commit`, `toggle_rolled_up`,
-/// `open`, `hide_shared_now` and `nook_menu` run with the window free, so they may call back
-/// into it; `others`, `work_area` and `icon` run while it is busy and must not.
+/// `open`, `hide_shared_now`, `nook_menu`, `item_menu` and `hover_item` run with the window
+/// free, so they may call back into it; `others`, `work_area` and `icon` run while it is busy
+/// and must not.
 pub trait NookHost {
     /// The other visible nooks, in layout units.
     fn others(&self, id: &str) -> Vec<Rect>;
@@ -88,6 +95,14 @@ pub trait NookHost {
     fn hide_shared_now(&mut self);
     /// A right-click on the title, the banner or empty space, at a screen point.
     fn nook_menu(&mut self, id: &str, at_px: POINT);
+    /// A right-click on an item, or the menu key: the menu for `paths` (the item clicked, or
+    /// the focused one, first; then the rest of the selection in the nook's order) at a screen
+    /// point. `extended` (Shift) asks for Explorer's extended verbs. Returns at once; the app
+    /// calls [`NookWindow::menu_closed`] when the menu is over.
+    fn item_menu(&mut self, id: &str, paths: &[String], at_px: POINT, extended: bool);
+    /// The pointer rested on an item ([`HOVER_MS`]), once per resting spot, never while a menu
+    /// is open: time to warm up its menu.
+    fn hover_item(&mut self, id: &str, path: &str);
     /// An icon from the cache, requesting it if missing (call [`NookWindow::redraw`] when it
     /// arrives).
     fn icon(&self, path: &str, px: u32) -> Option<Arc<IconPixels>>;
@@ -103,12 +118,20 @@ pub const TIP_TIMER: usize = 2;
 /// icons a busy draw left out. Armed only while there is such work.
 pub const RETRY_TIMER: usize = 3;
 const RETRY_MS: u32 = 50;
+/// The hover timer's id: armed only while the pointer rests on an item.
+pub const HOVER_TIMER: usize = 4;
+/// How long the pointer rests on an item before [`NookHost::hover_item`]: well under the
+/// 575 ms a cold menu takes, which the warm-up saves.
+pub const HOVER_MS: u32 = 300;
 /// Runs effects that waited for the host to be free.
 const WM_NOOK_FLUSH: u32 = WM_USER + 1;
 /// Redraws after a draw that couldn't ask the host for icons.
 const WM_NOOK_REDRAW: u32 = WM_USER + 2;
 /// Applies a `WM_DPICHANGED` that arrived while the window was busy.
 const WM_NOOK_DPI: u32 = WM_USER + 3;
+
+/// A mouse message's wParam flag: Shift was down.
+const MK_SHIFT: WPARAM = 0x0004;
 
 const CLASS: windows_sys::core::PCWSTR = w!("Nookery.Nook");
 /// WPF's `ScrollViewer` scrolls a line of 16 DIPs, `WheelScrollLines` lines a notch.
@@ -213,6 +236,9 @@ pub struct Probe {
     pub peeking: bool,
     pub peek_timer: bool,
     pub tip_timer: bool,
+    pub hover_timer: bool,
+    /// An item menu (or the nook's) counts as open.
+    pub menu_open: bool,
     pub scroll: f64,
     pub selected: Vec<usize>,
     pub draws: u64,
@@ -376,6 +402,10 @@ impl NookWindow {
             tip_timer: false,
             tip_target: None,
             tip: tip::Tip::default(),
+            hover_timer: false,
+            hover_target: None,
+            hover_fired: false,
+            menu_open: false,
             pending: VecDeque::new(),
             flush_posted: false,
             redraw_posted: false,
@@ -505,6 +535,8 @@ impl NookWindow {
             peeking: s.peek.peeking(),
             peek_timer: s.peek_timer,
             tip_timer: s.tip_timer,
+            hover_timer: s.hover_timer,
+            menu_open: s.menu_open,
             scroll: s.view.scroll(),
             selected: (0..s.view.items().len())
                 .filter(|&i| s.view.is_selected(i))
@@ -514,6 +546,18 @@ impl NookWindow {
             icons_shown: s.pixels.len(),
             pending: s.pending.len(),
         }
+    }
+
+    /// The item menu asked for with [`NookHost::item_menu`] is over (its reply arrived, or the
+    /// helper failed): a peek may close again and hovering warms up menus again.
+    pub fn menu_closed(&mut self) {
+        self.with(|s| {
+            s.menu_open = false;
+            s.peek.menu_closed(Instant::now());
+            s.arm_peek();
+            // The menu's loop may have taken the leave message.
+            s.maybe_left();
+        });
     }
 
     /// Makes the window see the pointer at `p` (screen pixels) instead of where it is.
@@ -588,6 +632,12 @@ enum Effect {
     Open(Vec<String>),
     HideShared,
     Menu(POINT),
+    ItemMenu {
+        paths: Vec<String>,
+        at: POINT,
+        extended: bool,
+    },
+    Hover(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -668,6 +718,13 @@ struct State {
     tip_timer: bool,
     tip_target: Option<TipTarget>,
     tip: tip::Tip,
+    hover_timer: bool,
+    /// The item the pointer rests on, for the hover warm-up.
+    hover_target: Option<usize>,
+    /// The warm-up for `hover_target` has been asked for.
+    hover_fired: bool,
+    /// A menu (the item menu or the nook's) is open.
+    menu_open: bool,
     /// Effects waiting for the host to be free.
     pending: VecDeque<Effect>,
     flush_posted: bool,
@@ -1062,6 +1119,87 @@ impl State {
         );
     }
 
+    /// The pointer is on item `target` (or none): the hover timer restarts while it rests on an
+    /// item whose warm-up hasn't been asked for, and stops otherwise.
+    fn set_hover_target(&mut self, target: Option<usize>) {
+        if target != self.hover_target {
+            self.hover_target = target;
+            self.hover_fired = false;
+        }
+        if self.hover_target.is_some() && !self.hover_fired && !self.menu_open {
+            // Setting it again restarts the wait: the pointer must rest.
+            unsafe { SetTimer(self.hwnd, HOVER_TIMER, HOVER_MS, None) };
+            self.hover_timer = true;
+        } else {
+            self.stop_hover_timer();
+        }
+    }
+
+    fn stop_hover_timer(&mut self) {
+        if self.hover_timer {
+            unsafe { KillTimer(self.hwnd, HOVER_TIMER) };
+            self.hover_timer = false;
+        }
+    }
+
+    fn on_hover_timer(&mut self) -> Option<Effect> {
+        unsafe { KillTimer(self.hwnd, HOVER_TIMER) };
+        self.hover_timer = false;
+        if self.menu_open || self.hover_fired {
+            return None;
+        }
+        let path = self.view.items().get(self.hover_target?)?.info.path.clone();
+        self.hover_fired = true;
+        Some(Effect::Hover(path))
+    }
+
+    /// A menu opens: a peek stays open and no warm-up fires until it closes.
+    fn menu_opened(&mut self) {
+        self.menu_open = true;
+        self.peek.menu_opened();
+        self.stop_hover_timer();
+    }
+
+    /// The item menu for the selection, with item `first` first, at a screen point.
+    fn item_menu(&mut self, first: usize, at: POINT, extended: bool) -> Option<Handled> {
+        let first_path = self.view.items().get(first)?.info.path.clone();
+        let mut paths = vec![first_path.clone()];
+        paths.extend(
+            self.view
+                .selected_paths()
+                .into_iter()
+                .filter(|p| *p != first_path),
+        );
+        self.menu_opened();
+        Handled::effect(
+            0,
+            Effect::ItemMenu {
+                paths,
+                at,
+                extended,
+            },
+        )
+    }
+
+    /// The menu key: the menu at the centre of the focused item if it is selected, else of the
+    /// first selected one.
+    fn item_menu_from_keyboard(&mut self) -> Option<Handled> {
+        let i = self
+            .view
+            .focused()
+            .filter(|&f| self.view.is_selected(f))
+            .or_else(|| (0..self.view.items().len()).find(|&i| self.view.is_selected(i)))?;
+        self.view.scroll_into_view(i);
+        self.paint();
+        let r = self.view.item_rect(i);
+        let s = self.s();
+        let at = self.client_to_screen(
+            ((r.x + r.width / 2.0) * s).round() as i32,
+            ((r.y + r.height / 2.0) * s).round() as i32,
+        );
+        self.item_menu(i, at, false)
+    }
+
     // ---- the pointer ---------------------------------------------------------------------------
 
     fn track(&mut self, nonclient: bool) {
@@ -1095,12 +1233,17 @@ impl State {
         if self.view.hover_at(x, y) {
             self.paint();
         }
-        let target = match self.view.hit(x, y) {
+        let hit = self.view.hit(x, y);
+        let target = match hit {
             Hit::Item(i) => Some(TipTarget::Item(i)),
             Hit::Chevron => Some(TipTarget::Chevron),
             _ => None,
         };
         self.set_tip_target(target);
+        self.set_hover_target(match hit {
+            Hit::Item(i) => Some(i),
+            _ => None,
+        });
     }
 
     /// A leave message: the pointer may only have crossed between the title and the list.
@@ -1112,6 +1255,7 @@ impl State {
         self.peek.leave(Instant::now());
         self.arm_peek();
         self.set_tip_target(None);
+        self.set_hover_target(None);
         if self.view.pointer_left() {
             self.paint();
         }
@@ -1139,7 +1283,7 @@ impl State {
                 Handled::effect(0, Effect::Toggle)
             }
             WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM => {
-                self.peek.menu_opened();
+                self.menu_opened();
                 Handled::effect(0, Effect::Menu(point_of(lparam)))
             }
             WM_CONTEXTMENU => Handled::with(0), // no system menu
@@ -1190,12 +1334,19 @@ impl State {
             }
             WM_RBUTTONUP => {
                 let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
+                let at = self.client_to_screen(x_of(lparam), y_of(lparam));
                 match self.view.hit(x, y) {
-                    // Items get Explorer's menu in a later plan.
+                    // 0.1.4's `OnListRightClick`: the item joins the selection, or becomes it.
+                    Hit::Item(i) if self.view.notice().is_none() => {
+                        self.view.context_select(i);
+                        self.set_tip_target(None);
+                        self.paint();
+                        let extended = wparam & MK_SHIFT != 0;
+                        self.item_menu(i, at, extended).or_else(|| Handled::with(0))
+                    }
                     Hit::Item(_) | Hit::Edge(_) | Hit::None => Handled::with(0),
                     _ => {
-                        self.peek.menu_opened();
-                        let at = self.client_to_screen(x_of(lparam), y_of(lparam));
+                        self.menu_opened();
                         Handled::effect(0, Effect::Menu(at))
                     }
                 }
@@ -1213,27 +1364,35 @@ impl State {
                 self.view.scroll_by(-delta / 120.0 * per_notch);
                 if self.view.scroll() != before {
                     self.set_tip_target(None);
+                    self.set_hover_target(None);
                     self.paint();
                 }
                 Handled::with(0)
             }
-            WM_KEYDOWN => {
-                let key = key_of(wparam)?;
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
                 let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
+                // F10 comes as a system key; Shift+F10 is the menu key's other way.
+                let key = match (msg, wparam as u32) {
+                    (WM_SYSKEYDOWN, 0x79) if shift => Key::Menu,
+                    (WM_SYSKEYDOWN, _) => return None,
+                    _ => key_of(wparam)?,
+                };
                 let action = self.view.key(key, ctrl, shift);
                 self.keyboard = true;
                 self.set_tip_target(None);
                 self.paint();
                 match action {
                     Some(Action::Open(paths)) => Handled::effect(0, Effect::Open(paths)),
-                    // Nothing else in a nook takes the focus yet; rename, delete, the item
-                    // menu and notices are wired up in later tasks.
+                    Some(Action::ItemMenu(_)) => {
+                        self.item_menu_from_keyboard().or_else(|| Handled::with(0))
+                    }
+                    // Nothing else in a nook takes the focus yet; rename, delete and notices
+                    // are wired up in later tasks.
                     Some(
                         Action::TabOut { .. }
                         | Action::Rename(_)
                         | Action::Recycle(_)
-                        | Action::ItemMenu(_)
                         | Action::NoticeAnswer(_),
                     )
                     | None => Handled::with(0),
@@ -1313,6 +1472,10 @@ impl State {
                 self.on_tip_timer();
                 Handled::with(0)
             }
+            WM_TIMER if wparam == HOVER_TIMER => match self.on_hover_timer() {
+                Some(e) => Handled::effect(0, e),
+                None => Handled::with(0),
+            },
             WM_NOOK_REDRAW => {
                 // Still busy (a modal loop of the host's): don't draw, and don't post again;
                 // the draw happens once the host is free (see `catch_up`).
@@ -1619,10 +1782,17 @@ fn run_effects(state: &Rc<RefCell<State>>, effects: Vec<Effect>) {
             Effect::Toggle => h.toggle_rolled_up(&id),
             Effect::Open(paths) => h.open(&paths),
             Effect::HideShared => h.hide_shared_now(),
+            Effect::ItemMenu {
+                paths,
+                at,
+                extended,
+            } => h.item_menu(&id, &paths, at, extended),
+            Effect::Hover(path) => h.hover_item(&id, &path),
             Effect::Menu(at) => {
                 h.nook_menu(&id, at);
                 drop(h);
                 if let Ok(mut s) = state.try_borrow_mut() {
+                    s.menu_open = false;
                     s.peek.menu_closed(Instant::now());
                     s.arm_peek();
                     // The menu's loop may have taken the leave message.
@@ -1749,6 +1919,7 @@ fn key_of(vk: WPARAM) -> Option<Key> {
         0x1B => Key::Escape,
         0x09 => Key::Tab,
         0x41 => Key::A,
+        0x5D => Key::Menu, // VK_APPS
         _ => return None,
     })
 }

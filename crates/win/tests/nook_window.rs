@@ -9,7 +9,7 @@ use nookery_core::items::ItemInfo;
 use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Placement, Rect, SortOrder};
 use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
 use nookery_core::snapping::{self, Edges};
-use nookery_core::view::{TITLE_HEIGHT, ViewItem};
+use nookery_core::view::{NookView, TITLE_HEIGHT, ViewItem};
 use nookery_win::desktop_layer;
 use nookery_win::displays::{self, to_px};
 use nookery_win::nook_window::{self, FrameClock, NookHost, NookWindow};
@@ -39,6 +39,8 @@ enum Call {
     Open(Vec<String>),
     HideShared,
     Menu(String, (i32, i32)),
+    ItemMenu(String, Vec<String>, (i32, i32), bool),
+    Hover(String, String),
 }
 
 struct Recorder {
@@ -68,6 +70,17 @@ impl NookHost for Recorder {
     }
     fn nook_menu(&mut self, id: &str, at_px: POINT) {
         self.calls.push(Call::Menu(id.into(), (at_px.x, at_px.y)));
+    }
+    fn item_menu(&mut self, id: &str, paths: &[String], at_px: POINT, extended: bool) {
+        self.calls.push(Call::ItemMenu(
+            id.into(),
+            paths.to_vec(),
+            (at_px.x, at_px.y),
+            extended,
+        ));
+    }
+    fn hover_item(&mut self, id: &str, path: &str) {
+        self.calls.push(Call::Hover(id.into(), path.into()));
     }
     fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
         Some(Arc::new(IconPixels {
@@ -912,16 +925,196 @@ fn a_double_click_on_an_item_opens_it_and_enter_opens_the_selection() {
 }
 
 #[test]
-fn a_right_click_on_the_title_or_empty_space_opens_the_nook_menu_but_not_on_an_item() {
+fn a_right_click_on_the_title_or_empty_space_opens_the_nook_menu() {
     let f = window_with(2, false, false);
-    let (x, y) = first_item_centre();
-    f.send(WM_RBUTTONUP, 0, f.client(x, y));
-    assert!(f.calls().is_empty());
-
     let h = START.height * f.scale / f.dpi_scale();
     f.send(WM_RBUTTONUP, 0, f.client(100.0, h - 30.0));
     let at = f.screen(100.0, h - 30.0);
     assert_eq!(f.calls(), vec![Call::Menu("nook-1".into(), (at.x, at.y))]);
+}
+
+// ---- item menus and hover ----------------------------------------------------------------------------
+
+const VK_SHIFT: u8 = 0x10;
+const VK_APPS: WPARAM = 0x5D;
+const VK_F10: WPARAM = 0x79;
+const VK_HOME: WPARAM = 0x24;
+const VK_RIGHT: WPARAM = 0x27;
+const MK_SHIFT: WPARAM = 0x0004;
+
+/// Runs `f` with `keys` held down, as this thread's `GetKeyState` sees them.
+fn holding<R>(keys: &[u8], f: impl FnOnce() -> R) -> R {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+    let mut before = [0u8; 256];
+    unsafe { GetKeyboardState(before.as_mut_ptr()) };
+    let mut held = before;
+    for &k in keys {
+        held[k as usize] |= 0x80;
+    }
+    unsafe { SetKeyboardState(held.as_ptr()) };
+    let r = f();
+    unsafe { SetKeyboardState(before.as_ptr()) };
+    r
+}
+
+/// The view the window shows, rebuilt here to find where its items are (in its DIPs).
+fn view_of(f: &Fixture, n: usize) -> NookView {
+    let w = f.window_rect();
+    let s = f.dpi_scale();
+    NookView::new(
+        &nook(n, false),
+        items(n, false),
+        false,
+        f64::from(w.right - w.left) / s,
+        f64::from(w.bottom - w.top) / s,
+    )
+}
+
+fn item_menus(f: &Fixture) -> Vec<(Vec<String>, (i32, i32), bool)> {
+    f.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::ItemMenu(_, paths, at, extended) => Some((paths, at, extended)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_right_click_on_an_unselected_item_selects_it_alone_and_asks_for_its_menu() {
+    let f = window();
+    f.send(WM_KEYDOWN, VK_HOME, 0);
+    f.send(WM_KEYDOWN, VK_RIGHT, 0);
+    assert_eq!(f.window.probe().selected, vec![1]);
+
+    let (x, y) = first_item_centre();
+    f.send(WM_RBUTTONUP, 0, f.client(x, y));
+
+    assert_eq!(f.window.probe().selected, vec![0]);
+    let at = f.screen(x, y);
+    assert_eq!(item_menus(&f), vec![(vec![path(0)], (at.x, at.y), false)]);
+    assert!(f.window.probe().menu_open);
+}
+
+#[test]
+fn a_right_click_on_one_of_several_selected_items_keeps_them_all_and_shift_extends() {
+    let mut f = window();
+    f.send(WM_KEYDOWN, VK_HOME, 0);
+    holding(&[VK_SHIFT], || f.send(WM_KEYDOWN, VK_RIGHT, 0));
+    assert_eq!(f.window.probe().selected, vec![0, 1]);
+
+    let (x, y) = first_item_centre();
+    f.send(WM_RBUTTONUP, MK_SHIFT, f.client(x, y));
+
+    assert_eq!(f.window.probe().selected, vec![0, 1]);
+    let at = f.screen(x, y);
+    assert_eq!(
+        item_menus(&f),
+        vec![(vec![path(0), path(1)], (at.x, at.y), true)]
+    );
+    f.window.menu_closed();
+    assert!(!f.window.probe().menu_open);
+}
+
+#[test]
+fn the_menu_key_and_shift_f10_open_the_menu_at_the_focused_items_centre() {
+    let mut f = window();
+    f.send(WM_KEYDOWN, VK_HOME, 0);
+    f.send(WM_KEYDOWN, VK_RIGHT, 0);
+    f.send(WM_KEYDOWN, VK_APPS, 0);
+
+    let r = view_of(&f, 6).item_rect(1);
+    let at = f.screen(r.x + r.width / 2.0, r.y + r.height / 2.0);
+    assert_eq!(item_menus(&f), vec![(vec![path(1)], (at.x, at.y), false)]);
+
+    f.window.menu_closed();
+    holding(&[VK_SHIFT], || {
+        f.send(
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN,
+            VK_F10,
+            0,
+        )
+    });
+    assert_eq!(item_menus(&f).len(), 2);
+}
+
+#[test]
+fn a_peek_stays_open_from_an_item_right_click_until_the_menu_closes() {
+    use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+    let mut f = window_with(6, true, false);
+    f.pointer(f.screen(60.0, 15.0));
+    f.send(WM_MOUSEMOVE, 0, f.client(60.0, 15.0));
+    std::thread::sleep(Duration::from_millis(400));
+    f.send(WM_TIMER, nook_window::PEEK_TIMER, 0);
+    f.finish_animations();
+    assert!(f.window.probe().peeking);
+
+    let (x, y) = first_item_centre();
+    f.send(WM_RBUTTONUP, 0, f.client(x, y));
+    assert_eq!(item_menus(&f).len(), 1);
+    // The pointer leaves while the menu is open (its loop takes the pointer).
+    f.pointer(POINT {
+        x: -30000,
+        y: -30000,
+    });
+    f.send(WM_MOUSELEAVE, 0, 0);
+    std::thread::sleep(Duration::from_millis(400));
+    f.send(WM_TIMER, nook_window::PEEK_TIMER, 0);
+    assert!(f.window.probe().peeking, "open while the menu is");
+
+    f.window.menu_closed();
+    assert!(f.window.probe().peek_timer);
+    std::thread::sleep(Duration::from_millis(400));
+    f.send(WM_TIMER, nook_window::PEEK_TIMER, 0);
+    assert!(!f.window.probe().peeking, "closes once the menu has");
+}
+
+#[test]
+fn the_hover_timer_runs_only_while_the_pointer_rests_on_an_item_and_fires_once() {
+    let mut f = window();
+    let (x, y) = first_item_centre();
+    let hovers = |f: &Fixture| {
+        f.calls()
+            .into_iter()
+            .filter(|c| matches!(c, Call::Hover(..)))
+            .count()
+    };
+    assert!(!f.window.probe().hover_timer);
+
+    f.pointer(f.screen(x, y));
+    f.send(WM_MOUSEMOVE, 0, f.client(x, y));
+    assert!(f.window.probe().hover_timer);
+    f.send(WM_TIMER, nook_window::HOVER_TIMER, 0);
+    assert_eq!(f.calls(), vec![Call::Hover("nook-1".into(), path(0))]);
+    assert!(!f.window.probe().hover_timer);
+
+    // Still on the same item: no second warm-up, and a stray tick does nothing.
+    f.send(WM_MOUSEMOVE, 0, f.client(x + 2.0, y));
+    assert!(!f.window.probe().hover_timer);
+    f.send(WM_TIMER, nook_window::HOVER_TIMER, 0);
+    assert_eq!(hovers(&f), 1);
+
+    // Off the items: no timer.
+    let h = START.height * f.scale / f.dpi_scale();
+    f.send(WM_MOUSEMOVE, 0, f.client(100.0, h - 30.0));
+    assert!(!f.window.probe().hover_timer);
+
+    // Back on an item: a new resting spot.
+    f.send(WM_MOUSEMOVE, 0, f.client(x, y));
+    assert!(f.window.probe().hover_timer);
+
+    // Never while a menu is open.
+    f.send(WM_RBUTTONUP, 0, f.client(x, y));
+    assert!(!f.window.probe().hover_timer);
+    f.send(WM_MOUSEMOVE, 0, f.client(100.0, h - 30.0));
+    f.send(WM_MOUSEMOVE, 0, f.client(x, y));
+    assert!(!f.window.probe().hover_timer);
+    f.send(WM_TIMER, nook_window::HOVER_TIMER, 0);
+    assert_eq!(hovers(&f), 1);
+
+    f.window.menu_closed();
+    f.send(WM_MOUSEMOVE, 0, f.client(x + 1.0, y));
+    assert!(f.window.probe().hover_timer);
 }
 
 #[test]
@@ -1038,6 +1231,8 @@ impl NookHost for Owner {
         let after = self.window.as_ref().unwrap().probe().draws;
         self.during_menu = (handled, before, after);
     }
+    fn item_menu(&mut self, _id: &str, _paths: &[String], _at: POINT, _extended: bool) {}
+    fn hover_item(&mut self, _id: &str, _path: &str) {}
     fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
         Some(Arc::new(IconPixels {
             width: px,

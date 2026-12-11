@@ -14,12 +14,17 @@
 //! inside its host call, so the state is busy while it's open; the tray's menu is shown with
 //! the state free).
 //!
-//! Still to come with later plans (see the plan's "After this plan"): item menus, drag and
-//! drop, rename, delete, folder views, quick-hide, Tidy, Welcome, Settings and Start with
-//! Windows. Each slots in as a command or a host call here.
+//! Items get menus (`item_menu`): a group nook's are Nookery's own, shown here as the nook's
+//! menu is; a folder view's are Explorer's, shown by the shell helper, which starts when the
+//! pointer rests on one of its items (`hover_item`). Open and shell answers come back as
+//! `WM_SHELL`; one-off failures become notifications from the tray icon.
+//!
+//! Still to come with later tasks: drag and drop, rename, delete, folder views, quick-hide,
+//! Tidy, Welcome, Settings and Start with Windows. Each slots in as a command or a host call
+//! here.
 
-use crate::menus::{self, NookCommand, TrayCommand};
-use crate::tray::Tray;
+use crate::menus::{self, ItemCommand, NookCommand, TrayCommand};
+use crate::tray::{self, Tray};
 use crate::{log, places};
 use nookery_core::items::{self, ItemInfo, ItemMetrics};
 use nookery_core::journal::HiddenJournal;
@@ -36,7 +41,7 @@ use nookery_win::engine::{DesktopEngine, EngineDeps, EngineEvent};
 use nookery_win::instance::Instance;
 use nookery_win::nook_window::{self, NookHost, NookWindow};
 use nookery_win::render::IconPixels;
-use nookery_win::shell_host::{IconCache, ShellHost};
+use nookery_win::shell_host::{IconCache, Reply, ShellHost, Ticket, Verb};
 use nookery_win::watcher::{DesktopChange, DesktopWatcher};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -66,6 +71,17 @@ const WM_WAKE: u32 = WM_APP + 1;
 const WM_ICONS: u32 = WM_APP + 2;
 /// The tray icon was clicked; lParam is the mouse message.
 const WM_TRAY: u32 = WM_APP + 3;
+/// The shell helper has open or shell answers (menus, verbs).
+const WM_SHELL: u32 = WM_APP + 4;
+
+/// `ERROR_CANCELLED`: the user said no (at the admin prompt, say). Not a failure.
+const CANCELLED: u32 = 1223;
+
+/// 0.1.4's `TellSharedStayPut`.
+const SHARED_STAY_PUT: (&str, &str) = (
+    "Shared shortcuts stay put",
+    "Windows needs your OK to put shortcuts that are shared with everyone on this PC back on the desktop, so they're staying in their nook for now.",
+);
 
 /// The layout is saved this long after the last change (0.1.4's `_saveTimer`).
 const SAVE_TIMER: usize = 1;
@@ -114,7 +130,16 @@ mod test_messages {
     pub const NEW_NOOK: u32 = WM_APP + 28;
     /// Commits the first nook where its window is, as the end of a move does.
     pub const COMMIT: u32 = WM_APP + 29;
-    pub const LAST: u32 = COMMIT;
+    /// Development builds: the shell helper's process id, or 0 when none runs.
+    pub const SHELL_PID: u32 = WM_APP + 30;
+    /// Development builds: the pointer rested on the first folder view's first item.
+    pub const HOVER: u32 = WM_APP + 31;
+    /// Development builds: chooses an item menu command (wParam, in `ItemCommand`'s order)
+    /// for the first nook's first item.
+    pub const ITEM_COMMAND: u32 = WM_APP + 32;
+    /// Development builds: opens a file that doesn't exist, as the item menu's Open does.
+    pub const OPEN_MISSING: u32 = WM_APP + 33;
+    pub const LAST: u32 = OPEN_MISSING;
 }
 
 /// Measurement builds: the theme set by `test_messages::THEME` (0 none, 1 light, 2 dark).
@@ -161,6 +186,7 @@ impl Signals {
 #[derive(Default)]
 struct Inbox {
     icons: Cell<bool>,
+    shell: Cell<bool>,
     displays: Cell<bool>,
     settings: Cell<bool>,
     resumed: Cell<bool>,
@@ -365,6 +391,14 @@ fn create_hidden_window() -> std::io::Result<HWND> {
 
 // ---- the app -----------------------------------------------------------------------------------
 
+/// What an open or shell request was for, so its answer can be acted on.
+enum Waiting {
+    /// A folder view's item menu, for the nook with this id.
+    Menu(String),
+    Open,
+    Verb,
+}
+
 /// A nook window and the nook it last showed.
 struct Shown {
     window: NookWindow,
@@ -401,6 +435,11 @@ pub struct App {
     folder_watchers: HashMap<String, (String, DesktopWatcher)>,
     folder_changed: Arc<AtomicBool>,
     shell: ShellHost,
+    /// Open and shell requests not answered yet.
+    waiting: HashMap<Ticket, Waiting>,
+    /// The shell helper the hover warm-up last saw, and the kinds of item it has built a
+    /// menu for.
+    warmed: (Option<u32>, HashSet<String>),
     icons: RefCell<IconState>,
     tray: Tray,
     dark: bool,
@@ -487,7 +526,7 @@ impl App {
         let engine = DesktopEngine::new(layout, journal, deps);
 
         let shell_exe = std::env::current_exe()?;
-        let shell = ShellHost::posting(shell_exe, hwnd, WM_ICONS, log::report);
+        let shell = ShellHost::posting_with_shell(shell_exe, hwnd, WM_ICONS, WM_SHELL, log::report);
         let tray = Tray::new(
             hwnd,
             WM_TRAY,
@@ -516,6 +555,8 @@ impl App {
                 folder_watchers: HashMap::new(),
                 folder_changed: Arc::new(AtomicBool::new(false)),
                 shell,
+                waiting: HashMap::new(),
+                warmed: (None, HashSet::new()),
                 icons: RefCell::default(),
                 tray,
                 dark: read_is_dark(),
@@ -663,6 +704,9 @@ impl App {
         }
         if inbox(|i| &i.icons) {
             self.take_icons();
+        }
+        if inbox(|i| &i.shell) {
+            self.take_shell_replies();
         }
         if self.signals.show.swap(false, Ordering::SeqCst) {
             // Started again while running: bring the nooks back if they're hidden. (Welcome
@@ -925,7 +969,114 @@ impl App {
         }
     }
 
+    /// The open and shell lanes' answers: menus that closed, and failures to tell about.
+    fn take_shell_replies(&mut self) {
+        for (ticket, reply) in self.shell.take_shell_replies() {
+            let Some(waiting) = self.waiting.remove(&ticket) else {
+                continue;
+            };
+            match (waiting, reply) {
+                (Waiting::Menu(id), reply) => {
+                    self.menu_over(&id);
+                    // Explorer's Rename (`MenuOutcome::Rename`) starts the editor in Task 6.
+                    if let Reply::Menu(Err(code)) = reply {
+                        log::report("Couldn't show an item's menu.", Some(code));
+                        self.notify("Nookery couldn't show that menu", &tray::error_text(code));
+                    }
+                }
+                // The client logs a failed open itself (with no path).
+                (Waiting::Open, Reply::Opened(Err(code))) if code != CANCELLED => {
+                    self.notify("Couldn't open that", &tray::error_text(code));
+                }
+                (Waiting::Verb, Reply::Verb(Err(code))) if code != CANCELLED => {
+                    log::report("A menu action failed.", Some(code));
+                    self.notify("That didn't work", &tray::error_text(code));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The window of nook `id` is told its item menu is over.
+    fn menu_over(&mut self, id: &str) {
+        if let Some(shown) = self.windows.get_mut(id) {
+            shown.window.menu_closed();
+        }
+    }
+
+    /// A one-off failure, as a notification from the tray icon. Its text may name an item;
+    /// the log line for the same failure never does. Development builds in a sandbox also
+    /// keep the last few for tests, and with `NOOKERY_TEST_NOTIFY=record` only keep them.
+    fn notify(&self, title: &str, body: &str) {
+        #[cfg(debug_assertions)]
+        if self.sandbox {
+            record_notification(title, body);
+            if std::env::var("NOOKERY_TEST_NOTIFY").is_ok_and(|v| v == "record") {
+                return;
+            }
+        }
+        self.tray.notify(title, body);
+    }
+
     // ---- commands -------------------------------------------------------------------------------
+
+    /// `Open`, for each path, in the open lane's helper.
+    fn open_paths(&mut self, paths: &[String]) {
+        for p in paths {
+            let ticket = self.shell.open(p);
+            self.waiting.insert(ticket, Waiting::Open);
+        }
+    }
+
+    /// `Run`: one of the verbs on Nookery's own item menu, in the shell helper.
+    fn run_verb(&mut self, path: &str, verb: Verb) {
+        let ticket = self.shell.verb(path, verb);
+        self.waiting.insert(ticket, Waiting::Verb);
+    }
+
+    /// What a group nook's item menu asked for.
+    fn run_item_command(&mut self, paths: &[String], command: ItemCommand) {
+        let single = match paths {
+            [one] => Some(one.as_str()),
+            _ => None,
+        };
+        match (command, single) {
+            (ItemCommand::Open, _) => self.open_paths(paths),
+            (ItemCommand::RunAs, Some(p)) => self.run_verb(p, Verb::RunAs),
+            (ItemCommand::OpenWith, Some(p)) => self.run_verb(p, Verb::OpenWith),
+            (ItemCommand::ShowTarget, Some(p)) => self.run_verb(p, Verb::ShowTarget),
+            (ItemCommand::Properties, Some(p)) => self.run_verb(p, Verb::Properties),
+            (ItemCommand::Remove, _) => {
+                // `Release`.
+                let released = self.engine.release(paths);
+                self.after_engine();
+                if !released {
+                    self.notify(SHARED_STAY_PUT.0, SHARED_STAY_PUT.1);
+                }
+            }
+            // Rename and Delete arrive with Tasks 6 and 5.
+            (ItemCommand::Rename | ItemCommand::Delete, _) => {}
+            (ItemCommand::RunAs, None)
+            | (ItemCommand::OpenWith, None)
+            | (ItemCommand::ShowTarget, None)
+            | (ItemCommand::Properties, None) => {}
+        }
+    }
+
+    /// Builds `path`'s kind of menu in the shell helper ahead of a right-click, unless this
+    /// helper already has: when none runs it starts.
+    fn warm_up(&mut self, path: &str) {
+        let pid = self.shell.shell_helper_pid();
+        if pid != self.warmed.0 {
+            self.warmed = (pid, HashSet::new());
+        }
+        let kind = menu_kind(path);
+        if pid.is_some() && self.warmed.1.contains(&kind) {
+            return;
+        }
+        self.warmed.1.insert(kind);
+        self.shell.prepare(&[path.to_owned()]);
+    }
 
     /// `CreateNook`, without the title rename (it arrives with the next plan).
     fn create_nook(&mut self) {
@@ -1008,8 +1159,8 @@ impl App {
                 self.change(|l| menus::claim_category(l, id, c), false)
             }
             NookCommand::OpenFolder => {
-                if let Some(folder) = &nook.folder_path {
-                    self.shell.open(folder);
+                if let Some(folder) = nook.folder_path {
+                    self.open_paths(&[folder]);
                 }
             }
             NookCommand::NewNook => self.create_nook(),
@@ -1073,6 +1224,15 @@ impl App {
     fn toggle_rolled_up(&mut self, id: &str) {
         self.set(id, |n| n.rolled_up = !n.rolled_up);
     }
+
+    /// For tests: some nook counts a menu as open (development builds only; false otherwise).
+    #[cfg(any(debug_assertions, feature = "measure"))]
+    fn any_menu_open(&self) -> bool {
+        #[cfg(debug_assertions)]
+        return self.windows.values().any(|s| s.window.probe().menu_open);
+        #[cfg(not(debug_assertions))]
+        false
+    }
 }
 
 impl NookHost for App {
@@ -1110,9 +1270,7 @@ impl NookHost for App {
     }
 
     fn open(&mut self, paths: &[String]) {
-        for p in paths {
-            self.shell.open(p);
-        }
+        self.open_paths(paths);
     }
 
     fn hide_shared_now(&mut self) {
@@ -1133,6 +1291,63 @@ impl NookHost for App {
             && !self.closed
         {
             self.run_nook_command(id, command);
+        }
+    }
+
+    /// `OnListRightClick`. A group nook's items get Nookery's own menu, shown here (modal, as
+    /// the nook's menu is): Explorer's Cut, Copy and Send to would carry the hidden flag into
+    /// other folders. A folder view's get Explorer's, from the shell helper; its answer
+    /// arrives later (`take_shell_replies`).
+    fn item_menu(&mut self, id: &str, paths: &[String], at_px: POINT, extended: bool) {
+        let kind = self.engine.layout().find(id).map(|n| n.kind);
+        let owner = self.windows.get(id).map(|s| s.window.hwnd());
+        let (Some(kind), Some(owner), false) = (kind, owner, paths.is_empty() || self.closed)
+        else {
+            self.menu_over(id);
+            return;
+        };
+        match kind {
+            NookKind::Group => {
+                let is_dir = paths.len() == 1 && Path::new(&paths[0]).is_dir();
+                let chosen = menus::show(&menus::item_menu(paths, is_dir), owner, at_px);
+                self.menu_over(id);
+                if let Some(command) = chosen
+                    && !self.closed
+                {
+                    self.run_item_command(paths, command);
+                }
+            }
+            NookKind::Folder => {
+                // Explorer's menu is for items in one folder: else just the one clicked.
+                let folder = parent_of(&paths[0]);
+                let paths: Vec<String> = if paths.iter().all(|p| parent_of(p) == folder) {
+                    paths.to_vec()
+                } else {
+                    vec![paths[0].clone()]
+                };
+                // The menu itself warms this kind up.
+                if let Some(pid) = self.shell.shell_helper_pid() {
+                    if self.warmed.0 != Some(pid) {
+                        self.warmed = (Some(pid), HashSet::new());
+                    }
+                    self.warmed.1.insert(menu_kind(&paths[0]));
+                }
+                let ticket = self.shell.menu(&paths, at_px, extended, Vec::new());
+                self.waiting.insert(ticket, Waiting::Menu(id.to_owned()));
+            }
+        }
+    }
+
+    /// Folder views only: their menus are Explorer's, which a cold helper is slow to build.
+    /// Group nooks' menus are Nookery's own and need no warm-up.
+    fn hover_item(&mut self, id: &str, path: &str) {
+        let folder = self
+            .engine
+            .layout()
+            .find(id)
+            .is_some_and(|n| n.kind == NookKind::Folder);
+        if folder && !self.closed {
+            self.warm_up(path);
         }
     }
 
@@ -1229,6 +1444,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_WAKE => pump(hwnd),
         WM_ICONS => {
             flag(|i| &i.icons);
+            pump(hwnd);
+        }
+        WM_SHELL => {
+            flag(|i| &i.shell);
             pump(hwnd);
         }
         WM_TIMER => {
@@ -1365,6 +1584,60 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             0
         }
+        #[cfg(debug_assertions)]
+        test_messages::SHELL_PID => a.shell.shell_helper_pid().map_or(0, |p| p as LRESULT),
+        #[cfg(debug_assertions)]
+        test_messages::HOVER => {
+            let target = a
+                .engine
+                .layout()
+                .nooks
+                .iter()
+                .find(|n| n.kind == NookKind::Folder)
+                .and_then(|n| {
+                    let items = folder_items(n.folder_path.as_deref(), a.hide_extensions);
+                    Some((n.id.clone(), items.into_iter().next()?.path))
+                });
+            if let Some((id, path)) = target {
+                NookHost::hover_item(&mut *a, &id, &path);
+            }
+            0
+        }
+        #[cfg(debug_assertions)]
+        test_messages::ITEM_COMMAND => {
+            const COMMANDS: [ItemCommand; 8] = [
+                ItemCommand::Open,
+                ItemCommand::RunAs,
+                ItemCommand::OpenWith,
+                ItemCommand::ShowTarget,
+                ItemCommand::Rename,
+                ItemCommand::Remove,
+                ItemCommand::Delete,
+                ItemCommand::Properties,
+            ];
+            let path = a
+                .engine
+                .layout()
+                .nooks
+                .first()
+                .and_then(|n| n.items.first().cloned());
+            match (path, COMMANDS.get(wparam)) {
+                (Some(path), Some(&command)) => {
+                    a.run_item_command(&[path], command);
+                    0
+                }
+                _ => -2,
+            }
+        }
+        #[cfg(debug_assertions)]
+        test_messages::OPEN_MISSING => match places::data_dir() {
+            Ok(dir) => {
+                let path = dir.join("Nookery test absent file.txt");
+                a.open_paths(&[path.to_string_lossy().into_owned()]);
+                0
+            }
+            Err(_) => -2,
+        },
         #[cfg(feature = "measure")]
         test_messages::TIMERS => nookery_win::measure::timers() as LRESULT,
         #[cfg(feature = "measure")]
@@ -1402,7 +1675,11 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             a.on_settings_changed();
             0
         }
-        _ => LRESULT::from(a.ticking) | (LRESULT::from(a.hidden) << 1),
+        _ => {
+            LRESULT::from(a.ticking)
+                | (LRESULT::from(a.hidden) << 1)
+                | (LRESULT::from(a.any_menu_open()) << 2)
+        }
     }
 }
 
@@ -1436,6 +1713,43 @@ fn frame_stats(ms: &[f64]) -> String {
         at(0.95),
         v[v.len() - 1]
     )
+}
+
+/// Development builds in a sandbox: keeps the last few notifications in the sandbox's data
+/// folder, one `title: body` a line, for tests.
+#[cfg(debug_assertions)]
+fn record_notification(title: &str, body: &str) {
+    const KEEP: usize = 8;
+    let Ok(dir) = places::data_dir() else {
+        return;
+    };
+    let path = dir.join("test-notifications.txt");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = old.lines().map(str::to_owned).collect();
+    lines.push(format!("{title}: {}", body.replace(['\r', '\n'], " ")));
+    let from = lines.len().saturating_sub(KEEP);
+    let _ = std::fs::write(&path, lines[from..].join("\n") + "\n");
+}
+
+/// The folder `path` is in, folded, to tell whether items share one.
+fn parent_of(path: &str) -> String {
+    fold(
+        Path::new(path)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap_or(""),
+    )
+}
+
+/// The kind of item whose menu a warm-up builds: a folder, or a file of one extension.
+fn menu_kind(path: &str) -> String {
+    let p = Path::new(path);
+    if p.is_dir() {
+        return "<folder>".to_owned();
+    }
+    p.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
 }
 
 fn save_layout_to(path: &Path, layout: &Layout) {

@@ -1,14 +1,16 @@
-//! The nook's menu and the tray's, as 0.1.4's `BuildNookMenu` and `TrayIcon` built them, for
-//! what this plan covers: rename, delete, folder views, Tidy and Settings arrive with later
-//! plans. A menu is built as plain data (tested), then shown with `TrackPopupMenu`.
+//! The nook's menu, a group nook's item menu and the tray's, as 0.1.4's `BuildNookMenu`,
+//! `BuildItemMenu` and `TrayIcon` built them, for what is wired up so far: rename, delete,
+//! folder views, Tidy and Settings arrive with later tasks. A menu is built as plain data
+//! (tested), then shown with `TrackPopupMenu`. A folder view's items get Explorer's own menu
+//! from the shell helper instead.
 
 use nookery_core::model::{Category, IconSize, Layout, Nook, NookKind, NookTint, SortOrder};
 use nookery_core::tidy;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, PostMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WM_NULL,
+    MF_STRING, PostMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
 
 /// One line of a menu.
@@ -18,6 +20,8 @@ pub enum Entry<C> {
         label: String,
         command: C,
         checked: bool,
+        /// Drawn bold: what a double-click does.
+        bold: bool,
     },
     Separator,
     Sub {
@@ -31,6 +35,7 @@ fn item<C>(label: &str, command: C, checked: bool) -> Entry<C> {
         label: label.to_owned(),
         command,
         checked,
+        bold: false,
     }
 }
 
@@ -165,6 +170,77 @@ pub fn nook_menu(nook: &Nook) -> Vec<Entry<NookCommand>> {
     menu
 }
 
+/// What a group nook's item menu can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemCommand {
+    Open,
+    RunAs,
+    OpenWith,
+    ShowTarget,
+    Rename,
+    Remove,
+    Delete,
+    Properties,
+}
+
+/// `BuildItemMenu`: the menu for items in a group nook. Explorer's own menu isn't used there:
+/// the items are hidden files, and its Cut, Copy and Send to would carry the hidden flag into
+/// other folders. Built from the paths alone (`is_dir`: the one item is a folder), so the
+/// main process loads no shell code: a shortcut's target is looked for only when "Open file
+/// location" is chosen.
+pub fn item_menu(paths: &[String], is_dir: bool) -> Vec<Entry<ItemCommand>> {
+    use ItemCommand as C;
+    let single = match paths {
+        [one] => Some(one.as_str()),
+        _ => None,
+    };
+    let ext = single
+        .and_then(|p| std::path::Path::new(p).extension())
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    let ext = ext.as_str();
+    let n = paths.len();
+
+    let mut menu = vec![Entry::Item {
+        label: if n == 1 {
+            "Open".to_owned()
+        } else {
+            format!("Open {n} items")
+        },
+        command: C::Open,
+        checked: false,
+        bold: true,
+    }];
+    if single.is_some() && !is_dir && matches!(ext, ".exe" | ".lnk" | ".bat" | ".cmd" | ".msi") {
+        menu.push(item("Run as administrator", C::RunAs, false));
+    }
+    if single.is_some() && !is_dir && !matches!(ext, ".lnk" | ".url" | ".exe") {
+        menu.push(item("Open with…", C::OpenWith, false));
+    }
+    if single.is_some() && ext == ".lnk" {
+        menu.push(item("Open file location", C::ShowTarget, false));
+    }
+    menu.push(Entry::Separator);
+    if single.is_some() {
+        menu.push(item("Rename", C::Rename, false));
+    }
+    menu.push(item(
+        &if n == 1 {
+            "Remove from nook".to_owned()
+        } else {
+            format!("Remove {n} items from nook")
+        },
+        C::Remove,
+        false,
+    ));
+    menu.push(item("Delete", C::Delete, false));
+    if single.is_some() {
+        menu.push(Entry::Separator);
+        menu.push(item("Properties", C::Properties, false));
+    }
+    menu
+}
+
 /// What the tray's menu can ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -245,11 +321,15 @@ fn build<C: Copy>(menu: HMENU, entries: &[Entry<C>], commands: &mut Vec<C>) {
                 label,
                 command,
                 checked,
+                bold,
             } => {
                 commands.push(*command);
                 let flags = MF_STRING | if *checked { MF_CHECKED } else { 0 };
                 let text = wide(&escape(label));
                 unsafe { AppendMenuW(menu, flags, commands.len(), text.as_ptr()) };
+                if *bold {
+                    unsafe { SetMenuDefaultItem(menu, commands.len() as u32, 0) };
+                }
             }
             Entry::Separator => unsafe {
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -438,6 +518,131 @@ mod tests {
         let next = claim_category(&layout, "b", Category::Pictures);
         assert_eq!(next.nooks[0].collects, None);
         assert_eq!(next.nooks[1].collects, Some(Category::Pictures));
+    }
+
+    fn paths(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| format!(r"C:\Desk\{n}")).collect()
+    }
+
+    fn bold<C>(entries: &[Entry<C>]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item {
+                    label, bold: true, ..
+                } => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn open_is_bold_and_counts_the_items() {
+        let one = item_menu(&paths(&["a.txt"]), false);
+        assert_eq!(labels(&one)[0], "Open");
+        assert_eq!(bold(&one), ["Open"]);
+        let three = item_menu(&paths(&["a.txt", "b.txt", "c.txt"]), false);
+        assert_eq!(labels(&three)[0], "Open 3 items");
+        assert_eq!(bold(&three), ["Open 3 items"]);
+    }
+
+    #[test]
+    fn run_as_administrator_shows_for_one_program_and_never_a_folder() {
+        for name in ["a.exe", "a.LNK", "a.bat", "a.cmd", "a.msi"] {
+            let menu = item_menu(&paths(&[name]), false);
+            assert!(
+                labels(&menu).contains(&"Run as administrator".into()),
+                "{name}"
+            );
+        }
+        for (name, dir) in [("a.txt", false), ("a.exe", true)] {
+            let menu = item_menu(&paths(&[name]), dir);
+            assert!(
+                !labels(&menu).contains(&"Run as administrator".into()),
+                "{name}"
+            );
+        }
+        let two = item_menu(&paths(&["a.exe", "b.exe"]), false);
+        assert!(!labels(&two).contains(&"Run as administrator".into()));
+    }
+
+    #[test]
+    fn open_with_shows_for_one_file_that_isnt_a_shortcut_or_program() {
+        let has = |names: &[&str], dir: bool| {
+            labels(&item_menu(&paths(names), dir)).contains(&"Open with…".into())
+        };
+        assert!(has(&["a.txt"], false));
+        assert!(has(&["a.bat"], false));
+        assert!(!has(&["a.lnk"], false));
+        assert!(!has(&["a.url"], false));
+        assert!(!has(&["a.EXE"], false));
+        assert!(!has(&["Folder"], true));
+        assert!(!has(&["a.txt", "b.txt"], false));
+    }
+
+    #[test]
+    fn open_file_location_shows_for_one_shortcut_without_reading_it() {
+        // The path doesn't exist: the menu is built from the name alone.
+        let menu = item_menu(&paths(&["Missing.lnk"]), false);
+        assert!(labels(&menu).contains(&"Open file location".into()));
+        assert!(
+            !labels(&item_menu(&paths(&["a.txt"]), false)).contains(&"Open file location".into())
+        );
+        assert!(
+            !labels(&item_menu(&paths(&["a.lnk", "b.lnk"]), false))
+                .contains(&"Open file location".into())
+        );
+    }
+
+    #[test]
+    fn rename_and_properties_show_only_for_one_item() {
+        let one = item_menu(&paths(&["a.txt"]), false);
+        assert!(labels(&one).contains(&"Rename".into()));
+        assert!(labels(&one).contains(&"Properties".into()));
+        let two = item_menu(&paths(&["a.txt", "b.txt"]), false);
+        assert!(!labels(&two).contains(&"Rename".into()));
+        assert!(!labels(&two).contains(&"Properties".into()));
+    }
+
+    #[test]
+    fn remove_counts_and_separators_sit_where_0_1_4_put_them() {
+        assert_eq!(
+            labels(&item_menu(&paths(&["a.lnk"]), false)),
+            [
+                "Open",
+                "Run as administrator",
+                "Open file location",
+                "-",
+                "Rename",
+                "Remove from nook",
+                "Delete",
+                "-",
+                "Properties"
+            ]
+        );
+        assert_eq!(
+            labels(&item_menu(&paths(&["a.txt", "b.txt"]), false)),
+            ["Open 2 items", "-", "Remove 2 items from nook", "Delete"]
+        );
+        let menu = item_menu(&paths(&["a.txt"]), false);
+        let commands: Vec<ItemCommand> = menu
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item { command, .. } => Some(*command),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                ItemCommand::Open,
+                ItemCommand::OpenWith,
+                ItemCommand::Rename,
+                ItemCommand::Remove,
+                ItemCommand::Delete,
+                ItemCommand::Properties
+            ]
+        );
     }
 
     #[test]

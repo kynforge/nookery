@@ -21,7 +21,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, SendMessageW, WM_APP,
-    WM_ENDSESSION, WM_QUERYENDSESSION,
+    WM_ENDSESSION, WM_KEYDOWN, WM_QUERYENDSESSION,
 };
 use windows_sys::core::BOOL;
 
@@ -536,5 +536,163 @@ fn with_no_monitors_the_app_shows_commits_and_skips_a_new_nook_without_failing()
         json_file::load(&data(&sb, "layout.json"), Layout::default, &|_| {})
             .is_ok_and(|l: Layout| l.nooks.len() == 2 && l.nooks[0].rolled_up)
     }));
+    release_all(&sb, &mut app, &files);
+}
+
+// ---- item menus, opening and notifications ----------------------------------------------------
+
+const TEST_SHELL_PID: u32 = WM_APP + 30;
+const TEST_HOVER: u32 = WM_APP + 31;
+const TEST_ITEM_COMMAND: u32 = WM_APP + 32;
+const TEST_OPEN_MISSING: u32 = WM_APP + 33;
+/// `TEST_ITEM_COMMAND`'s wParam for "Remove from nook" (`ItemCommand::Remove`).
+const COMMAND_REMOVE: usize = 5;
+
+/// The app with its notifications recorded rather than shown, and the shell helper's test
+/// log in the sandbox.
+fn start_recording(sb: &TempDir, extra: &[(&str, &str)]) -> App {
+    let mut c = command(sb, &[]);
+    c.env("NOOKERY_TEST_NOTIFY", "record")
+        .env("NOOKERY_TEST_LOG", sb.path());
+    for (k, v) in extra {
+        c.env(k, v);
+    }
+    App(c.spawn().expect("start nookery.exe"))
+}
+
+fn notifications(sb: &TempDir) -> String {
+    fs::read_to_string(data(sb, "test-notifications.txt")).unwrap_or_default()
+}
+
+/// The shell helpers' test logs, joined.
+fn helper_logs(sb: &TempDir) -> String {
+    fs::read_dir(sb.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("shell-host-"))
+        .map(|e| fs::read_to_string(e.path()).unwrap_or_default())
+        .collect()
+}
+
+/// The nook window whose title is `title`.
+fn nook_window(app: &App, title: &str) -> HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    windows_of(app.pid(), NOOK_CLASS)
+        .into_iter()
+        .find(|&h| {
+            let mut buf = [0u16; 64];
+            let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
+            String::from_utf16_lossy(&buf[..n.max(0) as usize]) == title
+        })
+        .expect("the nook's window")
+}
+
+#[test]
+fn a_folder_view_items_menu_starts_the_shell_helper_and_the_menu_state_then_clears() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_MENU_CLOSE_MS", "300")]);
+    let hwnd = app_window(&app);
+
+    // The keyboard's way to the menu: select the first item, then the menu key.
+    let folder = nook_window(&app, "folder");
+    unsafe {
+        PostMessageW(folder, WM_KEYDOWN, 0x24, 0); // Home
+        PostMessageW(folder, WM_KEYDOWN, 0x5D, 0); // the menu key
+    }
+
+    assert!(
+        eventually(Duration::from_secs(10), || ask(hwnd, TEST_SHELL_PID) != 0),
+        "the shell helper started"
+    );
+    assert!(
+        eventually(Duration::from_secs(10), || helper_logs(&sb)
+            .contains("menu closed")),
+        "the menu was shown and closed: {}",
+        helper_logs(&sb)
+    );
+    assert!(helper_logs(&sb).contains("menu shown with 0 extras"));
+    assert!(
+        eventually(Duration::from_secs(5), || state(hwnd) & 4 == 0),
+        "the nook's menu state cleared"
+    );
+    assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn resting_on_a_folder_view_item_starts_the_shell_helper_before_any_right_click() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window(&app);
+    assert_eq!(ask(hwnd, TEST_SHELL_PID), 0);
+
+    ask(hwnd, TEST_HOVER);
+
+    assert!(
+        eventually(Duration::from_secs(10), || ask(hwnd, TEST_SHELL_PID) != 0),
+        "the shell helper started"
+    );
+    assert!(!helper_logs(&sb).contains("menu shown"));
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn remove_from_nook_shows_the_file_and_takes_it_out_of_the_nook() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+
+    let mut answer = -1;
+    assert!(eventually(Duration::from_secs(5), || {
+        answer = unsafe { SendMessageW(hwnd, TEST_ITEM_COMMAND, COMMAND_REMOVE, 0) };
+        answer != -1
+    }));
+    assert_eq!(answer, 0);
+
+    // Shown once it has settled after being hidden.
+    assert!(
+        eventually(Duration::from_secs(10), || !hider::is_hidden(&files[0])),
+        "shown again"
+    );
+    assert!(hider::is_hidden(&files[1]));
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            json_file::load(&data(&sb, "layout.json"), Layout::default, &|_| {})
+                .is_ok_and(|l: Layout| l.nooks[0].items == files[1..])
+        }),
+        "out of the nook"
+    );
+    release_all(&sb, &mut app, &files[1..]);
+}
+
+#[test]
+fn opening_a_missing_file_records_a_couldnt_open_that_notification() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window(&app);
+
+    ask(hwnd, TEST_OPEN_MISSING);
+
+    assert!(
+        eventually(Duration::from_secs(10), || notifications(&sb)
+            .contains("Couldn't open that")),
+        "{}",
+        notifications(&sb)
+    );
+    // The log names the failure and its code, never the file.
+    let log = log_text(&sb);
+    assert!(log.contains("Couldn't open an item"), "{log}");
+    assert!(!log.contains("absent"), "{log}");
     release_all(&sb, &mut app, &files);
 }
