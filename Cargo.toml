@@ -11,3 +11,33 @@ license = "MIT"
 lto = true
 codegen-units = 1
 strip = true
+
+# nookery-ui's drawing and font crates, built for size: they don't run hot for a settings
+# window, and it saves over a megabyte (see the UI process plan's Task 5). nookery.exe uses
+# none of them.
+[profile.release.package.i-slint-core]
+opt-level = "s"
+[profile.release.package.i-slint-common]
+opt-level = "s"
+[profile.release.package.i-slint-backend-winit]
+opt-level = "s"
+[profile.release.package.i-slint-backend-selector]
+opt-level = "s"
+[profile.release.package.i-slint-renderer-software]
+opt-level = "s"
+[profile.release.package.resvg]
+opt-level = "s"
+[profile.release.package.usvg]
+opt-level = "s"
+[profile.release.package.image]
+opt-level = "s"
+[profile.release.package.harfrust]
+opt-level = "s"
+[profile.release.package.tiny-skia]
+opt-level = "s"
+[profile.release.package.tiny-skia-path]
+opt-level = "s"
+[profile.release.package.png]
+opt-level = "s"
+[profile.release.package.zune-jpeg]
+opt-level = "s"

@@ -62,6 +62,18 @@ fn main() {
         ),
         ("status_is_kept", status_is_kept),
         (
+            "a_window_that_cant_be_made_ends_it_with_6",
+            a_window_that_cant_be_made_ends_it_with_6,
+        ),
+        (
+            "no_hello_in_time_ends_it_with_7",
+            no_hello_in_time_ends_it_with_7,
+        ),
+        (
+            "the_font_is_segoe_ui_variable_or_segoe_ui",
+            the_font_is_segoe_ui_variable_or_segoe_ui,
+        ),
+        (
             "focus_goes_with_commands_that_show_things",
             focus_goes_with_commands_that_show_things,
         ),
@@ -71,6 +83,7 @@ fn main() {
             exe_the_connections_end_ends_it,
         ),
         ("exe_close_ends_it", exe_close_ends_it),
+        ("exe_no_hello_exits_7", exe_no_hello_exits_7),
         (
             "exe_alone_starts_nookery_and_exits",
             exe_alone_starts_nookery_and_exits,
@@ -102,7 +115,7 @@ fn main() {
 }
 
 /// Windows whose `on_empty` counts its calls.
-fn windows() -> (Rc<Windows>, Rc<Cell<u32>>) {
+fn new_windows() -> (Rc<Windows>, Rc<Cell<u32>>) {
     let emptied = Rc::new(Cell::new(0));
     let count = emptied.clone();
     (
@@ -161,7 +174,7 @@ fn arguments_parse() {
 
 fn each_kind_opens_one_window() {
     for kind in Kind::ALL {
-        let (windows, _) = windows();
+        let (windows, _) = new_windows();
         windows.open(kind).unwrap();
         assert!(windows.is_open(kind));
         assert_eq!(windows.open_count(), 1);
@@ -174,7 +187,7 @@ fn each_kind_opens_one_window() {
 }
 
 fn a_second_request_brings_the_open_window_forward() {
-    let (windows, emptied) = windows();
+    let (windows, emptied) = new_windows();
     windows.open(Kind::Settings).unwrap();
     windows.open(Kind::Settings).unwrap();
     assert_eq!(windows.made(Kind::Settings), 1);
@@ -184,7 +197,7 @@ fn a_second_request_brings_the_open_window_forward() {
 }
 
 fn closing_the_last_window_ends_the_loop() {
-    let (windows, emptied) = windows();
+    let (windows, emptied) = new_windows();
     windows.open(Kind::Settings).unwrap();
     windows.open(Kind::Tidy).unwrap();
     close(&windows, Kind::Tidy);
@@ -196,7 +209,7 @@ fn closing_the_last_window_ends_the_loop() {
 }
 
 fn a_closed_window_opens_again() {
-    let (windows, _) = windows();
+    let (windows, _) = new_windows();
     windows.open(Kind::Welcome).unwrap();
     windows.open(Kind::Tidy).unwrap();
     close(&windows, Kind::Welcome);
@@ -211,8 +224,8 @@ fn a_closed_window_opens_again() {
 }
 
 fn no_window_before_hello() {
-    let (windows, _) = windows();
-    let session = Session::new(windows.clone(), Some(Kind::Settings), None);
+    let (windows, _) = new_windows();
+    let session = Session::new(windows.clone(), None, Some(Kind::Settings), None);
     session.on_message(ToUi::Open {
         window: WindowRequest::Tidy,
     });
@@ -223,8 +236,8 @@ fn no_window_before_hello() {
 
 fn hello_opens_the_window_asked_for() {
     for kind in Kind::ALL {
-        let (windows, _) = windows();
-        let session = Session::new(windows.clone(), Some(kind), None);
+        let (windows, _) = new_windows();
+        let session = Session::new(windows.clone(), None, Some(kind), None);
         session.on_message(hello());
         assert!(windows.is_open(kind));
         assert_eq!(windows.open_count(), 1);
@@ -242,8 +255,8 @@ fn hello_opens_the_window_asked_for() {
 }
 
 fn open_requests_after_hello() {
-    let (windows, _) = windows();
-    let session = Session::new(windows.clone(), Some(Kind::Welcome), None);
+    let (windows, _) = new_windows();
+    let session = Session::new(windows.clone(), None, Some(Kind::Welcome), None);
     session.on_message(hello());
     session.on_message(ToUi::Open {
         window: WindowRequest::Settings {
@@ -261,8 +274,8 @@ fn open_requests_after_hello() {
 }
 
 fn close_closes_every_window() {
-    let (windows, emptied) = windows();
-    let session = Session::new(windows.clone(), Some(Kind::Settings), None);
+    let (windows, emptied) = new_windows();
+    let session = Session::new(windows.clone(), None, Some(Kind::Settings), None);
     session.on_message(hello());
     session.on_message(ToUi::Open {
         window: WindowRequest::Tidy,
@@ -275,8 +288,8 @@ fn close_closes_every_window() {
 }
 
 fn another_protocol_shows_nothing_and_exits_3() {
-    let (windows, emptied) = windows();
-    let session = Session::new(windows.clone(), Some(Kind::Settings), None);
+    let (windows, emptied) = new_windows();
+    let session = Session::new(windows.clone(), None, Some(Kind::Settings), None);
     session.on_message(ToUi::Hello {
         protocol: PROTOCOL + 1,
         version: "9.9.9".into(),
@@ -291,8 +304,8 @@ fn another_protocol_shows_nothing_and_exits_3() {
 }
 
 fn the_connections_end_closes_every_window() {
-    let (windows, emptied) = windows();
-    let session = Session::new(windows.clone(), Some(Kind::Tidy), None);
+    let (windows, emptied) = new_windows();
+    let session = Session::new(windows.clone(), None, Some(Kind::Tidy), None);
     session.on_message(hello());
     assert_eq!(windows.open_count(), 1);
     session.on_closed();
@@ -301,8 +314,8 @@ fn the_connections_end_closes_every_window() {
 }
 
 fn status_is_kept() {
-    let (windows, _) = windows();
-    let session = Session::new(windows.clone(), None, None);
+    let (windows, _) = new_windows();
+    let session = Session::new(windows.clone(), None, None, None);
     session.on_message(hello());
     let status = Status {
         version: "1.2.3".into(),
@@ -311,6 +324,55 @@ fn status_is_kept() {
     session.on_message(ToUi::Status(status.clone()));
     assert_eq!(session.status().as_ref(), Some(&status));
     assert_eq!(windows.open_count(), 0, "no window was asked for");
+}
+
+fn a_window_that_cant_be_made_ends_it_with_6() {
+    // With another window open, it goes on.
+    let (windows, emptied) = new_windows();
+    let session = Session::new(windows.clone(), None, Some(Kind::Tidy), None);
+    session.on_message(hello());
+    session.window_failed();
+    assert_eq!(windows.open_count(), 1);
+    assert_eq!(emptied.get(), 0);
+    assert_eq!(session.exit_code(), exit::OK);
+    windows.close_all();
+    // With none open, it ends.
+    let (windows, emptied) = new_windows();
+    let session = Session::new(windows.clone(), None, None, None);
+    session.on_message(hello());
+    session.window_failed();
+    assert_eq!(emptied.get(), 1);
+    assert_eq!(session.exit_code(), exit::NO_WINDOW);
+    assert_eq!(session.command(Command::NewNook), None, "no link in tests");
+}
+
+fn no_hello_in_time_ends_it_with_7() {
+    let (windows, emptied) = new_windows();
+    let session = Session::new(windows.clone(), None, Some(Kind::Settings), None);
+    session.hello_timed_out();
+    assert_eq!(emptied.get(), 1);
+    assert_eq!(session.exit_code(), exit::NO_HELLO);
+    // After a Hello the timer changes nothing.
+    let (windows, emptied) = new_windows();
+    let session = Session::new(windows.clone(), None, Some(Kind::Settings), None);
+    session.on_message(hello());
+    session.hello_timed_out();
+    assert_eq!(windows.open_count(), 1);
+    assert_eq!(emptied.get(), 0);
+    assert_eq!(session.exit_code(), exit::OK);
+    windows.close_all();
+}
+
+fn the_font_is_segoe_ui_variable_or_segoe_ui() {
+    let family = nookery_ui::windows::font_family();
+    assert!(
+        family == "Segoe UI Variable Text" || family == "Segoe UI",
+        "{family}"
+    );
+    let (windows, _) = new_windows();
+    windows.open(Kind::Settings).unwrap();
+    assert_eq!(windows.font_family(Kind::Settings).as_deref(), Some(family));
+    windows.close_all();
 }
 
 fn focus_goes_with_commands_that_show_things() {
@@ -429,6 +491,18 @@ fn exe_close_ends_it() {
     std::thread::sleep(Duration::from_millis(500));
     write_frame(&mut input, &ToUi::Close).unwrap();
     assert_eq!(wait_exit(&mut child, Duration::from_secs(5)), exit::OK);
+}
+
+fn exe_no_hello_exits_7() {
+    let started = Instant::now();
+    let mut child = start(&["--window", "settings", "--parent", "1", "--sandbox"]);
+    let _out = read_hello(&mut child);
+    let _input = child.stdin.take().unwrap(); // held open, silent
+    assert_eq!(
+        wait_exit(&mut child, Duration::from_secs(20)),
+        exit::NO_HELLO
+    );
+    assert!(started.elapsed() >= Duration::from_secs(9));
 }
 
 fn exe_alone_starts_nookery_and_exits() {

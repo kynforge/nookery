@@ -5,7 +5,7 @@
 //! style's light or dark colours (`DWMWA_USE_IMMERSIVE_DARK_MODE`). No Mica: the software
 //! renderer presents opaque pixels, so windows get the style's solid background.
 
-use crate::ui::{SettingsWindow, Shell, TidyWindow, WelcomeWindow};
+use crate::ui::{SettingsWindow, Shell, Theme, TidyWindow, WelcomeWindow};
 use nookery_ipc::WindowRequest;
 use slint::{CloseRequestResponse, ComponentHandle, PhysicalPosition, PlatformError};
 use std::cell::{Cell, RefCell};
@@ -86,6 +86,22 @@ impl Slot {
     fn dark(&self) -> bool {
         self.shell(|s| s.get_dark())
     }
+
+    fn set_font_family(&self, family: &str) {
+        match self {
+            Slot::Settings(w) => w.global::<Theme>().set_font_family(family.into()),
+            Slot::Welcome(w) => w.global::<Theme>().set_font_family(family.into()),
+            Slot::Tidy(w) => w.global::<Theme>().set_font_family(family.into()),
+        }
+    }
+
+    fn font_family(&self) -> String {
+        match self {
+            Slot::Settings(w) => w.global::<Theme>().get_font_family().into(),
+            Slot::Welcome(w) => w.global::<Theme>().get_font_family().into(),
+            Slot::Tidy(w) => w.global::<Theme>().get_font_family().into(),
+        }
+    }
 }
 
 /// The process's windows. Lives on the Slint thread.
@@ -148,6 +164,15 @@ impl Windows {
             Kind::Tidy => Slot::Tidy(TidyWindow::new()?),
         };
         slot.shell(|s| s.set_sandbox(self.sandbox));
+        slot.set_font_family(font_family());
+        let me = self.me.clone();
+        slot.shell(|s| {
+            s.on_dark_changed(move |dark| {
+                if let Some(windows) = me.upgrade() {
+                    windows.with_window(kind, |w| use_dark_title_bar(w, dark));
+                }
+            })
+        });
         let me = self.me.clone();
         slot.window().on_close_requested(move || {
             if let Some(windows) = me.upgrade() {
@@ -191,12 +216,67 @@ impl Windows {
         self.made.get()[kind.index()]
     }
 
+    /// The font family the window of `kind` draws in, if one was made.
+    pub fn font_family(&self, kind: Kind) -> Option<String> {
+        self.slots.borrow()[kind.index()]
+            .as_ref()
+            .map(|s| s.font_family())
+    }
+
     /// Runs `f` with the window of `kind`, if one was made.
     pub fn with_window<R>(&self, kind: Kind, f: impl FnOnce(&slint::Window) -> R) -> Option<R> {
         self.slots.borrow()[kind.index()]
             .as_ref()
             .map(|s| f(s.window()))
     }
+}
+
+/// The family the windows draw in: Segoe UI Variable Text, or Segoe UI where it isn't
+/// installed (before Windows 11). Slint's font lookup takes one name and falls back to the
+/// system's default, so the check is made here, once, through GDI's list of families.
+pub fn font_family() -> &'static str {
+    static FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| {
+        if font_installed("Segoe UI Variable Text") {
+            "Segoe UI Variable Text"
+        } else {
+            "Segoe UI"
+        }
+    })
+}
+
+fn font_installed(family: &str) -> bool {
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::Graphics::Gdi::{
+        DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, LOGFONTW, ReleaseDC, TEXTMETRICW,
+    };
+    unsafe extern "system" fn found(
+        _: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        seen: LPARAM,
+    ) -> i32 {
+        // SAFETY: `seen` is the `bool` passed below, alive for the call.
+        unsafe { *(seen as *mut bool) = true };
+        0 // one is enough
+    }
+    let mut font: LOGFONTW = unsafe { std::mem::zeroed() };
+    font.lfCharSet = DEFAULT_CHARSET;
+    for (slot, c) in font
+        .lfFaceName
+        .iter_mut()
+        .zip(family.encode_utf16().take(31))
+    {
+        *slot = c;
+    }
+    let mut seen = false;
+    // SAFETY: the screen DC, released below; a callback that only sets `seen`.
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        EnumFontFamiliesExW(dc, &font, Some(found), &mut seen as *mut bool as LPARAM, 0);
+        ReleaseDC(std::ptr::null_mut(), dc);
+    }
+    seen
 }
 
 /// The window's HWND, once winit has made it (`None` on the testing backend).

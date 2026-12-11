@@ -31,6 +31,12 @@ pub mod exit {
     pub const NO_RENDERER: i32 = 4;
     /// Started on its own, it couldn't start `nookery.exe`.
     pub const NO_MAIN: i32 = 5;
+    /// A window couldn't be made, and none was open.
+    pub const NO_WINDOW: i32 = 6;
+    /// The main process's `Hello` didn't come within `link::HELLO_WAIT`.
+    pub const NO_HELLO: i32 = 7;
+    /// The connection's threads couldn't start.
+    pub const NO_LINK: i32 = 8;
 }
 
 /// What the command line asks for.

@@ -21,9 +21,14 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::rc::Rc;
 
-/// What the Slint thread knows of the main process: the windows, and the latest `Status`.
+/// How long the UI waits for the main process's `Hello` before it gives up and exits.
+pub const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the Slint thread knows of the main process: the windows, the latest `Status`, and the
+/// link to send it commands (none in tests on the testing backend).
 pub struct Session {
     windows: Rc<Windows>,
+    link: RefCell<Option<Link>>,
     /// The window from the command line, opened once `Hello` matches.
     first: Cell<Option<Kind>>,
     /// The nook Settings was asked to open at (its page comes in a later task).
@@ -34,9 +39,15 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(windows: Rc<Windows>, first: Option<Kind>, nook: Option<String>) -> Session {
+    pub fn new(
+        windows: Rc<Windows>,
+        link: Option<Link>,
+        first: Option<Kind>,
+        nook: Option<String>,
+    ) -> Session {
         Session {
             windows,
+            link: RefCell::new(link),
             first: Cell::new(first),
             nook: RefCell::new(nook),
             hello: Cell::new(false),
@@ -82,10 +93,45 @@ impl Session {
     }
 
     fn open(&self, kind: Kind) {
-        // A window that can't be made ends nothing else; with none open the loop ends.
-        if self.windows.open(kind).is_err() && self.windows.open_count() == 0 {
+        if self.windows.open(kind).is_err() {
+            self.window_failed();
+        }
+    }
+
+    /// A window couldn't be made: logged; with no other window open, the process ends with
+    /// [`exit::NO_WINDOW`].
+    pub fn window_failed(&self) {
+        self.log("The settings window couldn't open a window.", None);
+        if self.windows.open_count() == 0 {
+            self.exit_code.set(exit::NO_WINDOW);
             self.windows.close_all();
         }
+    }
+
+    /// [`HELLO_WAIT`] has passed since the start: without the main process's `Hello`, the
+    /// process ends with [`exit::NO_HELLO`].
+    pub fn hello_timed_out(&self) {
+        if !self.hello.get() {
+            self.exit_code.set(exit::NO_HELLO);
+            self.windows.close_all();
+        }
+    }
+
+    /// Asks the main process to run `command` (see [`Link::command`]). `None` without a link.
+    pub fn command(&self, command: Command) -> Option<u32> {
+        self.link.borrow().as_ref().map(|l| l.command(command))
+    }
+
+    /// A line for the main process's log (see [`Link::log`]).
+    pub fn log(&self, message: &'static str, code: Option<u32>) {
+        if let Some(link) = self.link.borrow().as_ref() {
+            link.log(message, code);
+        }
+    }
+
+    /// The link, for closing at exit.
+    pub fn take_link(&self) -> Option<Link> {
+        self.link.borrow_mut().take()
     }
 
     pub fn windows(&self) -> &Rc<Windows> {
@@ -131,21 +177,22 @@ pub struct Link {
 
 impl Link {
     /// Starts the connection over `read` and `write` and sends `Hello`. `on_message` and
-    /// `on_closed` run on the reader thread.
+    /// `on_closed` run on the reader thread. An error if the connection's threads couldn't
+    /// start.
     pub fn start(
         parent: u32,
         read: impl io::Read + Send + 'static,
         write: impl io::Write + Send + 'static,
         on_message: impl Fn(ToUi) + Send + 'static,
         on_closed: impl FnOnce() + Send + 'static,
-    ) -> Link {
-        let connection = Connection::new(read, write, on_message, move |_| on_closed());
+    ) -> io::Result<Link> {
+        let connection = Connection::try_new(read, write, on_message, move |_| on_closed())?;
         connection.send(ToMain::Hello { protocol: PROTOCOL });
-        Link {
+        Ok(Link {
             connection,
             parent,
             seq: Cell::new(0),
-        }
+        })
     }
 
     /// Asks the main process to run `command`; its `Outcome` comes back with the returned

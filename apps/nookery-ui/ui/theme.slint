@@ -4,8 +4,9 @@ import { Palette, Switch } from "std-widgets.slint";
 
 export global Theme {
     // Segoe UI Variable is a system font (its licence doesn't allow bundling it), so it is
-    // named, not imported. The software renderer finds it through the system's fonts.
-    out property <string> font-family: "Segoe UI Variable Text";
+    // named, not imported. The software renderer finds it through the system's fonts. Rust
+    // sets "Segoe UI" instead where Segoe UI Variable isn't installed (windows.rs).
+    in-out property <string> font-family: "Segoe UI Variable Text";
     out property <length> body-size: 14px;
     out property <length> caption-size: 12px;
 }

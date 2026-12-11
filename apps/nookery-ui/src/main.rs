@@ -2,7 +2,8 @@
 
 #![windows_subsystem = "windows"]
 
-use nookery_ui::link::{Link, Session};
+use nookery_ipc::{PROTOCOL, ToMain};
+use nookery_ui::link::{HELLO_WAIT, Link, Session};
 use nookery_ui::windows::Windows;
 use nookery_ui::{Args, exit};
 use std::rc::Rc;
@@ -34,7 +35,7 @@ fn run() -> i32 {
     set_app_id();
 
     let selected = select_renderer();
-    let link = Link::start(
+    let Ok(link) = Link::start(
         parent,
         std::io::stdin(),
         std::io::stdout(),
@@ -56,7 +57,19 @@ fn run() -> i32 {
                 });
             });
         },
-    );
+    ) else {
+        // No threads to send with: say hello and why straight down the pipe, then go.
+        let mut out = std::io::stdout();
+        let _ = nookery_ipc::write_frame(&mut out, &ToMain::Hello { protocol: PROTOCOL });
+        let _ = nookery_ipc::write_frame(
+            &mut out,
+            &ToMain::Log {
+                message: "The settings window couldn't start its connection.".into(),
+                code: None,
+            },
+        );
+        return exit::NO_LINK;
+    };
     if selected.is_err() {
         link.log("The settings window couldn't start its renderer.", None);
         link.close(FLUSH_WAIT);
@@ -66,17 +79,22 @@ fn run() -> i32 {
     let windows = Windows::new(args.sandbox, || {
         let _ = slint::quit_event_loop();
     });
-    let session = Rc::new(Session::new(windows, args.window, args.nook));
+    let session = Rc::new(Session::new(windows, Some(link), args.window, args.nook));
     SESSION.with(|s| {
         let _ = s.set(session.clone());
     });
-    if slint::run_event_loop_until_quit().is_err() {
-        link.log("The settings window's event loop failed.", None);
+    let waiting = session.clone();
+    slint::Timer::single_shot(HELLO_WAIT, move || waiting.hello_timed_out());
+    let code = if slint::run_event_loop_until_quit().is_err() {
+        session.log("The settings window's event loop failed.", None);
+        exit::NO_RENDERER
+    } else {
+        session.exit_code()
+    };
+    if let Some(link) = session.take_link() {
         link.close(FLUSH_WAIT);
-        return exit::NO_RENDERER;
     }
-    link.close(FLUSH_WAIT);
-    session.exit_code()
+    code
 }
 
 /// Slint's winit backend with its software renderer, chosen in code so `SLINT_BACKEND` can't

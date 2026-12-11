@@ -11,6 +11,8 @@ export global Shell {
     in property <bool> sandbox;
     // The Fluent style picked its dark colours (for the title bar).
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    // The colour scheme changed (the system's light or dark setting): the title bar follows.
+    callback dark-changed(bool);
     // The size the window opens at, so it can be placed before it is shown.
     in-out property <length> natural-width;
     in-out property <length> natural-height;
@@ -23,6 +25,10 @@ component NookeryWindow inherits Window {
     in property <length> natural-height: 560px;
     preferred-width: root.natural-width;
     preferred-height: root.natural-height;
+    property <bool> dark: Shell.dark;
+    changed dark => {
+        Shell.dark-changed(self.dark);
+    }
     init => {
         Shell.natural-width = root.natural-width;
         Shell.natural-height = root.natural-height;
