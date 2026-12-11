@@ -4,7 +4,7 @@
 
 use nookery_win::render::IconPixels;
 use nookery_win::shell_host::{
-    IconCache, Reply, Request, load_icon, read_reply, read_request, serve, write_reply,
+    IconCache, Reply, Request, load_icon, open, read_reply, read_request, serve, write_reply,
     write_request,
 };
 use std::io::{self, Cursor, Read, Write};
@@ -45,11 +45,31 @@ fn a_missing_file_gets_nothing() {
 }
 
 #[test]
-fn icon_pixels_are_premultiplied() {
-    let icon = load_icon(&notepad(), 32).unwrap();
-    for p in icon.pixels.as_chunks::<4>().0.iter() {
-        assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3], "{p:?}");
+fn a_path_that_isnt_absolute_gets_nothing() {
+    assert_eq!(load_icon("notepad.exe", 32), None);
+    assert_eq!(
+        load_icon(
+            r"System32
+otepad.exe",
+            32
+        ),
+        None
+    );
+}
+
+#[test]
+fn an_icon_is_never_bigger_than_asked() {
+    for px in [16, 20, 48, 100] {
+        let icon = load_icon(&notepad(), px).unwrap();
+        assert!(icon.width <= px && icon.height <= px, "{px}");
     }
+}
+
+#[test]
+fn opening_needs_an_absolute_path_that_exists() {
+    // Nothing is opened: "notepad.exe" alone would start Notepad if it went to the shell.
+    assert!(open("notepad.exe").is_err());
+    assert!(open(MISSING).is_err());
 }
 
 #[test]

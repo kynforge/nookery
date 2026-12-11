@@ -16,6 +16,11 @@ pub mod protocol;
 mod server;
 
 pub use cache::{IconCache, MAX_BYTES, MAX_ENTRIES};
-pub use client::{IconReply, ShellHost, VERB};
+pub use client::{HANG, IconReply, ShellHost, VERB};
 pub use protocol::{Reply, Request, read_reply, read_request, write_reply, write_request};
-pub use server::{IDLE, MAX_ICON_PX, host_main, load_icon, serve};
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use server::TEST_HANG_PATH;
+pub use server::{IDLE, MAX_ICON_PX, serve};
+#[doc(hidden)]
+pub use server::{host_main, load_icon, open};

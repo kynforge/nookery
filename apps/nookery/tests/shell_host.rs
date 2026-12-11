@@ -37,8 +37,15 @@ fn host() -> (ShellHost, Receiver<()>, Logged) {
     (host, woken, logged)
 }
 
-/// Waits until `n` replies have arrived in all.
+/// Waits until exactly `n` replies have arrived in all.
 fn replies(host: &ShellHost, woken: &Receiver<()>, n: usize) -> Vec<IconReply> {
+    let got = at_least(host, woken, n);
+    assert_eq!(got.len(), n, "more replies than requests");
+    got
+}
+
+/// Waits until at least `n` replies have arrived, and returns all that have.
+fn at_least(host: &ShellHost, woken: &Receiver<()>, n: usize) -> Vec<IconReply> {
     let deadline = Instant::now() + WAIT;
     let mut got = Vec::new();
     while got.len() < n {
@@ -50,7 +57,6 @@ fn replies(host: &ShellHost, woken: &Receiver<()>, n: usize) -> Vec<IconReply> {
         assert!(!left.is_zero(), "only {} of {n} replies came", got.len());
         let _ = woken.recv_timeout(left);
     }
-    assert_eq!(got.len(), n, "more replies than requests");
     got
 }
 
@@ -94,11 +100,13 @@ fn an_icon_request_is_answered_by_a_real_helper() {
 
 #[test]
 fn opening_a_missing_file_logs_an_error_code_and_no_path() {
-    let (host, woken, logged) = host();
+    let (host, _woken, logged) = host();
     host.open(MISSING);
-    // Replies come back in order, so once this icon is answered the open has been too.
-    host.request_icon(MISSING, 16);
-    replies(&host, &woken, 1);
+    let deadline = Instant::now() + WAIT;
+    while logged.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the open was never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let lines = logged.lock().unwrap().clone();
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -119,9 +127,10 @@ fn killing_the_helper_mid_request_gives_blank_icons_and_the_next_request_starts_
     for i in 0..N {
         host.request_icon(&notepad(), 16 + i as u32);
     }
-    let mut got = replies(&host, &woken, 1);
+    let mut got = at_least(&host, &woken, 1);
     kill(first);
-    got.extend(replies(&host, &woken, N - 1));
+    let rest = N - got.len();
+    got.extend(replies(&host, &woken, rest));
 
     assert_eq!(got.len(), N, "every request is answered once");
     assert!(got.iter().any(|r| r.icon.is_none()), "some were cut off");
@@ -171,4 +180,64 @@ fn a_helper_that_cannot_start_gives_blank_icons() {
     let lines = logged.lock().unwrap().clone();
     assert!(lines.iter().any(|(_, code)| code.is_some()), "{lines:?}");
     assert!(lines.iter().all(|(m, _)| !m.contains("definitely")));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_helper_that_stops_answering_is_ended_and_opens_dont_wait_for_it() {
+    use nookery_win::shell_host::TEST_HANG_PATH;
+
+    let (host, woken, logged) = host();
+    host.set_hang_limit(Duration::from_secs(2));
+    host.request_icon(&notepad(), 32);
+    assert!(replies(&host, &woken, 1)[0].icon.is_some());
+    let first = host.helper_pid().unwrap();
+
+    let asked = Instant::now();
+    host.request_icon(TEST_HANG_PATH, 32);
+    host.request_icon(&notepad(), 48);
+
+    // An open goes to its own helper, so it's answered while the icon helper hangs.
+    host.open(MISSING);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !logged
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(m, _)| m == "Couldn't open an item.")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the open waited behind the hung icon"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the open came back first"
+    );
+    assert_ne!(host.open_helper_pid(), Some(first));
+
+    // The watchdog ends the stuck helper: both icons in flight come back blank.
+    let got = replies(&host, &woken, 2);
+    assert!(got.iter().all(|r| r.icon.is_none()));
+    assert!(asked.elapsed() >= Duration::from_secs(2));
+    assert!(
+        exits_within(first, Duration::from_secs(5)),
+        "the stuck helper was ended"
+    );
+    assert!(
+        logged
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "The shell helper stopped answering.")
+    );
+
+    host.request_icon(&notepad(), 48);
+    assert!(
+        replies(&host, &woken, 1)[0].icon.is_some(),
+        "a new helper answers"
+    );
+    assert_ne!(host.helper_pid(), Some(first));
 }
