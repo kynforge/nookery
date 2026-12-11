@@ -40,15 +40,16 @@
 //! Settings, or a left-click on the icon), a nook's menu, a second start, or the UI itself.
 //! Its commands arrive at the hidden window (`WM_UI`) and run when the app is free, as the
 //! tray's do; each new [`Status`] is sent to it from `on_status_changed`. If the UI can't be
-//! started, "Tidy my desktop…" falls back to a task dialog, run from the hidden window with
-//! the app not borrowed (`show_tidy`), until the UI plan's Task 8 removes it.
+//! started, the tray says so ("Nookery couldn't open that window") and the log has the code:
+//! the main process itself shows no dialog. Welcome opens at the start when Nookery hasn't
+//! welcomed anyone yet, or when there are no nooks and the start isn't `--background`.
 //!
 //! Still to come with the ship plan: Start with Windows and the 0.1.4 import, refused here
 //! until then.
 
 use crate::commands::{
-    self, Command, ListenerId, NookChange, NookColour, NookSummary, Outcome, SettingChange, Status,
-    TidyChoice, TidyPlan, WindowRequest,
+    Command, ListenerId, NookChange, NookColour, NookSummary, Outcome, SettingChange, Status,
+    TidyPlan, WindowRequest,
 };
 use crate::menus::{self, ItemCommand, NookCommand, TrayCommand};
 use crate::tray::{self, Tray};
@@ -92,9 +93,9 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EndMenu, GetCursorPos, GetWindowRect,
     IsWindowVisible, KillTimer, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, SetTimer, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
-    WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    RegisterClassExW, SetTimer, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -243,7 +244,9 @@ mod test_messages {
     pub const NOOK_SETTINGS: u32 = WM_APP + 46;
     /// Development builds: the UI process's id, or 0 when none runs.
     pub const UI_PID: u32 = WM_APP + 47;
-    pub const LAST: u32 = UI_PID;
+    /// Development builds: the tray's "Tidy my desktop…".
+    pub const TRAY_TIDY: u32 = WM_APP + 48;
+    pub const LAST: u32 = TRAY_TIDY;
 
     /// The commands `COMMAND` runs, by wParam.
     #[cfg(any(debug_assertions, feature = "measure"))]
@@ -322,9 +325,6 @@ struct Inbox {
     explorer: Cell<bool>,
     end_session: Cell<bool>,
     double_click: Cell<bool>,
-    /// "Tidy my desktop…" was chosen and the UI couldn't start: its dialog shows once the app
-    /// is free.
-    tidy: Cell<bool>,
     /// The UI process sent something, or its connection ended.
     ui: Cell<bool>,
     /// A left-click on the tray icon: Settings.
@@ -411,7 +411,9 @@ fn install_console_handler() {
 
 /// Runs the app until it exits: the start (as `App.OnStartup` and `NookManager.Start`), then
 /// the message loop. `instance` is the single-instance lock, held until this returns.
-pub fn run(instance: Instance, signals: Arc<Signals>) -> i32 {
+/// Runs the app until it's closed. `background`: started with `--background` (as Start with
+/// Windows will), so Welcome doesn't open just because there are no nooks.
+pub fn run(instance: Instance, signals: Arc<Signals>, background: bool) -> i32 {
     let sandbox = places::is_sandbox();
     if sandbox {
         log::line("Running in a sandbox (NOOKERY_SANDBOX).");
@@ -486,6 +488,7 @@ pub fn run(instance: Instance, signals: Arc<Signals>) -> i32 {
             .on_status_changed(Box::new(record_status_change));
     }
     app.borrow_mut().start();
+    app.borrow_mut().welcome_at_start(background);
     // A request that came in before the window existed.
     pump(hwnd);
 
@@ -704,7 +707,9 @@ pub struct App {
     /// The status the listeners last heard.
     last_status: Option<Status>,
     /// Looks set ahead of the layout, by nook id: the engine hears of them once, when the
-    /// save timer fires or before anything else changes, rather than on every slider step.
+    /// save timer fires or before anything else changes (Tidy, Undo, Put everything back,
+    /// Explorer restarting, exit), rather than on every slider step. Only looks wait here:
+    /// a crash can lose a colour or a transparency, never anything that decides what's hidden.
     looks_ahead: HashMap<String, Looks>,
     /// The UI process (Settings, Welcome, Tidy), while one runs.
     ui: UiHost,
@@ -865,6 +870,14 @@ impl App {
         self.save_now();
         self.sync_windows();
         self.apply_quick_hide();
+    }
+
+    /// `OnStartup`'s rule: Welcome when no one has been welcomed yet, or when there are no
+    /// nooks to show that Nookery runs (unless it started in the background).
+    fn welcome_at_start(&mut self, background: bool) {
+        if !self.settings.has_welcomed || (self.engine.layout().nooks.is_empty() && !background) {
+            self.open_window(WindowRequest::Welcome);
+        }
     }
 
     // ---- the engine ---------------------------------------------------------------------------
@@ -1155,7 +1168,6 @@ impl App {
         if self.closed {
             return Outcome::Refused("Nookery is closing".to_owned());
         }
-        let tidy = window == WindowRequest::Tidy;
         if self.ui.replace_if_stuck() {
             self.forget_ui_listener();
         }
@@ -1166,15 +1178,12 @@ impl App {
                     "Couldn't start the settings window.",
                     e.raw_os_error().map(|c| c as u32),
                 );
-                if tidy {
-                    // Shown by the hidden window once the app is free (`show_tidy`): a nook's
-                    // menu chooses this from inside its own call.
-                    INBOX.with(|i| i.tidy.set(true));
-                    unsafe { PostMessageW(self.hwnd, WM_WAKE, 0, 0) };
-                    Outcome::Started
-                } else {
-                    Outcome::Refused("the settings window couldn't start".to_owned())
-                }
+                // No dialog of the main process stands in for it.
+                self.notify(
+                    "Nookery couldn't open that window",
+                    "Try again. If it keeps happening, reinstalling Nookery should fix it.",
+                );
+                Outcome::Refused("the settings window couldn't start".to_owned())
             }
         }
     }
@@ -1207,6 +1216,7 @@ impl App {
     /// Explorer restarted. Windows only tells top-level windows that aren't hidden and owned,
     /// which rules out the nooks while they're hidden, so the hidden window listens for it.
     fn on_explorer_restarted(&mut self) {
+        self.commit_looks();
         log::line("Explorer restarted: re-attaching the nooks to the new desktop.");
         for shown in self.windows.values_mut() {
             shown.window.reattach();
@@ -2544,6 +2554,8 @@ impl App {
     /// `NookManager.Tidy`: every loose item goes into a nook for its category, asking for
     /// admin once if shared ones need it. The layout before is kept for Undo.
     fn tidy(&mut self) -> Outcome {
+        // Its Undo puts back the layout as it stands, looks set ahead included.
+        self.commit_looks();
         // Whatever happens, an older Tidy can't be undone after this one.
         self.before_tidy = None;
         let loose = self.engine.loose_items();
@@ -2582,6 +2594,8 @@ impl App {
     /// `NookManager.Undo`: the layout goes back to before the last Tidy, once what it added
     /// can leave its nooks (shared items need Windows' OK to show again).
     fn undo_tidy(&mut self) -> Outcome {
+        // Looks changed since the Tidy are a change like any other: no Undo after them.
+        self.commit_looks();
         let Some((before, _)) = self.before_tidy.take() else {
             return Outcome::NoUndo;
         };
@@ -2607,6 +2621,7 @@ impl App {
     /// `NookManager.ReleaseEverything`: every item shows again and every nook goes, except
     /// shared shortcuts Windows won't let Nookery show yet, which are told about.
     fn release_everything(&mut self) -> Outcome {
+        self.commit_looks();
         self.before_tidy = None;
         let all = self.engine.release_everything();
         self.after_engine();
@@ -2672,8 +2687,6 @@ impl App {
             ICONS_HIDDEN.store(false, Ordering::SeqCst);
         }
         self.windows.clear();
-        // The Tidy dialog's own loop ends, then this one.
-        tray::close_dialog();
         self.before_tidy = None;
         self.tray.remove();
         unsafe { PostQuitMessage(0) };
@@ -2952,71 +2965,8 @@ fn pump(hwnd: HWND) {
                 unsafe { EndMenu() };
             }
             unsafe { SetTimer(hwnd, RETRY_TIMER, RETRY_MS, None) };
-            return;
         }
     }
-    if INBOX.with(|i| i.tidy.replace(false)) {
-        show_tidy(hwnd, &app);
-    }
-}
-
-/// "Tidy my desktop…" (`TidyWindow`), as task dialogs until the UI plan's Tidy window: the
-/// plan, then "All tidy" with an Undo. Each dialog runs its own loop with the app not
-/// borrowed, so icons, changes, other nooks and the helper's answers go on meanwhile; the app
-/// is borrowed only to act on a button.
-fn show_tidy(hwnd: HWND, app: &Rc<RefCell<App>>) {
-    if let Some(open) = tray::open_dialog() {
-        unsafe { SetForegroundWindow(open) };
-        return;
-    }
-    let plan = match app.try_borrow() {
-        Ok(a) if !a.closed => a.tidy_plan(),
-        _ => return,
-    };
-    let chosen = ask_in_dialog(hwnd, app, &commands::tidy_question(&plan));
-    // Busy (it can't be: nothing else is modal now) or closed meanwhile: nothing more.
-    let act = |command: Command| match app.try_borrow_mut() {
-        Ok(mut a) if !a.closed => Some(a.run_command(command)),
-        _ => None,
-    };
-    match chosen {
-        Some(TidyChoice::Tidy) => {
-            if act(Command::Tidy) != Some(Outcome::Done) {
-                return;
-            }
-            let done = match app.try_borrow() {
-                Ok(a) if !a.closed => commands::tidy_done(
-                    a.engine.layout().claimed().len(),
-                    a.engine.layout().nooks.len(),
-                    a.before_tidy.is_some(),
-                ),
-                _ => return,
-            };
-            if ask_in_dialog(hwnd, app, &done) == Some(TidyChoice::Undo) {
-                act(Command::UndoTidy);
-            }
-        }
-        Some(TidyChoice::NewEmptyNook) => {
-            act(Command::NewNook);
-        }
-        _ => {}
-    }
-}
-
-/// One Tidy dialog. Development builds in a sandbox keep what it said, for tests. If the app
-/// closed while it was open, the close's quit message is posted again, in case the dialog's
-/// loop took it.
-fn ask_in_dialog(hwnd: HWND, app: &Rc<RefCell<App>>, ask: &commands::Ask) -> Option<TidyChoice> {
-    #[cfg(debug_assertions)]
-    if places::is_sandbox() {
-        record_test_line("test-dialogs.txt", &ask.heading, &ask.body);
-    }
-    let chosen = tray::ask(hwnd, ask);
-    if app.try_borrow().map_or(true, |a| a.closed) {
-        unsafe { PostQuitMessage(0) };
-        return None;
-    }
-    chosen
 }
 
 fn show_tray_menu(hwnd: HWND) {
@@ -3376,7 +3326,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         }
         #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::COMMAND => match test_messages::COMMANDS.get(wparam) {
-            Some(command) => commands::outcome_test_code(&a.run_command(command())),
+            Some(command) => crate::commands::outcome_test_code(&a.run_command(command())),
             None => -2,
         },
         #[cfg(debug_assertions)]
@@ -3384,7 +3334,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             Ok(dir) => {
                 let _ = std::fs::write(
                     dir.join("test-status.txt"),
-                    commands::status_test_line(&a.status()),
+                    crate::commands::status_test_line(&a.status()),
                 );
                 0
             }
@@ -3404,6 +3354,11 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         }
         #[cfg(debug_assertions)]
         test_messages::UI_PID => a.ui.pid().map_or(0, |p| p as LRESULT),
+        #[cfg(debug_assertions)]
+        test_messages::TRAY_TIDY => {
+            a.run_tray_command(TrayCommand::Tidy);
+            0
+        }
         #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::DELETE_NOOK => {
             if let Some(id) = first {
@@ -3534,7 +3489,7 @@ fn record_status_change(status: &Status) {
     let Ok(dir) = places::data_dir() else {
         return;
     };
-    let line = commands::status_test_line(status);
+    let line = crate::commands::status_test_line(status);
     let first = line.lines().next().unwrap_or_default();
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)

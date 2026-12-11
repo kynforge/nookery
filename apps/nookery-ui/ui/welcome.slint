@@ -1,0 +1,21 @@
+// Welcome: the Tidy window in welcome mode (0.1.4's `TidyWindow(welcome: true)`), with its
+// own title. Closing it, in any way, tells the main process it has welcomed (windows.rs).
+
+import { NookeryWindow } from "theme.slint";
+import { TidyContent } from "tidy.slint";
+
+export component WelcomeWindow inherits NookeryWindow {
+    window-title: "Welcome to Nookery";
+    natural-width: 520px;
+    natural-height: content.preferred-height;
+    width: 520px;
+    height: content.preferred-height;
+    forward-focus: content;
+    public function focus-content() {
+        content.focus();
+    }
+    content := TidyContent {
+        width: 100%;
+        height: 100%;
+    }
+}

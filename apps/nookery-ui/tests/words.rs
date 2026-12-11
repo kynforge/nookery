@@ -126,3 +126,63 @@ fn the_about_line() {
         "Version 0.2.0. Free. Everything stays on this PC."
     );
 }
+
+#[test]
+fn the_tidy_plan_counts_the_items_and_welcome_says_what_nookery_is() {
+    assert_eq!(
+        words::tidy_plan_body(3, false),
+        "Nookery will sort your 3 desktop items like this:"
+    );
+    assert_eq!(
+        words::tidy_plan_body(1, false),
+        "Nookery will sort your 1 desktop item like this:"
+    );
+    assert_eq!(
+        words::tidy_plan_body(2, true),
+        "Nookery keeps your desktop tidy in labelled glass panels that sit on the desktop, under your windows. Nookery will sort your 2 desktop items like this:"
+    );
+}
+
+#[test]
+fn the_note_mentions_shared_shortcuts_only_when_there_are_some() {
+    let plain = words::tidy_note(0);
+    assert!(plain.starts_with("Your files never move."));
+    assert!(!plain.contains("shared"));
+    assert!(words::tidy_note(1).contains(
+        "1 of these are shortcuts shared with everyone on this PC, so tidying them also tidies them away"
+    ));
+}
+
+#[test]
+fn with_nothing_loose_the_desktop_is_already_tidy() {
+    assert!(words::already_tidy_body(false).starts_with("Your desktop is already tidy"));
+    assert!(
+        words::already_tidy_body(true)
+            .starts_with("Nookery keeps your desktop tidy in labelled glass panels. Your desktop")
+    );
+}
+
+#[test]
+fn all_tidy_counts_items_and_nooks() {
+    assert_eq!(words::tidy_done_body(5, 3), "5 items are now in 3 nooks.");
+    assert_eq!(words::tidy_done_body(1, 1), "1 item is now in 1 nook.");
+}
+
+#[test]
+fn the_start_with_windows_sentence_shows_only_when_the_switch_is_known() {
+    assert_eq!(words::start_with_windows_sentence(None), None);
+    assert!(
+        words::start_with_windows_sentence(Some(true))
+            .unwrap()
+            .starts_with("Nookery starts with Windows")
+    );
+    assert!(
+        words::start_with_windows_sentence(Some(false))
+            .unwrap()
+            .starts_with("Nookery isn't set to start with Windows")
+    );
+    let tips = words::tidy_tips(None);
+    assert!(tips.starts_with("Drag a nook by its title"));
+    assert!(!tips.contains("Start with Windows") && !tips.contains("start with Windows"));
+    assert!(words::tidy_tips(Some(true)).ends_with("(you can change this in Settings)."));
+}

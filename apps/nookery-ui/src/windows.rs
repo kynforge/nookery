@@ -6,15 +6,17 @@
 //! renderer presents opaque pixels, so windows get the style's solid background.
 
 use crate::present::{self, GENERAL};
-use crate::ui::{self, SettingsModel, SettingsWindow, Shell, Theme, TidyWindow, WelcomeWindow};
+use crate::ui::{
+    self, SettingsModel, SettingsWindow, Shell, Theme, TidyModel, TidyWindow, WelcomeWindow,
+};
 use nookery_ipc::WindowRequest;
-use nookery_ipc::{Command, NookChange, SettingChange, Status};
+use nookery_ipc::{Command, NookChange, Outcome, SettingChange, Status};
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, PhysicalSize,
     PlatformError, VecModel,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 
 /// A kind of window.
@@ -137,8 +139,11 @@ pub struct Windows {
     colour_keys: Rc<Throttle<i32>>,
     /// Looks asked for and not yet in a `Status`, by nook id.
     ahead: RefCell<HashMap<String, present::Ahead>>,
-    /// Commands sent and not yet answered by an `Outcome`.
-    in_flight: Rc<Cell<u32>>,
+    /// Commands sent and not yet answered by an `Outcome`, in order (the main process
+    /// answers them in order): the Tidy or Welcome window that sent a `Tidy`, else `None`.
+    unanswered: Rc<RefCell<VecDeque<Option<Kind>>>>,
+    /// Tidy and Welcome show "All tidy": their Tidy ran.
+    tidy_done: Cell<[bool; 3]>,
     /// A title typed and not saved yet: (nook id, text).
     title_draft: RefCell<Option<(String, String)>>,
     /// A page asked for that Settings can't show yet (it isn't made, or the nook isn't in a
@@ -155,8 +160,8 @@ impl Windows {
         on_empty: impl Fn() + 'static,
         send: impl Fn(Command) + 'static,
     ) -> Rc<Windows> {
-        let in_flight = Rc::new(Cell::new(0u32));
-        let counted = in_flight.clone();
+        let unanswered: Rc<RefCell<VecDeque<Option<Kind>>>> = Rc::default();
+        let counted = unanswered.clone();
         Rc::new_cyclic(|me| Windows {
             sandbox,
             slots: RefCell::new([None, None, None]),
@@ -165,7 +170,7 @@ impl Windows {
             shown: Cell::new([false; 3]),
             on_empty: Box::new(on_empty),
             send: Box::new(move |command| {
-                counted.set(counted.get().saturating_add(1));
+                counted.borrow_mut().push_back(None);
                 send(command);
             }),
             status: RefCell::new(None),
@@ -176,7 +181,8 @@ impl Windows {
             look_keys: Rc::new(Throttle::default()),
             colour_keys: Rc::new(Throttle::default()),
             ahead: RefCell::new(HashMap::new()),
-            in_flight,
+            unanswered,
+            tidy_done: Cell::new([false; 3]),
             title_draft: RefCell::new(None),
             pending_page: RefCell::new(None),
             me: me.clone(),
@@ -189,14 +195,26 @@ impl Windows {
         if let Some(Slot::Settings(w)) = &self.slots.borrow()[Kind::Settings.index()] {
             self.fill_settings(w);
         }
+        self.fill_tidy(Kind::Tidy);
+        self.fill_tidy(Kind::Welcome);
     }
 
     /// The main process answered a command. With none left unanswered, the last `Status`
     /// says how everything stands (a `Status` always comes before its `Outcome`): nothing is
     /// held ahead any more, so a refused change goes back.
-    pub fn answered(&self) {
-        let left = self.in_flight.get().saturating_sub(1);
-        self.in_flight.set(left);
+    /// A `Tidy` that worked turns the window that asked into "All tidy", read from that
+    /// `Status`.
+    pub fn answered(&self, outcome: &Outcome) {
+        let asked = self.unanswered.borrow_mut().pop_front().flatten();
+        if let Some(kind) = asked
+            && *outcome == Outcome::Done
+        {
+            let mut done = self.tidy_done.get();
+            done[kind.index()] = true;
+            self.tidy_done.set(done);
+            self.fill_tidy(kind);
+        }
+        let left = self.unanswered.borrow().len();
         if left == 0 && !self.ahead.borrow().is_empty() {
             self.ahead.borrow_mut().clear();
             if let Some(Slot::Settings(w)) = &self.slots.borrow()[Kind::Settings.index()] {
@@ -228,6 +246,22 @@ impl Windows {
     pub fn settings(&self) -> Option<SettingsWindow> {
         match &self.slots.borrow()[Kind::Settings.index()] {
             Some(Slot::Settings(w)) => Some(w.clone_strong()),
+            _ => None,
+        }
+    }
+
+    /// The Tidy window, if made.
+    pub fn tidy(&self) -> Option<TidyWindow> {
+        match &self.slots.borrow()[Kind::Tidy.index()] {
+            Some(Slot::Tidy(w)) => Some(w.clone_strong()),
+            _ => None,
+        }
+    }
+
+    /// The Welcome window, if made.
+    pub fn welcome(&self) -> Option<WelcomeWindow> {
+        match &self.slots.borrow()[Kind::Welcome.index()] {
+            Some(Slot::Welcome(w)) => Some(w.clone_strong()),
             _ => None,
         }
     }
@@ -279,6 +313,69 @@ impl Windows {
         if m.get_confirm() == "delete" && gone(&m.get_confirm_id()) {
             m.set_confirm("".into());
         }
+    }
+
+    /// Runs `f` with the Tidy or Welcome window's model, if that window is made.
+    fn with_tidy_model(&self, kind: Kind, f: impl FnOnce(&TidyModel<'_>)) {
+        match &self.slots.borrow()[kind.index()] {
+            Some(Slot::Tidy(w)) => f(&w.global::<TidyModel>()),
+            Some(Slot::Welcome(w)) => f(&w.global::<TidyModel>()),
+            _ => {}
+        }
+    }
+
+    /// Puts the latest `Status` into Tidy or Welcome: the plan follows it live.
+    fn fill_tidy(&self, kind: Kind) {
+        let status = self.status.borrow();
+        let view = present::tidy_view(
+            &status.clone().unwrap_or_default(),
+            kind == Kind::Welcome,
+            self.tidy_done.get()[kind.index()],
+        );
+        drop(status);
+        self.with_tidy_model(kind, |m| {
+            m.set_welcome(kind == Kind::Welcome);
+            m.set_state(view.state.name().into());
+            m.set_body(view.body.as_str().into());
+            m.set_rows(ModelRc::new(VecModel::from(
+                view.rows.iter().map(present::tidy_row).collect::<Vec<_>>(),
+            )));
+            m.set_note(view.note.as_str().into());
+            m.set_can_undo(view.can_undo);
+        });
+    }
+
+    /// Tidy's and Welcome's buttons.
+    fn setup_tidy(&self, kind: Kind, m: &TidyModel<'_>) {
+        let me = self.me.clone();
+        m.on_tidy(move || {
+            if let Some(w) = me.upgrade() {
+                w.send(Command::Tidy);
+                if let Some(last) = w.unanswered.borrow_mut().back_mut() {
+                    *last = Some(kind);
+                }
+            }
+        });
+        let me = self.me.clone();
+        m.on_new_nook(move || {
+            if let Some(w) = me.upgrade() {
+                w.send(Command::NewNook);
+                w.close(kind);
+            }
+        });
+        let me = self.me.clone();
+        m.on_undo(move || {
+            if let Some(w) = me.upgrade() {
+                w.send(Command::UndoTidy);
+                w.close(kind);
+            }
+        });
+        let me = self.me.clone();
+        m.on_close(move || {
+            if let Some(w) = me.upgrade() {
+                w.close(kind);
+            }
+        });
     }
 
     /// Sets up a new Settings window: its models, its callbacks, the latest `Status`.
@@ -637,6 +734,18 @@ impl Windows {
             made[i] += 1;
             self.made.set(made);
         }
+        // Each time it opens, Tidy (and Welcome) starts at its plan.
+        if kind != Kind::Settings {
+            let mut done = self.tidy_done.get();
+            done[i] = false;
+            self.tidy_done.set(done);
+            self.fill_tidy(kind);
+            match &self.slots.borrow()[i] {
+                Some(Slot::Tidy(w)) => w.invoke_focus_content(),
+                Some(Slot::Welcome(w)) => w.invoke_focus_content(),
+                _ => {}
+            }
+        }
         let first = self.made.get()[i] == 1 && !self.shown.get()[i];
         let slots = self.slots.borrow();
         let slot = slots[i].as_ref().expect("made above");
@@ -684,8 +793,16 @@ impl Windows {
                 self.setup_settings(&w);
                 Slot::Settings(w)
             }
-            Kind::Welcome => Slot::Welcome(WelcomeWindow::new()?),
-            Kind::Tidy => Slot::Tidy(TidyWindow::new()?),
+            Kind::Welcome => {
+                let w = WelcomeWindow::new()?;
+                self.setup_tidy(kind, &w.global::<TidyModel>());
+                Slot::Welcome(w)
+            }
+            Kind::Tidy => {
+                let w = TidyWindow::new()?;
+                self.setup_tidy(kind, &w.global::<TidyModel>());
+                Slot::Tidy(w)
+            }
         };
         slot.shell(|s| {
             s.set_sandbox(self.sandbox);
@@ -723,8 +840,15 @@ impl Windows {
 
     /// The user closed a window.
     fn closed(&self, kind: Kind) {
+        if !self.is_open(kind) {
+            return;
+        }
         if kind == Kind::Settings {
             self.settle_settings();
+        }
+        // However Welcome closes, it has welcomed.
+        if kind == Kind::Welcome {
+            self.send(Command::Welcomed);
         }
         let mut open = self.open.get();
         open[kind.index()] = false;
@@ -738,6 +862,9 @@ impl Windows {
     pub fn close_all(&self) {
         if self.is_open(Kind::Settings) {
             self.settle_settings();
+        }
+        if self.is_open(Kind::Welcome) {
+            self.send(Command::Welcomed);
         }
         for slot in self.slots.borrow().iter().flatten() {
             let _ = slot.hide();

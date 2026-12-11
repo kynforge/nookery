@@ -72,14 +72,15 @@ fn main() -> ExitCode {
 
     let code = match args.first().map(String::as_str) {
         Some("--release-all") => release_all::run(None),
-        _ => normal_start(),
+        _ => normal_start(args.iter().any(|a| a.eq_ignore_ascii_case("--background"))),
     };
     exit_code(code)
 }
 
 /// The normal start: one copy at a time, and nothing at all while Nooks 0.1.4 is installed.
-/// Then the app runs until it's closed.
-fn normal_start() -> i32 {
+/// Then the app runs until it's closed. `background`: `--background` was passed (Start with
+/// Windows), so Welcome waits for a start someone asked for.
+fn normal_start(background: bool) -> i32 {
     // A development build never runs on the real desktop: it needs a sandbox. Checked before
     // anything else, so it doesn't even write a log line in the real data folder.
     if places::dev_rules() && !places::is_sandbox() {
@@ -121,7 +122,7 @@ fn normal_start() -> i32 {
             e.raw_os_error().map(|c| c as u32),
         );
     }
-    let code = app::run(instance, signals);
+    let code = app::run(instance, signals, background);
     drop(ole);
     code
 }

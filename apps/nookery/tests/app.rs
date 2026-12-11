@@ -39,11 +39,12 @@ fn sandbox() -> TempDir {
     for d in ["user", "shared", "folder"] {
         fs::create_dir(sb.path().join(d)).unwrap();
     }
-    // Quick-hide off, so no test watches the real desktop unless it tests quick-hide.
+    // Quick-hide off, so no test watches the real desktop unless it tests quick-hide; and
+    // welcomed, so no start asks for Welcome (which these tests' missing UI can't show).
     fs::create_dir(sb.path().join("data")).unwrap();
     fs::write(
         sb.path().join("data").join("settings.json"),
-        r#"{"QuickHide": false}"#,
+        r#"{"QuickHide": false, "HasWelcomed": true}"#,
     )
     .unwrap();
     sb
@@ -120,6 +121,9 @@ fn two_nooks(sb: &TempDir) -> Vec<String> {
     files
 }
 
+/// Started as Start with Windows will start it: an empty layout doesn't ask for Welcome.
+const BACKGROUND: &str = "--background";
+
 fn command(sb: &TempDir, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_nookery"));
     c.args(args)
@@ -128,9 +132,9 @@ fn command(sb: &TempDir, args: &[&str]) -> Command {
         .env_remove("NOOKERY_TOPMOST")
         // Rename editors stay open while the user works in another app.
         .env("NOOKERY_TEST_FOCUS", "lenient")
-        // No UI process (whether or not `nookery-ui.exe` has been built): Settings doesn't
-        // open, and "Tidy my desktop…" falls back to its task dialog. `tests/ui.rs` covers the
-        // UI process with a stub.
+        // No UI process (whether or not `nookery-ui.exe` has been built): Settings and "Tidy
+        // my desktop…" don't open, and the tray says so. `tests/ui.rs` covers the UI process
+        // with a stub.
         .env("NOOKERY_UI_EXE", sb.path().join("no-ui.exe"))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -142,7 +146,9 @@ struct App(Child);
 
 impl App {
     fn start(sb: &TempDir) -> App {
-        App(command(sb, &[]).spawn().expect("start nookery.exe"))
+        App(command(sb, &[BACKGROUND])
+            .spawn()
+            .expect("start nookery.exe"))
     }
 
     fn pid(&self) -> u32 {
@@ -380,7 +386,7 @@ fn a_start_while_old_nooks_is_installed_hides_nothing_and_exits_2() {
         .unwrap();
     fs::create_dir(old.path().join("Clearpane.Nooks")).unwrap();
 
-    let mut app = App(command(&sb, &[])
+    let mut app = App(command(&sb, &[BACKGROUND])
         .env("NOOKERY_OLD_NOOKS_ROOT", old.path())
         .spawn()
         .unwrap());
@@ -523,7 +529,7 @@ fn with_no_monitors_the_app_shows_commits_and_skips_a_new_nook_without_failing()
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let sb = sandbox();
     let files = two_nooks(&sb);
-    let mut app = App(command(&sb, &[])
+    let mut app = App(command(&sb, &[BACKGROUND])
         .env("NOOKERY_TEST_NO_DISPLAYS", "1")
         .spawn()
         .expect("start nookery.exe"));
@@ -568,7 +574,7 @@ const COMMAND_REMOVE: usize = 5;
 /// The app with its notifications recorded rather than shown, and the shell helper's test
 /// log in the sandbox.
 fn start_recording(sb: &TempDir, extra: &[(&str, &str)]) -> App {
-    let mut c = command(sb, &[]);
+    let mut c = command(sb, &[BACKGROUND]);
     c.env("NOOKERY_TEST_NOTIFY", "record")
         .env("NOOKERY_TEST_LOG", sb.path());
     for (k, v) in extra {
@@ -1553,7 +1559,11 @@ fn set(hwnd: HWND, setting: usize, on: bool) {
 /// A sandbox with quick-hide on, as a new install has it.
 fn sandbox_with_quick_hide() -> TempDir {
     let sb = sandbox();
-    fs::write(data(&sb, "settings.json"), r#"{"QuickHide": true}"#).unwrap();
+    fs::write(
+        data(&sb, "settings.json"),
+        r#"{"QuickHide": true, "HasWelcomed": true}"#,
+    )
+    .unwrap();
     sb
 }
 
@@ -1664,8 +1674,8 @@ fn keep_tidy_sorts_a_new_desktop_file_only_while_it_is_on() {
 // ---- folder views, Tidy, release, status: the command API ---------------------------------------
 //
 // Through `run_command`, as the tray, the nook menu and (later) the UI process call it. The folder
-// picker answers with `NOOKERY_TEST_PICK` instead of showing. The Tidy stopgap's task dialog is
-// shown for real, then answered by the test with `TDM_CLICK_BUTTON`, so it never stays open.
+// picker answers with `NOOKERY_TEST_PICK` instead of showing. "Tidy my desktop…" is the UI
+// process's window: without one, nothing of the main process stands in for it.
 
 const TEST_COMMAND: u32 = WM_APP + 43;
 const TEST_STATUS: u32 = WM_APP + 44;
@@ -1677,12 +1687,6 @@ const COMMAND_TIDY: usize = 3;
 const COMMAND_UNDO_TIDY: usize = 4;
 const COMMAND_RELEASE_EVERYTHING: usize = 5;
 const COMMAND_TOGGLE_HIDDEN: usize = 6;
-const COMMAND_EXIT: usize = 7;
-// The Tidy dialog's buttons (`TidyChoice::id`).
-const BUTTON_TIDY: usize = 100;
-const BUTTON_NOT_NOW: usize = 101;
-const BUTTON_UNDO: usize = 104;
-const TDM_CLICK_BUTTON: u32 = 1126;
 
 /// A sandbox whose layout has no nooks.
 fn no_nooks(sb: &TempDir) {
@@ -1714,7 +1718,7 @@ fn run_command(hwnd: HWND, command: usize) -> isize {
 
 // `Outcome::test_code`.
 const DONE: isize = 0;
-const STARTED: isize = 1;
+const REFUSED: isize = 6;
 const NOTHING_TO_DO: isize = 2;
 const NO_UNDO: isize = 3;
 
@@ -1792,17 +1796,13 @@ fn tidy_makes_a_nook_per_category_and_hides_the_files_and_undo_puts_them_back() 
     release_all(&sb, &mut app, &files);
 }
 
-/// The Tidy stopgap's task dialogs that process `pid` shows.
+/// Dialogs (`#32770`) that process `pid` shows.
 fn dialogs(pid: u32) -> Vec<HWND> {
     windows_of(pid, "#32770")
 }
 
-fn recorded_dialogs(sb: &TempDir) -> String {
-    fs::read_to_string(data(sb, "test-dialogs.txt")).unwrap_or_default()
-}
-
 #[test]
-fn tidy_my_desktop_asks_in_a_dialog_with_the_app_free_then_tidies_and_undoes() {
+fn without_the_ui_tidy_my_desktop_shows_no_dialog_and_the_tray_says_so() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let sb = sandbox();
     no_nooks(&sb);
@@ -1810,52 +1810,19 @@ fn tidy_my_desktop_asks_in_a_dialog_with_the_app_free_then_tidies_and_undoes() {
     let mut app = start_recording(&sb, &[]);
     let hwnd = app_window_with(&app, 0);
 
-    run_command(hwnd, COMMAND_OPEN_TIDY);
+    assert_eq!(run_command(hwnd, COMMAND_OPEN_TIDY), REFUSED);
 
     assert!(
-        eventually(Duration::from_secs(5), || dialogs(app.pid()).len() == 1),
-        "the dialog shows"
-    );
-    let asked = recorded_dialogs(&sb);
-    assert!(
-        asked.contains("Tidy my desktop: Nookery will sort your 5 desktop items like this:"),
-        "{asked}"
-    );
-    assert!(asked.contains("Documents: 2"), "{asked}");
-    // The app isn't borrowed while the dialog is open: it answers, and shows a new nook.
-    assert_eq!(state(hwnd) & 2, 0);
-    run_command(hwnd, COMMAND_TOGGLE_HIDDEN);
-    assert_eq!(state(hwnd) & 2, 2);
-    run_command(hwnd, COMMAND_TOGGLE_HIDDEN);
-
-    let dialog = dialogs(app.pid())[0];
-    unsafe { PostMessageW(dialog, TDM_CLICK_BUTTON, BUTTON_TIDY, 0) };
-
-    assert!(
-        eventually(Duration::from_secs(5), || recorded_dialogs(&sb)
-            .contains("All tidy: 5 items are now in 3 nooks.")),
+        notifications(&sb).contains("Nookery couldn't open that window"),
         "{}",
-        recorded_dialogs(&sb)
+        notifications(&sb)
     );
-    assert!(eventually(Duration::from_secs(5), || layout(&sb)
-        .is_some_and(|l| l.nooks.len() == 3)));
-    let mut done = std::ptr::null_mut();
-    assert!(eventually(Duration::from_secs(5), || {
-        done = dialogs(app.pid()).first().copied().unwrap_or(done);
-        !done.is_null() && done != dialog
-    }));
-
-    unsafe { PostMessageW(done, TDM_CLICK_BUTTON, BUTTON_UNDO, 0) };
-
-    assert!(
-        eventually(Duration::from_secs(5), || dialogs(app.pid()).is_empty()),
-        "the dialog closed"
-    );
-    assert!(
-        eventually(Duration::from_secs(5), || layout(&sb)
-            .is_some_and(|l| l.nooks.is_empty())),
-        "undone"
-    );
+    assert!(log_text(&sb).contains("Couldn't start the settings window."));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(dialogs(app.pid()).is_empty(), "no dialog");
+    // Nothing was tidied, and the app still answers.
+    assert_eq!(state(hwnd) & 2, 0);
+    assert!(layout(&sb).is_none_or(|l| l.nooks.is_empty()));
     release_all(&sb, &mut app, &files);
 }
 
@@ -2072,54 +2039,4 @@ fn undo_after_release_everything_is_refused() {
     assert!(layout(&sb).is_some_and(|l| l.nooks.is_empty()));
     assert!(files.iter().all(|f| !hider::is_hidden(f)));
     release_all(&sb, &mut app, &files);
-}
-
-#[test]
-fn a_second_tidy_while_its_dialog_is_open_shows_no_second_dialog() {
-    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let sb = sandbox();
-    no_nooks(&sb);
-    let files = five_loose(&sb);
-    let mut app = start_recording(&sb, &[]);
-    let hwnd = app_window_with(&app, 0);
-
-    assert_eq!(run_command(hwnd, COMMAND_OPEN_TIDY), STARTED);
-    assert!(eventually(Duration::from_secs(5), || dialogs(app.pid())
-        .len()
-        == 1));
-    assert_eq!(run_command(hwnd, COMMAND_OPEN_TIDY), STARTED);
-    state(hwnd); // the second request has been handled once the app answers again
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(dialogs(app.pid()).len(), 1);
-
-    unsafe { PostMessageW(dialogs(app.pid())[0], TDM_CLICK_BUTTON, BUTTON_NOT_NOW, 0) };
-
-    assert!(eventually(Duration::from_secs(5), || dialogs(app.pid()).is_empty()));
-    assert!(layout(&sb).is_some_and(|l| l.nooks.is_empty()), "not now");
-    release_all(&sb, &mut app, &files);
-}
-
-#[test]
-fn exit_closes_an_open_tidy_dialog_and_the_app() {
-    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let sb = sandbox();
-    no_nooks(&sb);
-    let files = five_loose(&sb);
-    let mut app = start_recording(&sb, &[]);
-    let hwnd = app_window_with(&app, 0);
-    run_command(hwnd, COMMAND_OPEN_TIDY);
-    assert!(eventually(Duration::from_secs(5), || dialogs(app.pid())
-        .len()
-        == 1));
-
-    assert_eq!(run_command(hwnd, COMMAND_EXIT), DONE);
-
-    assert!(
-        app.exited_within(Duration::from_secs(10)).is_some(),
-        "the app closed, dialog and all"
-    );
-    assert!(
-        files.iter().all(|f| !hider::is_hidden(f)),
-        "nothing was tidied"
-    );
 }

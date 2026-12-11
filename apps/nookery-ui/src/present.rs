@@ -563,3 +563,83 @@ pub fn hold_ahead(ahead: &mut std::collections::HashMap<String, Ahead>, pages: &
         !a.is_empty()
     });
 }
+
+/// Which of the Tidy window's states it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TidyState {
+    /// What Tidy will do: there is something loose.
+    Plan,
+    /// Nothing is loose.
+    AlreadyTidy,
+    /// "All tidy", after Tidy ran.
+    Done,
+}
+
+impl TidyState {
+    pub fn name(self) -> &'static str {
+        match self {
+            TidyState::Plan => "plan",
+            TidyState::AlreadyTidy => "tidy",
+            TidyState::Done => "done",
+        }
+    }
+}
+
+/// What Tidy (or Welcome) shows for `status`: `done` once its Tidy has run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TidyView {
+    pub state: TidyState,
+    pub body: String,
+    /// Each category: its title, its count and its tint.
+    pub rows: Vec<(String, usize, Argb)>,
+    pub note: String,
+    pub can_undo: bool,
+}
+
+pub fn tidy_view(status: &Status, welcome: bool, done: bool) -> TidyView {
+    let plan = &status.tidy;
+    if done {
+        return TidyView {
+            state: TidyState::Done,
+            body: words::tidy_done_body(status.claimed, status.nooks.len()),
+            rows: Vec::new(),
+            note: words::tidy_tips(status.start_with_windows),
+            can_undo: status.can_undo,
+        };
+    }
+    if plan.loose == 0 {
+        return TidyView {
+            state: TidyState::AlreadyTidy,
+            body: words::already_tidy_body(welcome),
+            rows: Vec::new(),
+            note: String::new(),
+            can_undo: false,
+        };
+    }
+    TidyView {
+        state: TidyState::Plan,
+        body: words::tidy_plan_body(plan.loose, welcome),
+        rows: plan
+            .rows
+            .iter()
+            .map(|&(c, n)| {
+                (
+                    nookery_core::tidy::title(c).to_owned(),
+                    n,
+                    tints::base(nookery_core::tidy::tint(c)),
+                )
+            })
+            .collect(),
+        note: words::tidy_note(plan.shared),
+        can_undo: false,
+    }
+}
+
+/// A plan row, for the `.slint` model.
+pub fn tidy_row((title, count, tint): &(String, usize, Argb)) -> ui::TidyRow {
+    ui::TidyRow {
+        title: title.as_str().into(),
+        count: i32::try_from(*count).unwrap_or(i32::MAX),
+        swatch: color(*tint),
+    }
+}

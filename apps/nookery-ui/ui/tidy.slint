@@ -1,0 +1,210 @@
+// "Tidy my desktop" (0.1.4's `TidyWindow`), and Welcome, which is the same window in welcome
+// mode (welcome.slint). Three states:
+// - "plan": what Tidy will do, a row per category, following the Status live;
+// - "tidy": nothing is loose, so the desktop is already tidy;
+// - "done": "All tidy", once the Tidy command's Outcome arrives.
+// Every sentence comes from words.rs; windows.rs fills `TidyModel` from each Status.
+
+import { Palette, Button } from "std-widgets.slint";
+import { NookeryWindow, SecondaryText, CaptionText } from "theme.slint";
+
+// A category the plan sorts into: its title, how many items, and its tint.
+export struct TidyRow {
+    title: string,
+    count: int,
+    swatch: color,
+}
+
+export global TidyModel {
+    in property <string> state: "plan";
+    in property <bool> welcome;
+    in property <string> body;
+    in property <[TidyRow]> rows;
+    in property <string> note;
+    in property <bool> can-undo;
+    // "Tidy my desktop".
+    callback tidy();
+    // "New empty nook", or Welcome's "Start with an empty nook".
+    callback new-nook();
+    callback undo();
+    // "Not now", "Close", "Done" and Esc.
+    callback close();
+}
+
+component PlanRow inherits Rectangle {
+    in property <TidyRow> entry;
+    background: Palette.alternate-background;
+    border-color: Palette.border;
+    border-width: 1px;
+    border-radius: 8px;
+    accessible-role: list-item;
+    accessible-label: root.entry.title + ": " + root.entry.count;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 10px;
+        Rectangle {
+            width: 10px;
+            height: 10px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 5px;
+            background: root.entry.swatch;
+        }
+        Text {
+            text: root.entry.title;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            color: Palette.foreground;
+            accessible-role: none;
+        }
+        SecondaryText {
+            text: root.entry.count;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+// The window's content. Enter does what the accent button does, unless a button has the
+// focus; Esc closes.
+export component TidyContent inherits FocusScope {
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    // A state's buttons go with it: the keys come back here, so Enter and Esc still work.
+    property <string> state: TidyModel.state;
+    changed state => {
+        self.focus();
+    }
+    function primary() {
+        if TidyModel.state == "plan" {
+            TidyModel.tidy();
+        } else {
+            TidyModel.close();
+        }
+    }
+    key-pressed(event) => {
+        if event.text == Key.Escape {
+            TidyModel.close();
+            return accept;
+        }
+        if event.text == Key.Return {
+            root.primary();
+            return accept;
+        }
+        reject
+    }
+
+    VerticalLayout {
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 24px;
+        padding-bottom: 24px;
+        alignment: start;
+        Text {
+            text: TidyModel.state == "done" ? "All tidy" : TidyModel.welcome ? "Welcome to Nookery" : "Tidy my desktop";
+            font-size: 24px;
+            font-weight: 600;
+            wrap: word-wrap;
+            color: Palette.foreground;
+            accessible-role: text;
+        }
+        VerticalLayout {
+            padding-top: 10px;
+            SecondaryText {
+                text: TidyModel.body;
+            }
+        }
+        if TidyModel.state == "plan": VerticalLayout {
+            padding-top: 16px;
+            spacing: 6px;
+            accessible-role: list;
+            accessible-label: "What goes where";
+            for r in TidyModel.rows: PlanRow {
+                entry: r;
+            }
+        }
+        if TidyModel.note != "": VerticalLayout {
+            padding-top: 10px;
+            CaptionText {
+                text: TidyModel.note;
+            }
+        }
+        HorizontalLayout {
+            padding-top: 22px;
+            spacing: 8px;
+            alignment: end;
+            if TidyModel.state == "plan" && TidyModel.welcome: Button {
+                text: "Start with an empty nook";
+                clicked => {
+                    TidyModel.new-nook();
+                }
+            }
+            if TidyModel.state == "plan": Button {
+                text: "Not now";
+                min-width: 100px;
+                clicked => {
+                    TidyModel.close();
+                }
+            }
+            if TidyModel.state == "plan": Button {
+                text: "Tidy my desktop";
+                primary: true;
+                min-width: 150px;
+                clicked => {
+                    TidyModel.tidy();
+                }
+            }
+            if TidyModel.state == "tidy": Button {
+                text: "New empty nook";
+                min-width: 100px;
+                clicked => {
+                    TidyModel.new-nook();
+                }
+            }
+            if TidyModel.state == "tidy": Button {
+                text: "Close";
+                primary: true;
+                min-width: 150px;
+                clicked => {
+                    TidyModel.close();
+                }
+            }
+            if TidyModel.state == "done" && TidyModel.can-undo: Button {
+                text: "Undo";
+                min-width: 90px;
+                clicked => {
+                    TidyModel.undo();
+                }
+            }
+            if TidyModel.state == "done": Button {
+                text: "Done";
+                primary: true;
+                min-width: 150px;
+                clicked => {
+                    TidyModel.close();
+                }
+            }
+        }
+    }
+}
+
+// 520 wide, as tall as what it says, and not resizable.
+export component TidyWindow inherits NookeryWindow {
+    window-title: "Tidy my desktop";
+    natural-width: 520px;
+    natural-height: content.preferred-height;
+    width: 520px;
+    height: content.preferred-height;
+    forward-focus: content;
+    // Each opening starts with the keys at the content, not a button from last time.
+    public function focus-content() {
+        content.focus();
+    }
+    content := TidyContent {
+        width: 100%;
+        height: 100%;
+    }
+}

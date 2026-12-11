@@ -239,3 +239,54 @@ fn looks_asked_ahead_are_held_until_a_status_says_the_same() {
     present::hold_ahead(&mut ahead, &mut []);
     assert!(ahead.is_empty());
 }
+
+#[test]
+fn tidy_shows_its_plan_then_already_tidy_or_all_tidy() {
+    use nookery_core::model::Category;
+    use nookery_ipc::TidyPlan;
+    use present::TidyState;
+    let mut s = Status {
+        tidy: TidyPlan {
+            rows: vec![(Category::Documents, 2), (Category::Pictures, 1)],
+            loose: 3,
+            shared: 1,
+        },
+        ..Status::default()
+    };
+    let plan = present::tidy_view(&s, false, false);
+    assert_eq!(plan.state, TidyState::Plan);
+    assert_eq!(
+        plan.body,
+        "Nookery will sort your 3 desktop items like this:"
+    );
+    let rows: Vec<(&str, usize)> = plan.rows.iter().map(|r| (r.0.as_str(), r.1)).collect();
+    assert_eq!(rows, [("Documents", 2), ("Pictures", 1)]);
+    assert_eq!(
+        plan.rows[0].2,
+        tints::base(nookery_core::tidy::tint(Category::Documents))
+    );
+    assert!(plan.note.contains("1 of these are shortcuts shared"));
+    assert!(
+        present::tidy_view(&s, true, false)
+            .body
+            .starts_with("Nookery keeps your desktop tidy")
+    );
+
+    s.claimed = 5;
+    s.nooks = vec![
+        nook("a", NookColour::default()),
+        nook("b", NookColour::default()),
+    ];
+    s.can_undo = true;
+    s.start_with_windows = Some(false);
+    let done = present::tidy_view(&s, false, true);
+    assert_eq!(done.state, TidyState::Done);
+    assert_eq!(done.body, "5 items are now in 2 nooks.");
+    assert!(done.can_undo);
+    assert!(done.note.ends_with("You can switch it on in Settings."));
+
+    s.tidy = TidyPlan::default();
+    let tidy = present::tidy_view(&s, false, false);
+    assert_eq!(tidy.state, TidyState::AlreadyTidy);
+    assert!(tidy.rows.is_empty() && tidy.note.is_empty());
+}

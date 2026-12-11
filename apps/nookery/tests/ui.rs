@@ -152,6 +152,7 @@ mod tests {
     const TEST_TRAY_SETTINGS: u32 = WM_APP + 45;
     const TEST_NOOK_SETTINGS: u32 = WM_APP + 46;
     const TEST_UI_PID: u32 = WM_APP + 47;
+    const TEST_TRAY_TIDY: u32 = WM_APP + 48;
     const COMMAND_NEW_NOOK: usize = 0;
     const COMMAND_TIDY: usize = 3;
     const COMMAND_EXIT: usize = 7;
@@ -179,6 +180,30 @@ mod tests {
             (
                 "looks_are_told_at_once_and_go_in_with_the_next_change",
                 looks_are_told_at_once_and_go_in_with_the_next_change,
+            ),
+            (
+                "a_first_start_opens_welcome",
+                a_first_start_opens_welcome,
+            ),
+            (
+                "a_start_with_nooks_once_welcomed_starts_no_ui",
+                a_start_with_nooks_once_welcomed_starts_no_ui,
+            ),
+            (
+                "a_background_start_with_no_nooks_starts_no_ui",
+                a_background_start_with_no_nooks_starts_no_ui,
+            ),
+            (
+                "the_trays_tidy_opens_the_tidy_window_and_no_dialog",
+                the_trays_tidy_opens_the_tidy_window_and_no_dialog,
+            ),
+            (
+                "looks_set_just_before_exit_are_saved",
+                looks_set_just_before_exit_are_saved,
+            ),
+            (
+                "looks_set_just_before_tidy_survive_its_undo",
+                looks_set_just_before_tidy_survive_its_undo,
             ),
             (
                 "the_ship_plans_commands_are_refused_and_start_with_windows_is_hidden",
@@ -298,9 +323,10 @@ mod tests {
             for d in ["user", "shared", "folder", "data"] {
                 fs::create_dir(dir.path().join(d)).unwrap();
             }
+            // Welcomed already: only the tests of Welcome's rule start without it.
             fs::write(
                 dir.path().join("data").join("settings.json"),
-                r#"{"QuickHide": false}"#,
+                r#"{"QuickHide": false, "HasWelcomed": true}"#,
             )
             .unwrap();
             Sandbox { dir }
@@ -423,7 +449,11 @@ mod tests {
         }
 
         fn start(&self, extra: &[(&str, &str)]) -> App {
-            let mut c = self.command(&[]);
+            self.start_with(&[], extra)
+        }
+
+        fn start_with(&self, args: &[&str], extra: &[(&str, &str)]) -> App {
+            let mut c = self.command(args);
             for (k, v) in extra {
                 c.env(k, v);
             }
@@ -805,6 +835,138 @@ mod tests {
         assert_eq!(
             (n.gradient, n.look, n.transparency),
             (Some(Gradient::Aurora), Look::Neon, 40)
+        );
+        sb.release_all(app);
+    }
+
+    /// The stub UIs started with `--window {window}`.
+    fn started_with(sb: &Sandbox, window: &str) -> usize {
+        stub_pids(sb)
+            .iter()
+            .filter(|&&pid| got(sb, pid).starts_with(&format!("args --window {window} ")))
+            .count()
+    }
+
+    fn a_first_start_opens_welcome() {
+        let sb = Sandbox::new();
+        fs::write(sb.data("settings.json"), r#"{"QuickHide": false}"#).unwrap();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        let app = sb.start(&[]);
+        assert!(
+            eventually(Duration::from_secs(10), || started_with(&sb, "welcome")
+                == 1),
+            "Welcome"
+        );
+        sb.release_all(app);
+    }
+
+    fn a_start_with_nooks_once_welcomed_starts_no_ui() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        let app = sb.start(&[]);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(stub_pids(&sb), [0u32; 0]);
+        sb.release_all(app);
+    }
+
+    fn a_background_start_with_no_nooks_starts_no_ui() {
+        let sb = Sandbox::new();
+        json_file::save(&sb.data("layout.json"), &Layout::default()).unwrap();
+        let app = sb.start_with(&["--background"], &[]);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(stub_pids(&sb), [0u32; 0]);
+        // Without it, an empty layout asks for Welcome.
+        sb.release_all(app);
+        let app = sb.start(&[]);
+        assert!(
+            eventually(Duration::from_secs(10), || started_with(&sb, "welcome")
+                == 1),
+            "Welcome"
+        );
+        sb.release_all(app);
+    }
+
+    fn the_trays_tidy_opens_the_tidy_window_and_no_dialog() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[]);
+
+        app.ask(TEST_TRAY_TIDY, 0);
+        assert!(
+            eventually(Duration::from_secs(10), || started_with(&sb, "tidy") == 1),
+            "the UI started with Tidy"
+        );
+        // A UI that runs is sent `Open(Tidy)`.
+        let pid = stub_pids(&sb)[0];
+        assert!(eventually(Duration::from_secs(5), || received(&sb, pid)
+            .iter()
+            .any(|m| m["type"] == "Hello")));
+        app.ask(TEST_TRAY_TIDY, 0);
+        assert!(
+            eventually(Duration::from_secs(5), || received(&sb, pid)
+                .iter()
+                .any(|m| m["type"] == "Open" && m["Window"] == "Tidy")),
+            "{}",
+            got(&sb, pid)
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(windows_of(app.pid(), "#32770").is_empty(), "no dialog");
+        sb.release_all(app);
+    }
+
+    /// Exit comes well inside the save's wait: the looks waiting in the app are saved.
+    fn looks_set_just_before_exit_are_saved() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        let mut app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+        send(
+            &sb,
+            pid,
+            1,
+            Command::SetNook {
+                id: "group".into(),
+                change: NookChange::Transparency(70),
+            },
+        );
+        assert_eq!(outcome(&sb, pid, 1), "Done");
+
+        unsafe { PostMessageW(app.hwnd, TEST_COMMAND, COMMAND_EXIT, 0) };
+
+        assert!(app.exited_within(Duration::from_secs(5)), "the app exited");
+        let n = &sb.layout().nooks[0];
+        assert_eq!((n.transparency, n.items.len()), (70, 1));
+        let _ = sb.command(&["--release-all"]).spawn().unwrap().wait();
+    }
+
+    /// Tidy's Undo puts back the layout as it stood, looks set just before included.
+    fn looks_set_just_before_tidy_survive_its_undo() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        sb.file("loose.txt");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+        send(
+            &sb,
+            pid,
+            1,
+            Command::SetNook {
+                id: "group".into(),
+                change: NookChange::Transparency(70),
+            },
+        );
+        send(&sb, pid, 2, Command::Tidy);
+        assert_eq!(outcome(&sb, pid, 2), "Done");
+        send(&sb, pid, 3, Command::UndoTidy);
+        assert_eq!(outcome(&sb, pid, 3), "Done");
+
+        // Back to the group and the folder view, the group still at 70.
+        let layout = sb.layout_when(|l| l.nooks.len() == 2 && l.nooks[0].transparency == 70);
+        assert!(
+            layout.nooks[0]
+                .items
+                .iter()
+                .all(|p| !p.ends_with("loose.txt"))
         );
         sb.release_all(app);
     }

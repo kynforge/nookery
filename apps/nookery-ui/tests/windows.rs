@@ -13,10 +13,10 @@ use nookery_core::model::{Look, Settings};
 use nookery_ipc::{
     Command, PROTOCOL, Status, ToMain, ToUi, WindowRequest, read_frame, write_frame,
 };
-use nookery_ipc::{NookChange, NookColour, NookSummary, SettingChange};
+use nookery_ipc::{NookChange, NookColour, NookSummary, Outcome, SettingChange};
 use nookery_ui::link::{Session, gives_focus};
 use nookery_ui::present;
-use nookery_ui::ui::{SettingsModel, SettingsWindow};
+use nookery_ui::ui::{SettingsModel, SettingsWindow, TidyModel, TidyWindow, WelcomeWindow};
 use nookery_ui::windows::{Kind, Windows};
 use nookery_ui::{Args, exit};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -165,6 +165,30 @@ fn main() {
         (
             "nook_page_of_a_nook_that_goes_shows_general",
             nook_page_of_a_nook_that_goes_shows_general,
+        ),
+        (
+            "tidy_my_desktop_sends_tidy_then_shows_all_tidy",
+            tidy_my_desktop_sends_tidy_then_shows_all_tidy,
+        ),
+        (
+            "tidy_undo_sends_undo_tidy_and_closes",
+            tidy_undo_sends_undo_tidy_and_closes,
+        ),
+        (
+            "tidy_a_refused_tidy_stays_on_the_plan",
+            tidy_a_refused_tidy_stays_on_the_plan,
+        ),
+        (
+            "tidy_already_tidy_new_empty_nook_sends_new_nook_and_closes",
+            tidy_already_tidy_new_empty_nook_sends_new_nook_and_closes,
+        ),
+        (
+            "tidy_the_plan_follows_the_status_and_keys_work",
+            tidy_the_plan_follows_the_status_and_keys_work,
+        ),
+        (
+            "welcome_sends_welcomed_once_however_it_closes",
+            welcome_sends_welcomed_once_however_it_closes,
         ),
         (
             "settings_start_with_windows_shows_only_when_known",
@@ -1074,7 +1098,7 @@ fn nook_page_looks_and_colours_send_set_nook() {
     assert_eq!(find(&w, "Neon look").accessible_checked(), Some(true));
     // Answered with nothing changed (refused): the page goes back.
     for _ in 0..3 {
-        windows.answered();
+        windows.answered(&Outcome::Done);
     }
     assert_eq!(find(&w, "Fluent look").accessible_checked(), Some(true));
     assert_eq!(find(&w, "None").accessible_checked(), Some(true));
@@ -1378,7 +1402,7 @@ fn nook_page_a_status_mid_drag_leaves_the_thumb() {
     // ...nor once it says the same and every command is answered.
     show(&windows, with_transparency(last));
     for _ in 0..transparencies(&sent).len() {
-        windows.answered();
+        windows.answered(&Outcome::Done);
     }
     assert_eq!(value_of(&w, "Transparency"), format!("{last}% see-through"));
     // Then a Status from elsewhere moves it.
@@ -1407,7 +1431,7 @@ fn nook_page_losing_focus_mid_drag_ends_it() {
     );
     // Answered: a Status moves the slider again.
     for _ in 0..transparencies(&sent).len() {
-        windows.answered();
+        windows.answered(&Outcome::Done);
     }
     show(&windows, with_transparency(20));
     assert_eq!(value_of(&w, "Transparency"), "20% see-through");
@@ -1502,4 +1526,248 @@ fn nook_page_of_a_nook_that_goes_shows_general() {
     windows.show_status(status);
     assert_eq!(model.get_page(), "general");
     windows.close_all();
+}
+
+// ---- Tidy and Welcome -------------------------------------------------------------------------
+
+fn loose_status() -> Status {
+    use nookery_core::model::Category;
+    Status {
+        tidy: nookery_ipc::TidyPlan {
+            rows: vec![(Category::Documents, 2), (Category::Pictures, 3)],
+            loose: 5,
+            shared: 0,
+        },
+        loose: 5,
+        start_with_windows: Some(true),
+        ..Status::default()
+    }
+}
+
+/// After a Tidy: everything is in nooks, and it can be undone.
+fn tidied_status() -> Status {
+    Status {
+        nooks: vec![
+            summary("aa01", "Documents", 2),
+            summary("bb02", "Pictures", 3),
+        ],
+        claimed: 5,
+        can_undo: true,
+        start_with_windows: Some(true),
+        ..Status::default()
+    }
+}
+
+fn pump() {
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+}
+
+fn tidy_with(status: Status) -> (Rc<Windows>, TidyWindow, Sent) {
+    let (windows, sent) = recording_windows();
+    windows.show_status(status);
+    windows.open(Kind::Tidy).unwrap();
+    let w = windows.tidy().expect("Tidy was made");
+    pump();
+    (windows, w, sent)
+}
+
+fn control(root: &impl ComponentHandle, label: &str) -> Option<ElementHandle> {
+    ElementHandle::find_by_accessible_label(root, label)
+        .find(|e| e.accessible_role() != Some(i_slint_backend_testing::AccessibleRole::Text))
+}
+
+fn tap(root: &impl ComponentHandle, label: &str) {
+    control(root, label)
+        .unwrap_or_else(|| panic!("no control labelled {label:?}"))
+        .invoke_accessible_default_action();
+    pump();
+}
+
+fn key(root: &impl ComponentHandle, key: Key) {
+    let text: slint::SharedString = key.into();
+    root.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    root.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+    pump();
+}
+
+fn heading(root: &impl ComponentHandle) -> String {
+    for h in ["All tidy", "Welcome to Nookery", "Tidy my desktop"] {
+        if ElementHandle::find_by_accessible_label(root, h)
+            .any(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Text))
+        {
+            return h.into();
+        }
+    }
+    String::new()
+}
+
+fn tidy_my_desktop_sends_tidy_then_shows_all_tidy() {
+    let (windows, w, sent) = tidy_with(loose_status());
+    assert_eq!(heading(&w), "Tidy my desktop");
+    assert_eq!(w.global::<TidyModel>().get_state(), "plan");
+
+    key(&w, Key::Tab);
+    key(&w, Key::Tab); // to the "Tidy my desktop" button
+    key(&w, Key::Return);
+    assert_eq!(*sent.borrow(), [Command::Tidy]);
+
+    // The main process sends the Status, then the Outcome.
+    windows.show_status(tidied_status());
+    windows.answered(&Outcome::Done);
+    pump();
+    let m = w.global::<TidyModel>();
+    assert_eq!(m.get_state(), "done");
+    assert_eq!(heading(&w), "All tidy");
+    assert_eq!(m.get_body(), "5 items are now in 2 nooks.");
+    assert!(m.get_note().contains("Nookery starts with Windows"));
+    assert!(control(&w, "Undo").is_some());
+    assert!(control(&w, "Done").is_some());
+    assert!(windows.is_open(Kind::Tidy));
+
+    // Enter is "Done", though "Tidy my desktop" had the keys; opening it again starts at the
+    // plan.
+    key(&w, Key::Return);
+    assert!(!windows.is_open(Kind::Tidy));
+    windows.show_status(loose_status());
+    windows.open(Kind::Tidy).unwrap();
+    pump();
+    assert_eq!(w.global::<TidyModel>().get_state(), "plan");
+}
+
+fn tidy_undo_sends_undo_tidy_and_closes() {
+    let (windows, w, sent) = tidy_with(loose_status());
+    tap(&w, "Tidy my desktop");
+    windows.show_status(tidied_status());
+    windows.answered(&Outcome::Done);
+    pump();
+
+    tap(&w, "Undo");
+
+    assert_eq!(*sent.borrow(), [Command::Tidy, Command::UndoTidy]);
+    assert!(!windows.is_open(Kind::Tidy));
+}
+
+fn tidy_a_refused_tidy_stays_on_the_plan() {
+    let (windows, w, sent) = tidy_with(loose_status());
+    tap(&w, "Tidy my desktop");
+    windows.answered(&Outcome::Refused("no".into()));
+    pump();
+    assert_eq!(w.global::<TidyModel>().get_state(), "plan");
+    // An answer to some other command doesn't turn it either.
+    windows.show_status(tidied_status());
+    sent.borrow_mut().clear();
+    assert_eq!(w.global::<TidyModel>().get_state(), "tidy");
+}
+
+fn tidy_already_tidy_new_empty_nook_sends_new_nook_and_closes() {
+    let (windows, w, sent) = tidy_with(Status::default());
+    assert_eq!(w.global::<TidyModel>().get_state(), "tidy");
+    assert!(
+        w.global::<TidyModel>()
+            .get_body()
+            .starts_with("Your desktop is already tidy")
+    );
+    assert!(control(&w, "Close").is_some());
+
+    tap(&w, "New empty nook");
+
+    assert_eq!(*sent.borrow(), [Command::NewNook]);
+    assert!(!windows.is_open(Kind::Tidy));
+}
+
+fn tidy_the_plan_follows_the_status_and_keys_work() {
+    let (windows, w, sent) = tidy_with(loose_status());
+    let rows = w.global::<TidyModel>().get_rows();
+    assert_eq!(rows.row_count(), 2);
+    assert_eq!(rows.row_data(0).unwrap().title, "Documents");
+    assert!(control(&w, "Documents: 2").is_some(), "rows are labelled");
+
+    let mut more = loose_status();
+    more.tidy.rows[0].1 = 4;
+    more.tidy.loose = 7;
+    windows.show_status(more);
+    pump();
+    assert_eq!(
+        w.global::<TidyModel>()
+            .get_rows()
+            .row_data(0)
+            .unwrap()
+            .count,
+        4
+    );
+    assert_eq!(
+        w.global::<TidyModel>().get_body(),
+        "Nookery will sort your 7 desktop items like this:"
+    );
+
+    // Enter on a focused button presses that button, not the accent one.
+    key(&w, Key::Tab);
+    key(&w, Key::Return);
+    assert_eq!(*sent.borrow(), [Command::Tidy; 0], "Not now, not Tidy");
+    assert!(!windows.is_open(Kind::Tidy));
+    windows.open(Kind::Tidy).unwrap();
+    pump();
+
+    // Enter tidies; Esc closes.
+    key(&w, Key::Return);
+    assert_eq!(*sent.borrow(), [Command::Tidy]);
+    key(&w, Key::Escape);
+    assert!(!windows.is_open(Kind::Tidy));
+    // 520 wide, as tall as its content.
+    let size = w.window().size();
+    let scale = w.window().scale_factor();
+    assert_eq!((size.width as f32 / scale).round(), 520.0);
+    assert!(size.height > 0);
+}
+
+fn welcome_sends_welcomed_once_however_it_closes() {
+    let welcomed = |sent: &Sent| {
+        sent.borrow()
+            .iter()
+            .filter(|c| **c == Command::Welcomed)
+            .count()
+    };
+    // Its close button.
+    let (windows, sent) = recording_windows();
+    windows.show_status(loose_status());
+    windows.open(Kind::Welcome).unwrap();
+    let w: WelcomeWindow = windows.welcome().unwrap();
+    pump();
+    assert_eq!(heading(&w), "Welcome to Nookery");
+    assert!(
+        w.global::<TidyModel>()
+            .get_body()
+            .starts_with("Nookery keeps your desktop tidy in labelled glass panels that sit")
+    );
+    assert!(control(&w, "Start with an empty nook").is_some());
+    close(&windows, Kind::Welcome);
+    windows.close(Kind::Welcome);
+    windows.close_all();
+    assert_eq!(welcomed(&sent), 1);
+
+    // "Not now".
+    let (windows, sent) = recording_windows();
+    windows.show_status(loose_status());
+    windows.open(Kind::Welcome).unwrap();
+    let w = windows.welcome().unwrap();
+    pump();
+    tap(&w, "Not now");
+    assert_eq!(welcomed(&sent), 1);
+
+    // "Start with an empty nook".
+    let (windows, sent) = recording_windows();
+    windows.show_status(loose_status());
+    windows.open(Kind::Welcome).unwrap();
+    let w = windows.welcome().unwrap();
+    pump();
+    tap(&w, "Start with an empty nook");
+    assert_eq!(*sent.borrow(), [Command::NewNook, Command::Welcomed]);
+
+    // The main process closing everything.
+    let (windows, sent) = recording_windows();
+    windows.open(Kind::Welcome).unwrap();
+    windows.close_all();
+    assert_eq!(welcomed(&sent), 1);
 }

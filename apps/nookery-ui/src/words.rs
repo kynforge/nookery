@@ -68,3 +68,73 @@ pub fn apply_look_title(look: &str, nooks: usize) -> String {
 pub fn about(version: &str) -> String {
     format!("Version {version}. Free. Everything stays on this PC.")
 }
+
+// ---- Tidy my desktop and Welcome (0.1.4's `TidyWindow`) ------------------------------------
+
+/// What Tidy and Welcome say first, when there is something to tidy: the plan's lead-in.
+/// Welcome says what Nookery is before it.
+pub fn tidy_plan_body(loose: usize, welcome: bool) -> String {
+    format!(
+        "{}Nookery will sort your {loose} desktop item{} like this:",
+        if welcome {
+            "Nookery keeps your desktop tidy in labelled glass panels that sit on the desktop, under your windows. "
+        } else {
+            ""
+        },
+        plural(loose)
+    )
+}
+
+/// With nothing loose: the desktop is already tidy.
+pub fn already_tidy_body(welcome: bool) -> String {
+    format!(
+        "{}Your desktop is already tidy: everything on it is in a nook. Make an empty nook and drag things into it any time.",
+        if welcome {
+            "Nookery keeps your desktop tidy in labelled glass panels. "
+        } else {
+            ""
+        }
+    )
+}
+
+/// The note under the plan: files never move, and shared shortcuts need Windows' OK.
+pub fn tidy_note(shared: usize) -> String {
+    let mut note = "Your files never move. They stay exactly where they are on your desktop; Nookery just shows them in a nook instead, and you can undo this straight after.".to_owned();
+    if shared > 0 {
+        note.push_str(&format!(
+            "\n\n{shared} of these are shortcuts shared with everyone on this PC, so tidying them also tidies them away from other accounts' desktops. Windows will ask once for your OK."
+        ));
+    }
+    note
+}
+
+/// "All tidy"'s line: `items` in `nooks` nooks.
+pub fn tidy_done_body(items: usize, nooks: usize) -> String {
+    format!(
+        "{items} item{} now in {nooks} nook{}.",
+        if items == 1 { " is" } else { "s are" },
+        plural(nooks)
+    )
+}
+
+/// "All tidy"'s tips, and the Start with Windows sentence when the switch is known.
+pub fn tidy_tips(start_with_windows: Option<bool>) -> String {
+    let mut tips = "Drag a nook by its title to move it, and drag its edges to resize. Double-click a title to roll the nook up. Double-click an empty part of the desktop to hide everything, and again to bring it back. New files that land on your desktop are sorted into the right nook automatically.".to_owned();
+    if let Some(sentence) = start_with_windows_sentence(start_with_windows) {
+        tips.push_str("\n\n");
+        tips.push_str(sentence);
+    }
+    tips
+}
+
+/// 0.1.4's sentence about Start with Windows. `None` while the switch is hidden.
+pub fn start_with_windows_sentence(on: Option<bool>) -> Option<&'static str> {
+    match on? {
+        true => Some(
+            "Nookery starts with Windows, so your nooks are always there (you can change this in Settings).",
+        ),
+        false => Some(
+            "Nookery isn't set to start with Windows, so after a restart the items in your nooks stay out of sight until you open Nookery. You can switch it on in Settings.",
+        ),
+    }
+}
