@@ -1306,3 +1306,61 @@ fn clicks_on_the_list_do_nothing_while_a_notice_shows() {
     assert_eq!(selected(&v), [2]);
     assert_eq!(v.focused(), Some(2));
 }
+
+// ---- a notice holds a rolled-up nook open --------------------------------------------------------
+
+#[test]
+fn a_notice_opens_a_rolled_up_nook_at_once_and_holds_it_open() {
+    let t0 = Instant::now();
+    let mut p = Peek::new(true);
+    assert!(p.notice_shown(), "opened");
+    assert!(p.peeking());
+    assert_eq!(p.height(300.0), 300.0);
+    // The pointer comes and goes: still open while the notice shows.
+    p.enter(ms(t0, 10));
+    p.leave(ms(t0, 20));
+    assert_eq!(p.poll(ms(t0, 400), false), None);
+    assert!(p.peeking());
+    // Answered with the pointer away: the peek closes after the usual delay.
+    p.notice_answered(ms(t0, 500));
+    assert_eq!(p.deadline(), Some(ms(t0, 500) + PEEK_DELAY));
+    assert_eq!(p.poll(ms(t0, 850), false), Some(false));
+    assert!(!p.peeking());
+}
+
+#[test]
+fn a_notice_on_an_open_nook_changes_nothing_and_on_a_peek_keeps_it() {
+    let t0 = Instant::now();
+    let mut open = Peek::new(false);
+    assert!(!open.notice_shown());
+    assert!(!open.peeking());
+    open.notice_answered(t0);
+    assert_eq!(open.deadline(), None);
+
+    let mut p = Peek::new(true);
+    p.enter(t0);
+    p.poll(ms(t0, 350), false);
+    assert!(!p.notice_shown(), "already open");
+    p.notice_answered(ms(t0, 400));
+    // The pointer is still over it: it stays open.
+    assert_eq!(p.poll(ms(t0, 800), false), None);
+    assert!(p.peeking());
+}
+
+#[test]
+fn a_notices_title_and_body_sit_inside_its_panel_above_the_buttons() {
+    let mut v = view(IconSize::Medium, 4, 300.0, 260.0);
+    assert_eq!(v.notice_title_rect(), None);
+    assert_eq!(v.notice_body_rect(), None);
+    v.set_notice(Some(delete_notice()));
+    let panel = v.notice_rect().unwrap();
+    let title = v.notice_title_rect().unwrap();
+    let body = v.notice_body_rect().unwrap();
+    let button = v.notice_button_rect(0).unwrap();
+    assert_eq!(title.x, panel.x + 12.0);
+    assert_eq!(title.y, panel.y + 12.0);
+    assert_eq!(title.width, panel.width - 24.0);
+    assert!(body.y >= title.bottom());
+    assert!(body.bottom() <= button.y);
+    assert!(body.height > 20.0);
+}

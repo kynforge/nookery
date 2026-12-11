@@ -231,6 +231,8 @@ pub struct Renderer {
     badge: IDWriteTextFormat,
     folder_glyph: IDWriteTextFormat,
     chevron: IDWriteTextFormat,
+    notice_title: IDWriteTextFormat,
+    notice_body: IDWriteTextFormat,
     _thread: ThreadBound,
 }
 
@@ -339,6 +341,21 @@ impl Renderer {
             let badge = make(spec(&ui, BADGE_TEXT_SIZE, DWRITE_FONT_WEIGHT_BOLD))?;
             let folder_glyph = make(spec(&icons, FOLDER_GLYPH_SIZE, DWRITE_FONT_WEIGHT_NORMAL))?;
             let chevron = make(spec(&icons, CHEVRON_SIZE, DWRITE_FONT_WEIGHT_NORMAL))?;
+            // A notice: its title one line of 13 px SemiBold, its body 12 px wrapped, both
+            // ending in an ellipsis when they don't fit.
+            let notice_title = make(FormatSpec {
+                align: DWRITE_TEXT_ALIGNMENT_LEADING,
+                centre_vertically: false,
+                ellipsis: true,
+                ..spec(&ui, TITLE_SIZE, DWRITE_FONT_WEIGHT_SEMI_BOLD)
+            })?;
+            let notice_body = make(FormatSpec {
+                align: DWRITE_TEXT_ALIGNMENT_LEADING,
+                centre_vertically: false,
+                wrapping: DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+                ellipsis: true,
+                ..spec(&ui, LABEL_SIZE, DWRITE_FONT_WEIGHT_NORMAL)
+            })?;
             Ok(Renderer {
                 factory,
                 dwrite,
@@ -350,6 +367,8 @@ impl Renderer {
                 badge,
                 folder_glyph,
                 chevron,
+                notice_title,
+                notice_body,
                 _thread: PhantomData,
             })
         }
@@ -530,6 +549,49 @@ impl Renderer {
                 t.PopAxisAlignedClip();
             }
 
+            // A notice, over the list and the banner: a more opaque panel in the body's tint
+            // (clipped to the inner shape, so its bottom corners are round), its title, its
+            // body and its buttons, the default one accented.
+            if let (Some(panel), Some(notice)) = (view.notice_rect(), view.notice()) {
+                let p = d2d(panel);
+                if p.right > p.left && p.bottom > p.top {
+                    t.PushAxisAlignedClip(&p, D2D1_ANTIALIAS_MODE_ALIASED);
+                    paint(tints::notice(nook.tint, view.dark()), 1.0);
+                    t.FillRoundedRectangle(&inner, brush);
+                    paint(theme.text, 1.0);
+                    if let Some(r) = view.notice_title_rect() {
+                        self.clipped_text(t, &notice.title, &self.notice_title, d2d(r), brush);
+                    }
+                    if let Some(r) = view.notice_body_rect() {
+                        self.clipped_text(t, &notice.body, &self.notice_body, d2d(r), brush);
+                    }
+                    for (i, label) in notice.buttons.iter().enumerate() {
+                        let Some(r) = view.notice_button_rect(i) else {
+                            continue;
+                        };
+                        let r = d2d(r);
+                        if i == notice.default {
+                            paint(tints::accent(view.dark()), 1.0);
+                            t.FillRoundedRectangle(&rounded(r, BUTTON_RADIUS), brush);
+                            paint(tints::on_accent(view.dark()), 1.0);
+                        } else {
+                            paint(theme.button, 1.0);
+                            t.FillRoundedRectangle(&rounded(r, BUTTON_RADIUS), brush);
+                            paint(theme.button_border, 1.0);
+                            t.DrawRoundedRectangle(
+                                &rounded(inset(r, 0.5), BUTTON_RADIUS - 0.5),
+                                brush,
+                                1.0,
+                                None,
+                            );
+                            paint(theme.text, 1.0);
+                        }
+                        self.clipped_text(t, label, &self.button, r, brush);
+                    }
+                    t.PopAxisAlignedClip();
+                }
+            }
+
             // The edge, over everything.
             paint(tints::edge(view.dark()), 1.0);
             t.DrawRoundedRectangle(
@@ -681,6 +743,30 @@ impl Renderer {
             }
         }
         failed
+    }
+
+    /// As [`text`](Self::text), cut off at the rectangle's edges.
+    unsafe fn clipped_text(
+        &self,
+        t: &ID2D1DCRenderTarget,
+        text: &str,
+        format: &IDWriteTextFormat,
+        r: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        if r.right <= r.left || r.bottom <= r.top {
+            return;
+        }
+        unsafe {
+            t.DrawText(
+                &wide(text),
+                format,
+                &r,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
     }
 
     unsafe fn text(

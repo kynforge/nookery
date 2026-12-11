@@ -2,7 +2,8 @@
 
 use nookery_core::items::ItemInfo;
 use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Placement, Rect, SortOrder};
-use nookery_core::view::{Argb, NookView, ViewItem, tints};
+use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
+use nookery_core::view::{Argb, NookView, Notice, ViewItem, tints};
 use nookery_win::render::{IconPixels, Icons, Renderer, Surface};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -753,6 +754,120 @@ fn making_surfaces_again_and_again_leaks_nothing() {
 
 // ---- pictures ----------------------------------------------------------------------------------
 
+// ---- notices -----------------------------------------------------------------------------------
+
+fn delete_notice() -> Notice {
+    Notice {
+        title: "Delete \u{201C}Projects\u{201D}?".into(),
+        body: "Its 2 items go back on your desktop.".into(),
+        buttons: vec!["Delete nook".into(), "Cancel".into()],
+        default: 0,
+        cancel: Some(1),
+    }
+}
+
+#[test]
+fn a_notice_draws_its_panel_text_and_buttons_with_the_default_accented() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        for (tint, dark) in THEMES {
+            let mut v = view(tint, dark, 2, &[]);
+            v.set_notice(Some(delete_notice()));
+            let s = draw(&r, &v, dpi);
+            let case = format!("{tint:?}, dark {dark}, {dpi} DPI");
+            let body = premul(tints::body(tint, dark));
+            let panel_colour = over(premul(tints::notice(tint, dark)), body);
+            let panel = v.notice_rect().unwrap();
+            let ok = v.notice_button_rect(0).unwrap();
+            let cancel = v.notice_button_rect(1).unwrap();
+            // In the panel's padding, left of the text and above the buttons.
+            assert_near(
+                px(&s, panel.x + 4.0, ok.y - 4.0),
+                panel_colour,
+                2.0,
+                &format!("panel, {case}"),
+            );
+            let ink = |r: Rect, from: [f64; 4]| {
+                pixels_in(&s, r)
+                    .into_iter()
+                    .filter(|p| distance(*p, from) > 60.0)
+                    .count()
+            };
+            let title = ink(v.notice_title_rect().unwrap(), panel_colour);
+            assert!(title > 20, "title drawn ({title}), {case}");
+            let text = ink(v.notice_body_rect().unwrap(), panel_colour);
+            assert!(text > 20, "body drawn ({text}), {case}");
+            // The default button is accented; the other one is a plain button.
+            let accent = over(premul(tints::accent(dark)), panel_colour);
+            assert_near(
+                px(&s, ok.x + 3.0, ok.y + ok.height / 2.0),
+                accent,
+                3.0,
+                &format!("default button, {case}"),
+            );
+            let plain = px(&s, cancel.x + 3.0, cancel.y + cancel.height / 2.0);
+            assert!(
+                distance(plain, accent) > 50.0,
+                "cancel is not accented ({plain:?}), {case}"
+            );
+            for (i, b) in [ok, cancel].into_iter().enumerate() {
+                let fill = px(&s, b.x + 3.0, b.y + b.height / 2.0).map(f64::from);
+                let label = ink(b, fill);
+                assert!(label > 20, "button {i} label drawn ({label}), {case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_notice_covers_the_items_behind_it() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let mut v = view(NookTint::None, true, 6, &[]);
+    let icon = |_: &str, px: u32| Some(solid(px, [0, 0, 0xFF, 0xFF]));
+    v.set_notice(Some(delete_notice()));
+    let mut s = surface(&r, &v, 96);
+    paint(&r, &mut s, &v, &mut Icons::new(), &icon);
+    // Where the last item's red icon is (clear of the notice's text), the panel all but
+    // hides it.
+    let panel = over(
+        premul(tints::notice(NookTint::None, true)),
+        premul(tints::body(NookTint::None, true)),
+    );
+    let i = v.icon_rect(5);
+    let got = px(&s, i.x + i.width / 2.0, i.y + i.height / 2.0);
+    assert!(
+        distance(got, panel) < 20.0,
+        "the icon barely shows: got BGRA {got:?}, panel {panel:?}"
+    );
+}
+
+#[test]
+fn a_notice_on_the_smallest_nook_draws_without_error() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        let mut v = NookView::new(
+            &nook(NookKind::Group, NookTint::Rose, 3),
+            items(3, &[0]),
+            true,
+            MIN_WIDTH,
+            MIN_HEIGHT,
+        );
+        v.set_notice(Some(Notice {
+            title: "Delete \u{201C}A nook with a title far too long to fit\u{201D}?".into(),
+            body: "The folder itself and everything in it stay exactly where they are. ".repeat(4),
+            ..delete_notice()
+        }));
+        r.measure_banner(&mut v).unwrap();
+        let s = draw(&r, &v, dpi);
+        let ok = v.notice_button_rect(0).unwrap();
+        assert!(ok.x >= v.notice_rect().unwrap().x);
+        assert_ne!(px(&s, ok.x + 3.0, ok.y + ok.height / 2.0), [0, 0, 0, 0]);
+    }
+}
+
 /// With `NOOKERY_RENDER_PNG_DIR` set, writes a dark and a light nook as PNGs there, to look at.
 #[test]
 fn pictures_of_a_dark_and_a_light_nook() {
@@ -784,6 +899,16 @@ fn pictures_of_a_dark_and_a_light_nook() {
         let mut s = surface(&r, &v, 144);
         paint(&r, &mut s, &v, &mut Icons::new(), &source);
         let file = std::path::Path::new(&dir).join(format!("nook-{name}.png"));
+        std::fs::write(&file, png(&s)).unwrap();
+
+        v.set_notice(Some(Notice {
+            title: "Delete \u{201C}Projects\u{201D}?".into(),
+            body: "Its 8 items go back on your desktop.".into(),
+            ..delete_notice()
+        }));
+        let mut s = surface(&r, &v, 144);
+        paint(&r, &mut s, &v, &mut Icons::new(), &source);
+        let file = std::path::Path::new(&dir).join(format!("nook-{name}-notice.png"));
         std::fs::write(&file, png(&s)).unwrap();
     }
 }

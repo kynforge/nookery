@@ -696,3 +696,228 @@ fn opening_a_missing_file_records_a_couldnt_open_that_notification() {
     assert!(!log.contains("absent"), "{log}");
     release_all(&sb, &mut app, &files);
 }
+
+// ---- deleting items and nooks -----------------------------------------------------------------
+//
+// User-Desktop items only: the shared case stays with the engine's tests, because a sandbox
+// run must not raise a real admin prompt. The one test that really deletes sends a single
+// one-byte sandbox file to the Recycle Bin (`NOOKERY_TEST_NO_UI`, sandbox paths only), then
+// deletes that one item from the bin for good.
+
+const TEST_DELETE_NOOK: u32 = WM_APP + 34;
+const TEST_NOTICE_BUTTON: u32 = WM_APP + 35;
+/// `TEST_STATE`'s bit for "a nook shows a notice".
+const NOTICE_SHOWS: isize = 8;
+
+/// Sends a test message with `wparam`, again until the app isn't busy.
+fn ask_with(hwnd: HWND, msg: u32, wparam: usize) -> isize {
+    let mut answer = -1;
+    eventually(Duration::from_secs(5), || {
+        answer = unsafe { SendMessageW(hwnd, msg, wparam, 0) };
+        answer != -1
+    });
+    assert_ne!(answer, -1, "the app stayed busy");
+    answer
+}
+
+fn layout(sb: &TempDir) -> Option<Layout> {
+    json_file::load(&data(sb, "layout.json"), Layout::default, &|_| {}).ok()
+}
+
+/// The Delete key on the group nook's first item.
+fn press_delete_on_first_item(app: &App) {
+    let group = nook_window(app, "group");
+    unsafe {
+        PostMessageW(group, WM_KEYDOWN, 0x24, 0); // Home
+        PostMessageW(group, WM_KEYDOWN, 0x2E, 0); // Delete
+    }
+}
+
+/// Where the Recycle Bin keeps the item deleted from `original`: its `$I` (record) and `$R`
+/// (content) entries, in this user's own folder of the bin on `original`'s drive, matched by
+/// the exact original path.
+fn in_recycle_bin(original: &str) -> Option<(PathBuf, PathBuf)> {
+    let drive = original.get(..2)?;
+    let mine = PathBuf::from(format!(r"{drive}\$Recycle.Bin\{}", user_sid()?));
+    for entry in fs::read_dir(&mine).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("$I") else {
+            continue;
+        };
+        let Ok(record) = fs::read(entry.path()) else {
+            continue;
+        };
+        // Version 2: 8-byte version, 8-byte size, 8-byte time, a u32 length in UTF-16 units
+        // (with its NUL), then the path. Version 1: the path in 520 bytes.
+        let start = match record.first() {
+            Some(2) if record.len() >= 28 => 28,
+            Some(1) if record.len() >= 24 => 24,
+            _ => continue,
+        };
+        let units: Vec<u16> = record[start..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        if String::from_utf16_lossy(&units[..len]).eq_ignore_ascii_case(original) {
+            return Some((entry.path(), mine.join(format!("$R{rest}"))));
+        }
+    }
+    None
+}
+
+/// This user's SID (`S-1-5-…`), from `whoami /user`.
+fn user_sid() -> Option<String> {
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let out = Command::new(format!(r"{windir}\System32\whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let sid = text.trim().rsplit(',').next()?.trim_matches('"').to_owned();
+    sid.starts_with("S-1-").then_some(sid)
+}
+
+/// Takes the one sandbox file `original` (one byte, "x") back out of the Recycle Bin for
+/// good when dropped, if it went there, so the test leaves the bin as it was.
+struct FromTheBin(String);
+
+impl Drop for FromTheBin {
+    fn drop(&mut self) {
+        match in_recycle_bin(&self.0) {
+            // Only ever the one-byte test file.
+            Some((record, content))
+                if fs::metadata(&content).is_ok_and(|m| m.is_file() && m.len() == 1)
+                    && fs::read(&content).is_ok_and(|b| b == b"x") =>
+            {
+                let _ = fs::remove_file(&content);
+                let _ = fs::remove_file(&record);
+            }
+            Some(_) => eprintln!("The bin's copy of the test file wasn't the test file; left it."),
+            None if !std::path::Path::new(&self.0).exists() => eprintln!(
+                "Couldn't find the test file in the Recycle Bin; left the bin alone. Empty it \
+                 by hand if it's there."
+            ),
+            None => {}
+        }
+    }
+}
+
+#[test]
+fn the_delete_key_recycles_a_group_nook_item_which_leaves_the_nook_and_the_journal() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let _bin = FromTheBin(files[0].clone());
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_NO_UI", "1")]);
+    app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))
+        && journaled(&sb, &files)));
+
+    press_delete_on_first_item(&app);
+
+    assert!(
+        eventually(Duration::from_secs(15), || !std::path::Path::new(&files[0])
+            .exists()),
+        "sent to the Recycle Bin: {}",
+        log_text(&sb)
+    );
+    assert!(
+        eventually(Duration::from_secs(15), || {
+            layout(&sb).is_some_and(|l| l.nooks[0].items == files[1..])
+                && journal(&sb)
+                    .is_some_and(|j| !j.entries.contains_key(&PathKey::from(files[0].as_str())))
+        }),
+        "out of the nook and the journal"
+    );
+    assert!(journaled(&sb, &files[1..]));
+    assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
+    // It went to the bin visible, so it comes back visible if restored.
+    if let Some((_, content)) = in_recycle_bin(&files[0]) {
+        assert!(!hider::is_hidden(content.to_str().unwrap()));
+    }
+    release_all(&sb, &mut app, &files[1..]);
+}
+
+#[test]
+fn a_cancelled_delete_leaves_the_item_in_its_nook_hidden_again() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = start_recording(
+        &sb,
+        &[
+            ("NOOKERY_TEST_NO_UI", "1"),
+            ("NOOKERY_TEST_RECYCLE", "cancel"),
+        ],
+    );
+    app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+
+    press_delete_on_first_item(&app);
+
+    assert!(
+        eventually(Duration::from_secs(15), || log_text(&sb)
+            .contains("Delete cancelled")),
+        "{}",
+        log_text(&sb)
+    );
+    assert!(
+        eventually(Duration::from_secs(5), || hider::is_hidden(&files[0])),
+        "hidden again"
+    );
+    assert!(std::path::Path::new(&files[0]).exists());
+    assert!(layout(&sb).is_some_and(|l| l.nooks[0].items == files));
+    assert!(journaled(&sb, &files));
+    assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn delete_nook_asks_in_the_nook_cancel_changes_nothing_and_delete_nook_shows_its_items() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+    assert_eq!(ask_with(hwnd, TEST_NOTICE_BUTTON, 0), -2, "no notice yet");
+
+    // "Delete nook…", then Cancel.
+    ask(hwnd, TEST_DELETE_NOOK);
+    assert_ne!(state(hwnd) & NOTICE_SHOWS, 0, "the nook asks");
+    assert_eq!(ask_with(hwnd, TEST_NOTICE_BUTTON, 1), 0);
+    assert_eq!(state(hwnd) & NOTICE_SHOWS, 0);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(nook_windows(app.pid()), 2);
+    assert!(files.iter().all(|f| hider::is_hidden(f)));
+    assert!(layout(&sb).is_some_and(|l| l.nooks.len() == 2 && l.nooks[0].items == files));
+
+    // "Delete nook…", then "Delete nook".
+    ask(hwnd, TEST_DELETE_NOOK);
+    assert_eq!(ask_with(hwnd, TEST_NOTICE_BUTTON, 0), 0);
+    assert!(
+        eventually(Duration::from_secs(5), || nook_windows(app.pid()) == 1),
+        "the nook's window went"
+    );
+    assert!(
+        eventually(Duration::from_secs(10), || files
+            .iter()
+            .all(|f| !hider::is_hidden(f))),
+        "its items are back on the desktop"
+    );
+    assert!(eventually(Duration::from_secs(5), || {
+        layout(&sb).is_some_and(|l| l.nooks.len() == 1 && l.nooks[0].id == "folder")
+            && journal(&sb).is_some_and(|j| j.entries.is_empty())
+    }));
+    assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
+    release_all(&sb, &mut app, &files);
+}

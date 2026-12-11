@@ -1,11 +1,12 @@
 //! The nook's menu, a group nook's item menu and the tray's, as 0.1.4's `BuildNookMenu`,
-//! `BuildItemMenu` and `TrayIcon` built them, for what is wired up so far: rename, delete,
-//! folder views, Tidy and Settings arrive with later tasks. A menu is built as plain data
+//! `BuildItemMenu` and `TrayIcon` built them, for what is wired up so far: rename, folder
+//! views, Tidy and Settings arrive with later tasks. A menu is built as plain data
 //! (tested), then shown with `TrackPopupMenu`. A folder view's items get Explorer's own menu
 //! from the shell helper instead.
 
 use nookery_core::model::{Category, IconSize, Layout, Nook, NookKind, NookTint, SortOrder};
 use nookery_core::tidy;
+use nookery_core::view::Notice;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
@@ -57,6 +58,8 @@ pub enum NookCommand {
     KeepTidy(Option<Category>),
     OpenFolder,
     NewNook,
+    /// "Delete nook…": asks first, with a notice inside the nook.
+    DeleteNook,
 }
 
 /// 0.1.4's `Category` values, in its order.
@@ -167,8 +170,36 @@ pub fn nook_menu(nook: &Nook) -> Vec<Entry<NookCommand>> {
 
     menu.push(Entry::Separator);
     menu.push(item("New nook", C::NewNook, false));
+    menu.push(Entry::Separator);
+    menu.push(item("Delete nook…", C::DeleteNook, false));
     menu
 }
+
+/// The notice "Delete nook…" shows in the nook (0.1.4's `DeleteNook` question): its first
+/// button deletes, its second cancels.
+pub fn delete_nook_notice(nook: &Nook) -> Notice {
+    let n = nook.items.len();
+    let body = if nook.kind == NookKind::Folder {
+        "The folder itself and everything in it stay exactly where they are.".to_owned()
+    } else if n == 0 {
+        "It's empty.".to_owned()
+    } else {
+        format!(
+            "Its {n} item{} go back on your desktop.",
+            if n == 1 { "" } else { "s" }
+        )
+    };
+    Notice {
+        title: format!("Delete \u{201C}{}\u{201D}?", nook.title),
+        body,
+        buttons: vec!["Delete nook".to_owned(), "Cancel".to_owned()],
+        default: DELETE_NOOK_BUTTON,
+        cancel: Some(1),
+    }
+}
+
+/// The "Delete nook" button of [`delete_nook_notice`].
+pub const DELETE_NOOK_BUTTON: usize = 0;
 
 /// What a group nook's item menu can ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,7 +465,9 @@ mod tests {
                 "Colour",
                 "Keep tidy",
                 "-",
-                "New nook"
+                "New nook",
+                "-",
+                "Delete nook…"
             ]
         );
         assert_eq!(
@@ -483,7 +516,9 @@ mod tests {
                 "Colour",
                 "Open folder",
                 "-",
-                "New nook"
+                "New nook",
+                "-",
+                "Delete nook…"
             ]
         );
         assert_eq!(
@@ -493,6 +528,32 @@ mod tests {
         assert_eq!(
             checked(submenu(&menu, "Sort by")),
             [NookCommand::Sort(SortOrder::Name)]
+        );
+    }
+
+    #[test]
+    fn deleting_a_nook_asks_with_0_1_4s_words() {
+        let mut group = nook("Projects", NookKind::Group);
+        let empty = delete_nook_notice(&group);
+        assert_eq!(empty.title, "Delete \u{201C}Projects\u{201D}?");
+        assert_eq!(empty.body, "It's empty.");
+        assert_eq!(empty.buttons, ["Delete nook", "Cancel"]);
+        assert_eq!(empty.default, DELETE_NOOK_BUTTON);
+        assert_eq!(empty.cancel, Some(1));
+        group.items = vec!["a".into()];
+        assert_eq!(
+            delete_nook_notice(&group).body,
+            "Its 1 item go back on your desktop."
+        );
+        group.items.push("b".into());
+        assert_eq!(
+            delete_nook_notice(&group).body,
+            "Its 2 items go back on your desktop."
+        );
+        let folder = nook("Downloads", NookKind::Folder);
+        assert_eq!(
+            delete_nook_notice(&folder).body,
+            "The folder itself and everything in it stay exactly where they are."
         );
     }
 

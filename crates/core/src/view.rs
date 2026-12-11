@@ -82,6 +82,12 @@ pub const TITLE_EDIT_HEIGHT: f64 = 24.0;
 /// around their text, and the banner's gap and height.
 pub const NOTICE_BUTTON_MIN_WIDTH: f64 = BANNER_BUTTON_WIDTH;
 const NOTICE_BUTTON_TEXT_PADDING: f64 = 20.0;
+/// A notice's text sits this far inside its panel; its title is one line of 13 px
+/// SemiBold, with a gap before the body (12 px, wrapped) and the body a gap above the buttons.
+pub const NOTICE_PADDING: f64 = 12.0;
+pub const NOTICE_TITLE_HEIGHT: f64 = 20.0;
+pub const NOTICE_GAP: f64 = 4.0;
+pub const NOTICE_BODY_GAP: f64 = 8.0;
 
 /// The roll and peek animation: 170 ms, cubic ease-out.
 pub const ROLL_DURATION: Duration = Duration::from_millis(170);
@@ -944,6 +950,30 @@ impl NookView {
         ))
     }
 
+    /// The notice's title line, at the top of its panel.
+    pub fn notice_title_rect(&self) -> Option<Rect> {
+        let panel = self.notice_rect()?;
+        Some(rect(
+            panel.x + NOTICE_PADDING,
+            panel.y + NOTICE_PADDING,
+            nonneg(panel.width - 2.0 * NOTICE_PADDING),
+            NOTICE_TITLE_HEIGHT.min(nonneg(panel.height - NOTICE_PADDING)),
+        ))
+    }
+
+    /// The notice's body: below its title, down to a little above the buttons (or the
+    /// panel's padding when it has none). Empty when the nook is too short for it.
+    pub fn notice_body_rect(&self) -> Option<Rect> {
+        let title = self.notice_title_rect()?;
+        let panel = self.notice_rect()?;
+        let top = title.bottom() + NOTICE_GAP;
+        let bottom = match self.notice_button_rect(0) {
+            Some(b) => b.y - NOTICE_BODY_GAP,
+            None => panel.bottom() - NOTICE_PADDING,
+        };
+        Some(rect(title.x, top, title.width, nonneg(bottom - top)))
+    }
+
     /// `hit` while a notice shows: the title still moves the nook (its chevron doesn't roll
     /// it), and everything below it is the notice or one of its buttons. There are no resize
     /// borders, on purpose.
@@ -1049,6 +1079,8 @@ pub struct Peek {
     over: bool,
     in_size_move: bool,
     menu_open: bool,
+    /// A notice shows: the nook stays open until it is answered.
+    notice: bool,
     deadline: Option<Instant>,
 }
 
@@ -1060,6 +1092,7 @@ impl Peek {
             over: false,
             in_size_move: false,
             menu_open: false,
+            notice: false,
             deadline: None,
         }
     }
@@ -1094,8 +1127,30 @@ impl Peek {
     /// The nook rolled up or down (`AnimateRoll`): any peek is over.
     pub fn rolled(&mut self, rolled_up: bool) {
         self.rolled_up = rolled_up;
-        self.peeking = false;
+        // A notice keeps even a nook that just rolled up open.
+        self.peeking = rolled_up && self.notice;
         self.stop();
+    }
+
+    /// A notice shows: a rolled-up nook opens at once and stays open until it is answered,
+    /// as for a menu. True when it opened.
+    pub fn notice_shown(&mut self) -> bool {
+        self.notice = true;
+        self.stop();
+        if self.rolled_up && !self.peeking {
+            self.peeking = true;
+            return true;
+        }
+        false
+    }
+
+    /// The notice was answered: the peek closes after the usual delay once the pointer is
+    /// away.
+    pub fn notice_answered(&mut self, now: Instant) {
+        self.notice = false;
+        if self.peeking && !self.over && !self.menu_open {
+            self.restart(now);
+        }
     }
 
     pub fn enter(&mut self, now: Instant) {
@@ -1107,7 +1162,7 @@ impl Peek {
 
     pub fn leave(&mut self, now: Instant) {
         self.over = false;
-        if self.peeking {
+        if self.peeking && !self.notice {
             self.restart(now);
         } else {
             self.stop();
@@ -1162,7 +1217,7 @@ impl Peek {
 
     pub fn menu_closed(&mut self, now: Instant) {
         self.menu_open = false;
-        if self.peeking && !self.over {
+        if self.peeking && !self.over && !self.notice {
             self.restart(now);
         }
     }
@@ -1180,7 +1235,7 @@ impl Peek {
         if self.over && !self.peeking {
             self.peeking = true;
             Some(true)
-        } else if !self.over && self.peeking && !self.menu_open {
+        } else if !self.over && self.peeking && !self.menu_open && !self.notice {
             self.peeking = false;
             Some(false)
         } else {
@@ -1256,6 +1311,56 @@ pub mod tints {
             0x9C,
             if tint == NookTint::None { 0 } else { 0x30 },
         )
+    }
+
+    /// A notice's panel, over the list: the body's colour, more opaque, so the items behind
+    /// it all but disappear.
+    pub fn notice(tint: NookTint, dark: bool) -> Argb {
+        mix(
+            tint,
+            dark,
+            0xF8,
+            if tint == NookTint::None { 0 } else { 0x30 },
+        )
+    }
+
+    /// The accented (default) button of a notice, and its text: WPF Fluent's
+    /// `AccentFillColorDefault` and `TextOnAccentFillColorPrimary` for Windows' default
+    /// accent.
+    pub fn accent(dark: bool) -> Argb {
+        if dark {
+            Argb {
+                a: 0xFF,
+                r: 0x60,
+                g: 0xCD,
+                b: 0xFF,
+            }
+        } else {
+            Argb {
+                a: 0xFF,
+                r: 0x00,
+                g: 0x5F,
+                b: 0xB8,
+            }
+        }
+    }
+
+    pub fn on_accent(dark: bool) -> Argb {
+        if dark {
+            Argb {
+                a: 0xFF,
+                r: 0x00,
+                g: 0x00,
+                b: 0x00,
+            }
+        } else {
+            Argb {
+                a: 0xFF,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            }
+        }
     }
 
     pub fn title(tint: NookTint, dark: bool) -> Argb {

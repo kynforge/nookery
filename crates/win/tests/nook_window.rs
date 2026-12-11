@@ -9,7 +9,7 @@ use nookery_core::items::ItemInfo;
 use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Placement, Rect, SortOrder};
 use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
 use nookery_core::snapping::{self, Edges};
-use nookery_core::view::{NookView, TITLE_HEIGHT, ViewItem};
+use nookery_core::view::{NookView, Notice, TITLE_HEIGHT, ViewItem};
 use nookery_win::desktop_layer;
 use nookery_win::displays::{self, to_px};
 use nookery_win::nook_window::{self, FrameClock, NookHost, NookWindow};
@@ -41,6 +41,8 @@ enum Call {
     Menu(String, (i32, i32)),
     ItemMenu(String, Vec<String>, (i32, i32), bool),
     Hover(String, String),
+    NoticeAnswered(String, Option<usize>),
+    Recycle(String, Vec<String>),
 }
 
 struct Recorder {
@@ -81,6 +83,12 @@ impl NookHost for Recorder {
     }
     fn hover_item(&mut self, id: &str, path: &str) {
         self.calls.push(Call::Hover(id.into(), path.into()));
+    }
+    fn notice_answered(&mut self, id: &str, button: Option<usize>) {
+        self.calls.push(Call::NoticeAnswered(id.into(), button));
+    }
+    fn recycle(&mut self, id: &str, paths: &[String]) {
+        self.calls.push(Call::Recycle(id.into(), paths.to_vec()));
     }
     fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
         Some(Arc::new(IconPixels {
@@ -1174,6 +1182,8 @@ impl NookHost for Closer {
     fn nook_menu(&mut self, _id: &str, _at: POINT) {}
     fn item_menu(&mut self, _id: &str, _paths: &[String], _at: POINT, _extended: bool) {}
     fn hover_item(&mut self, _id: &str, _path: &str) {}
+    fn notice_answered(&mut self, _id: &str, _button: Option<usize>) {}
+    fn recycle(&mut self, _id: &str, _paths: &[String]) {}
     fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
         if self.close_in_icon.replace(false)
             && let Ok(mut w) = self.window.try_borrow_mut()
@@ -1321,6 +1331,8 @@ impl NookHost for Owner {
     }
     fn item_menu(&mut self, _id: &str, _paths: &[String], _at: POINT, _extended: bool) {}
     fn hover_item(&mut self, _id: &str, _path: &str) {}
+    fn notice_answered(&mut self, _id: &str, _button: Option<usize>) {}
+    fn recycle(&mut self, _id: &str, _paths: &[String]) {}
     fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
         Some(Arc::new(IconPixels {
             width: px,
@@ -1405,4 +1417,159 @@ fn a_window_destroyed_elsewhere_is_no_longer_alive_and_ignores_calls() {
     f.window.redraw();
     f.window.animate_roll();
     assert!(!nook_window::animating());
+}
+
+// ---- notices and Delete ----------------------------------------------------------------------------
+
+const VK_RETURN: WPARAM = 0x0D;
+const VK_ESCAPE: WPARAM = 0x1B;
+const VK_DELETE: WPARAM = 0x2E;
+
+fn delete_notice() -> Notice {
+    Notice {
+        title: "Delete \u{201C}Projects\u{201D}?".into(),
+        body: "Its 6 items go back on your desktop.".into(),
+        buttons: vec!["Delete nook".into(), "Cancel".into()],
+        default: 0,
+        cancel: Some(1),
+    }
+}
+
+/// Where button `i` of `notice` is, in the window's DIPs.
+fn notice_button(f: &Fixture, n: usize, notice: &Notice, i: usize) -> (f64, f64) {
+    let mut v = view_of(f, n);
+    v.set_notice(Some(notice.clone()));
+    let b = v.notice_button_rect(i).expect("the button");
+    (b.x + b.width / 2.0, b.y + b.height / 2.0)
+}
+
+fn answers(f: &Fixture) -> Vec<Option<usize>> {
+    f.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::NoticeAnswered(id, button) => {
+                assert_eq!(id, "nook-1");
+                Some(button)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn clicking_a_button_enter_and_esc_each_answer_the_notice() {
+    let mut f = window();
+    let notice = delete_notice();
+
+    f.window.show_notice(Some(notice.clone()));
+    assert!(f.window.probe().notice);
+    let (x, y) = notice_button(&f, 6, &notice, 1);
+    f.send(WM_LBUTTONDOWN, 0, f.client(x, y));
+    assert!(answers(&f).is_empty(), "on the release, not the press");
+    f.send(WM_LBUTTONUP, 0, f.client(x, y));
+    assert_eq!(answers(&f), [Some(1)]);
+    assert!(!f.window.probe().notice, "the window took it away");
+
+    f.window.show_notice(Some(notice.clone()));
+    f.send(WM_KEYDOWN, VK_RETURN, 0);
+    assert_eq!(answers(&f), [Some(1), Some(0)]);
+
+    f.window.show_notice(Some(notice.clone()));
+    f.send(WM_KEYDOWN, VK_ESCAPE, 0);
+    assert_eq!(answers(&f), [Some(1), Some(0), Some(1)]);
+
+    // With no cancel button, Esc dismisses it.
+    f.window.show_notice(Some(Notice {
+        buttons: vec!["OK".into()],
+        cancel: None,
+        ..notice.clone()
+    }));
+    f.send(WM_KEYDOWN, VK_ESCAPE, 0);
+    assert_eq!(answers(&f), [Some(1), Some(0), Some(1), None]);
+
+    // A press on one button and a release on the other answers nothing.
+    f.window.show_notice(Some(notice.clone()));
+    let (x0, y0) = notice_button(&f, 6, &notice, 0);
+    f.send(WM_LBUTTONDOWN, 0, f.client(x0, y0));
+    f.send(WM_LBUTTONUP, 0, f.client(x, y));
+    assert_eq!(answers(&f).len(), 4);
+    assert!(f.window.probe().notice);
+}
+
+#[test]
+fn clicks_keys_and_the_wheel_on_the_list_do_nothing_while_a_notice_shows() {
+    let mut f = window();
+    f.window.show_notice(Some(delete_notice()));
+    let (x, y) = first_item_centre();
+    f.send(WM_LBUTTONDOWN, 0, f.client(x, y));
+    f.send(WM_LBUTTONUP, 0, f.client(x, y));
+    f.send(WM_LBUTTONDBLCLK, 0, f.client(x, y));
+    f.send(WM_LBUTTONUP, 0, f.client(x, y));
+    f.send(WM_RBUTTONUP, 0, f.client(x, y));
+    f.send(WM_KEYDOWN, VK_HOME, 0);
+    f.send(WM_KEYDOWN, VK_DELETE, 0);
+    f.send(WM_KEYDOWN, VK_APPS, 0);
+    f.send(WM_MOUSEWHEEL, (-120i16 as u16 as WPARAM) << 16, 0);
+    // The chevron doesn't roll the nook, nor does a double-click on the title.
+    let w = START.width * f.scale / f.dpi_scale();
+    f.send(WM_LBUTTONDOWN, 0, f.client(w - 1.0 - 8.0 - 11.0, 18.0));
+    f.send(WM_LBUTTONUP, 0, f.client(w - 1.0 - 8.0 - 11.0, 18.0));
+    f.send(
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_NCLBUTTONDBLCLK,
+        HTCAPTION as WPARAM,
+        0,
+    );
+    assert_eq!(f.calls(), []);
+    let p = f.window.probe();
+    assert!(p.selected.is_empty() && !p.menu_open && p.notice);
+    assert_eq!(p.scroll, 0.0);
+}
+
+#[test]
+fn the_delete_key_asks_to_recycle_the_selection() {
+    let f = window();
+    f.send(WM_KEYDOWN, VK_DELETE, 0);
+    assert_eq!(f.calls(), [], "nothing selected");
+    f.send(WM_KEYDOWN, VK_HOME, 0);
+    holding(&[VK_SHIFT], || f.send(WM_KEYDOWN, VK_RIGHT, 0));
+    f.send(WM_KEYDOWN, VK_DELETE, 0);
+    assert_eq!(
+        f.calls(),
+        [Call::Recycle("nook-1".into(), vec![path(0), path(1)])]
+    );
+}
+
+#[test]
+fn a_rolled_up_nook_opens_while_a_notice_shows_and_rolls_back_once_it_is_answered() {
+    let mut f = window_with(6, true, false);
+    let open = to_px(START, f.scale);
+    let (open_h, title_h) = (
+        open.bottom - open.top,
+        (TITLE_HEIGHT * f.dpi_scale()).round() as i32,
+    );
+    assert_eq!(f.window_rect().bottom - f.window_rect().top, title_h);
+    // The pointer is nowhere near.
+    f.pointer(POINT {
+        x: -30000,
+        y: -30000,
+    });
+
+    f.window.show_notice(Some(delete_notice()));
+    let p = f.window.probe();
+    assert!(p.peeking && p.animating && p.notice);
+    f.finish_animations();
+    assert_eq!(f.window_rect().bottom - f.window_rect().top, open_h);
+    // It stays open while the notice shows, pointer or not.
+    std::thread::sleep(Duration::from_millis(400));
+    f.send(WM_TIMER, nook_window::PEEK_TIMER, 0);
+    assert!(f.window.probe().peeking, "held open by the notice");
+
+    f.send(WM_KEYDOWN, VK_ESCAPE, 0);
+    assert_eq!(answers(&f), [Some(1)]);
+    assert!(f.window.probe().peek_timer);
+    std::thread::sleep(Duration::from_millis(400));
+    f.send(WM_TIMER, nook_window::PEEK_TIMER, 0);
+    assert!(!f.window.probe().peeking, "closes once answered");
+    f.finish_animations();
+    assert_eq!(f.window_rect().bottom - f.window_rect().top, title_h);
 }

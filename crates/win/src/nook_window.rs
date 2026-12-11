@@ -28,6 +28,10 @@
 //! ([`NookHost::item_menu`]), which returns at once; the window counts the menu as open, so a
 //! peek stays open and no hover warm-up fires, until the host calls
 //! [`NookWindow::menu_closed`].
+//!
+//! A [`Notice`] ([`NookWindow::show_notice`]) makes the nook modal until it is answered:
+//! only its buttons, Enter, Esc and moving the nook by its title work. A rolled-up nook opens
+//! to show one and stays open, as for a peek, until it is answered.
 
 mod frames;
 mod tip;
@@ -42,7 +46,7 @@ use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
 use nookery_core::snapping::{self, Edges};
 use nookery_core::view::Action;
 use nookery_core::view::{
-    Hit, Key, NookView, Peek, TITLE_HEIGHT, ViewItem, roll_done, roll_height,
+    Hit, Key, NookView, Notice, Peek, TITLE_HEIGHT, ViewItem, roll_done, roll_height,
 };
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -103,6 +107,12 @@ pub trait NookHost {
     /// The pointer rested on an item ([`HOVER_MS`]), once per resting spot, never while a menu
     /// is open: time to warm up its menu.
     fn hover_item(&mut self, id: &str, path: &str);
+    /// The notice shown with [`NookWindow::show_notice`] was answered: the button pressed
+    /// (by a click, Enter or Esc), or `None` when Esc dismissed one with no cancel button. The
+    /// window has already taken the notice away.
+    fn notice_answered(&mut self, id: &str, button: Option<usize>);
+    /// The Delete key: send these items to the Recycle Bin.
+    fn recycle(&mut self, id: &str, paths: &[String]);
     /// An icon from the cache, requesting it if missing (call [`NookWindow::redraw`] when it
     /// arrives).
     fn icon(&self, path: &str, px: u32) -> Option<Arc<IconPixels>>;
@@ -251,6 +261,8 @@ pub struct Probe {
     pub icons_shown: usize,
     /// Effects waiting for the host to be free.
     pub pending: usize,
+    /// A notice shows.
+    pub notice: bool,
 }
 
 /// One nook window. Dropping it destroys the window.
@@ -549,7 +561,15 @@ impl NookWindow {
             needs_redraw: s.needs_redraw,
             icons_shown: s.pixels.len(),
             pending: s.pending.len(),
+            notice: s.view.notice().is_some(),
         }
+    }
+
+    /// Shows a notice inside the nook (or, with `None`, takes it away). While it shows the
+    /// nook is modal, and a rolled-up nook stays open. The answer comes back through
+    /// [`NookHost::notice_answered`], with the notice already gone.
+    pub fn show_notice(&mut self, notice: Option<Notice>) {
+        self.with(|s| s.set_notice(notice));
     }
 
     /// The item menu asked for with [`NookHost::item_menu`] is over (its reply arrived, or the
@@ -655,6 +675,8 @@ enum Effect {
         extended: bool,
     },
     Hover(String),
+    NoticeAnswered(Option<usize>),
+    Recycle(Vec<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1188,6 +1210,37 @@ impl State {
         self.stop_hover_timer();
     }
 
+    // ---- notices --------------------------------------------------------------------------------
+
+    fn set_notice(&mut self, notice: Option<Notice>) {
+        let was = self.view.notice().is_some();
+        let showing = notice.is_some();
+        self.view.set_notice(notice);
+        if matches!(self.pressed, Some(Hit::NoticeButton(_) | Hit::Item(_))) {
+            self.pressed = None;
+        }
+        self.set_tip_target(None);
+        self.set_hover_target(None);
+        if showing && !was {
+            if self.peek.notice_shown() {
+                let to = self.open_height_dips();
+                self.animate_to(to);
+            }
+            self.arm_peek();
+        } else if was && !showing {
+            self.peek.notice_answered(Instant::now());
+            self.arm_peek();
+        }
+        self.paint();
+    }
+
+    /// The notice was answered here: it goes, and the host is told.
+    fn answer_notice(&mut self, button: Option<usize>) -> Option<Handled> {
+        self.view.notice()?;
+        self.set_notice(None);
+        Handled::effect(0, Effect::NoticeAnswered(button))
+    }
+
     /// The item menu for the selection, with item `first` first, at a screen point.
     fn item_menu(&mut self, first: usize, at: POINT, extended: bool) -> Option<Handled> {
         let first_path = self.view.items().get(first)?.info.path.clone();
@@ -1308,7 +1361,15 @@ impl State {
             WM_NCLBUTTONDBLCLK if wparam == HTCAPTION as WPARAM => {
                 self.peek.title_pressed();
                 self.arm_peek();
+                // A notice holds the nook open until it is answered.
+                if self.view.notice().is_some() {
+                    return Handled::with(0);
+                }
                 Handled::effect(0, Effect::Toggle)
+            }
+            // While a notice shows, no menu: it's answered first.
+            WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM && self.view.notice().is_some() => {
+                Handled::with(0)
             }
             WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM => {
                 self.menu_opened();
@@ -1348,10 +1409,15 @@ impl State {
                 unsafe { ReleaseCapture() };
                 self.view.release();
                 self.paint();
-                if pressed == Some(Hit::BannerButton) && self.view.hit(x, y) == Hit::BannerButton {
-                    return Handled::effect(0, Effect::HideShared);
+                match (pressed, self.view.hit(x, y)) {
+                    (Some(Hit::BannerButton), Hit::BannerButton) => {
+                        Handled::effect(0, Effect::HideShared)
+                    }
+                    (Some(Hit::NoticeButton(a)), Hit::NoticeButton(b)) if a == b => {
+                        self.answer_notice(Some(a)).or_else(|| Handled::with(0))
+                    }
+                    _ => Handled::with(0),
                 }
-                Handled::with(0)
             }
             WM_CAPTURECHANGED => {
                 // The press is over without a release here (another window took the mouse).
@@ -1373,12 +1439,14 @@ impl State {
                         self.item_menu(i, at, extended).or_else(|| Handled::with(0))
                     }
                     Hit::Item(_) | Hit::Edge(_) | Hit::None => Handled::with(0),
+                    _ if self.view.notice().is_some() => Handled::with(0),
                     _ => {
                         self.menu_opened();
                         Handled::effect(0, Effect::Menu(at))
                     }
                 }
             }
+            WM_MOUSEWHEEL if self.view.notice().is_some() => Handled::with(0),
             WM_MOUSEWHEEL => {
                 let delta = f64::from((wparam >> 16) as u16 as i16);
                 let viewport = self.view.viewport().height;
@@ -1415,15 +1483,13 @@ impl State {
                     Some(Action::ItemMenu(_)) => {
                         self.item_menu_from_keyboard().or_else(|| Handled::with(0))
                     }
-                    // Nothing else in a nook takes the focus yet; rename, delete and notices
-                    // are wired up in later tasks.
-                    Some(
-                        Action::TabOut { .. }
-                        | Action::Rename(_)
-                        | Action::Recycle(_)
-                        | Action::NoticeAnswer(_),
-                    )
-                    | None => Handled::with(0),
+                    Some(Action::Recycle(paths)) => Handled::effect(0, Effect::Recycle(paths)),
+                    Some(Action::NoticeAnswer(button)) => {
+                        self.answer_notice(button).or_else(|| Handled::with(0))
+                    }
+                    // Nothing else in a nook takes the focus yet; rename is wired up in a
+                    // later task.
+                    Some(Action::TabOut { .. } | Action::Rename(_)) | None => Handled::with(0),
                 }
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
@@ -1823,6 +1889,8 @@ fn run_effects(state: &Rc<RefCell<State>>, effects: Vec<Effect>) {
                 extended,
             } => h.item_menu(&id, &paths, at, extended),
             Effect::Hover(path) => h.hover_item(&id, &path),
+            Effect::NoticeAnswered(button) => h.notice_answered(&id, button),
+            Effect::Recycle(paths) => h.recycle(&id, &paths),
             Effect::Menu(at) => {
                 h.nook_menu(&id, at);
                 drop(h);
@@ -1959,6 +2027,7 @@ fn key_of(vk: WPARAM) -> Option<Key> {
         0x09 => Key::Tab,
         0x41 => Key::A,
         0x5D => Key::Menu, // VK_APPS
+        0x2E => Key::Delete,
         _ => return None,
     })
 }

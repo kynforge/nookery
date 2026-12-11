@@ -19,7 +19,12 @@
 //! pointer rests on one of its items (`hover_item`). Open and shell answers come back as
 //! `WM_SHELL`; one-off failures become notifications from the tray icon.
 //!
-//! Still to come with later tasks: drag and drop, rename, delete, folder views, quick-hide,
+//! Questions ("Delete this nook?") are notices drawn inside the nook, never dialog windows:
+//! the app shows one with `NookWindow::show_notice` and acts on the answer
+//! (`notice_answered`). Deleting items (`recycle`) shows Nookery's own first, sends them to
+//! the Recycle Bin in the shell helper, and hides again whatever the user kept.
+//!
+//! Still to come with later tasks: drag and drop, rename, folder views, quick-hide,
 //! Tidy, Welcome, Settings and Start with Windows. Each slots in as a command or a host call
 //! here.
 
@@ -115,7 +120,8 @@ mod test_messages {
     pub const TOGGLE_HIDDEN: u32 = WM_APP + 21;
     /// Rolls the first nook up or down.
     pub const ROLL: u32 = WM_APP + 22;
-    /// Returns the app's state: bit 0 the tick timer runs, bit 1 nooks are hidden; -1 busy.
+    /// Returns the app's state: bit 0 the tick timer runs, bit 1 nooks are hidden, bit 2 a
+    /// menu is open, bit 3 a nook shows a notice; -1 busy.
     pub const STATE: u32 = WM_APP + 23;
     /// Measurement builds: `WM_TIMER` messages since the start.
     pub const TIMERS: u32 = WM_APP + 24;
@@ -139,7 +145,12 @@ mod test_messages {
     pub const ITEM_COMMAND: u32 = WM_APP + 32;
     /// Development builds: opens a file that doesn't exist, as the item menu's Open does.
     pub const OPEN_MISSING: u32 = WM_APP + 33;
-    pub const LAST: u32 = OPEN_MISSING;
+    /// Development builds: "Delete nook…" from the first nook's menu.
+    pub const DELETE_NOOK: u32 = WM_APP + 34;
+    /// Development builds: presses button wParam of the notice the first nook shows, as a
+    /// click does; -2 when it shows none.
+    pub const NOTICE_BUTTON: u32 = WM_APP + 35;
+    pub const LAST: u32 = NOTICE_BUTTON;
 }
 
 /// Measurement builds: the theme set by `test_messages::THEME` (0 none, 1 light, 2 dark).
@@ -397,6 +408,15 @@ enum Waiting {
     Menu(String),
     Open,
     Verb,
+    /// Items sent to the Recycle Bin.
+    Recycle,
+}
+
+/// A notice a nook shows, waiting for its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asking {
+    /// "Delete this nook?"
+    DeleteNook,
 }
 
 /// A nook window and the nook it last showed.
@@ -437,6 +457,10 @@ pub struct App {
     shell: ShellHost,
     /// Open and shell requests not answered yet.
     waiting: HashMap<Ticket, Waiting>,
+    /// The notices nooks show, by nook id.
+    asking: HashMap<String, Asking>,
+    /// Nooks to delete once the app is next free (not from inside their own window's call).
+    to_delete: Vec<String>,
     /// The shell helper the hover warm-up last saw, and the kinds of item it has built a
     /// menu for.
     warmed: (Option<u32>, HashSet<String>),
@@ -556,6 +580,8 @@ impl App {
                 folder_changed: Arc::new(AtomicBool::new(false)),
                 shell,
                 waiting: HashMap::new(),
+                asking: HashMap::new(),
+                to_delete: Vec::new(),
                 warmed: (None, HashSet::new()),
                 icons: RefCell::default(),
                 tray,
@@ -708,6 +734,9 @@ impl App {
         if inbox(|i| &i.shell) {
             self.take_shell_replies();
         }
+        for id in std::mem::take(&mut self.to_delete) {
+            self.delete_nook(&id);
+        }
         if self.signals.show.swap(false, Ordering::SeqCst) {
             // Started again while running: bring the nooks back if they're hidden. (Welcome
             // and Settings, which 0.1.4 opened here, arrive with the UI plan.)
@@ -799,6 +828,8 @@ impl App {
                         return;
                     };
                     let host: Rc<RefCell<dyn NookHost>> = host;
+                    // A new window shows no notice.
+                    self.asking.remove(&nook.id);
                     match NookWindow::create(nook, items, rect, self.dark, host) {
                         Ok(mut window) => {
                             // Only folder views' menus are Explorer's, worth warming up.
@@ -841,6 +872,9 @@ impl App {
 
         self.windows
             .retain(|id, _| nooks.iter().any(|n| &n.id == id));
+        // A question only stands while its nook's window shows it.
+        let windows = &self.windows;
+        self.asking.retain(|id, _| windows.contains_key(id));
         // Stamps only for what's shown, so the map doesn't grow with every item ever seen.
         self.icons
             .borrow_mut()
@@ -997,6 +1031,7 @@ impl App {
                     log::report("A menu action failed.", Some(code));
                     self.notify("That didn't work", &tray::error_text(code));
                 }
+                (Waiting::Recycle, Reply::Recycled(result)) => self.recycled(result),
                 _ => {}
             }
         }
@@ -1059,8 +1094,9 @@ impl App {
                     self.notify(SHARED_STAY_PUT.0, SHARED_STAY_PUT.1);
                 }
             }
-            // Rename and Delete arrive with Tasks 6 and 5.
-            (ItemCommand::Rename | ItemCommand::Delete, _) => {}
+            (ItemCommand::Delete, _) => self.recycle_items(paths),
+            // Rename arrives with Task 6.
+            (ItemCommand::Rename, _) => {}
             (ItemCommand::RunAs, None)
             | (ItemCommand::OpenWith, None)
             | (ItemCommand::ShowTarget, None)
@@ -1169,7 +1205,61 @@ impl App {
                 }
             }
             NookCommand::NewNook => self.create_nook(),
+            NookCommand::DeleteNook => self.ask_delete_nook(id),
         }
+    }
+
+    /// `DeleteNook`'s question, as a notice inside the nook.
+    fn ask_delete_nook(&mut self, id: &str) {
+        let Some(nook) = self.engine.layout().find(id) else {
+            return;
+        };
+        let notice = menus::delete_nook_notice(nook);
+        if let Some(shown) = self.windows.get_mut(id) {
+            self.asking.insert(id.to_owned(), Asking::DeleteNook);
+            shown.window.show_notice(Some(notice));
+        }
+    }
+
+    /// `DeleteNook`, once the user said yes: its items go back on the desktop (shared ones
+    /// only if Windows lets them show again, else nothing changes) and the nook goes.
+    fn delete_nook(&mut self, id: &str) {
+        let Some(nook) = self.engine.layout().find(id).cloned() else {
+            return;
+        };
+        if !self.engine.ensure_releasable(&nook.items) {
+            self.notify(SHARED_STAY_PUT.0, SHARED_STAY_PUT.1);
+            return;
+        }
+        self.change(|l| l.delete(id).0, false);
+        log::line("A nook was deleted.");
+    }
+
+    /// `Recycle`: Nookery's own items are shown first, so they're visible in the bin and come
+    /// back visible if restored; then the shell helper sends them to the Recycle Bin, with
+    /// Windows' confirmation (see `recycled` for the answer).
+    fn recycle_items(&mut self, paths: &[String]) {
+        if paths.is_empty() || self.closed {
+            return;
+        }
+        self.engine.show_before_leaving(paths);
+        let ticket = self.shell.recycle(paths);
+        self.waiting.insert(ticket, Waiting::Recycle);
+    }
+
+    /// The Recycle Bin's answer. Whatever the user kept (they said no, or something failed)
+    /// is hidden again, and a folder view shows what's left; the watcher sees what went.
+    fn recycled(&mut self, result: Result<bool, u32>) {
+        match result {
+            Ok(true) => {}
+            Ok(false) | Err(CANCELLED) => {
+                log::line("Delete cancelled: the items stay where they were.")
+            }
+            // The client has logged the failure's code (with no path).
+            Err(code) => self.notify("Couldn't delete that", &tray::error_text(code)),
+        }
+        self.engine.refresh(false);
+        self.after_engine();
     }
 
     fn run_tray_command(&mut self, command: TrayCommand) {
@@ -1354,6 +1444,23 @@ impl NookHost for App {
         if folder && !self.closed {
             self.warm_up(path);
         }
+    }
+
+    /// The answer to a notice the app asked a nook to show. Deleting the nook waits until
+    /// the app is next free, so its window isn't destroyed from inside its own call.
+    fn notice_answered(&mut self, id: &str, button: Option<usize>) {
+        match self.asking.remove(id) {
+            Some(Asking::DeleteNook) if button == Some(menus::DELETE_NOOK_BUTTON) => {
+                self.to_delete.push(id.to_owned());
+                unsafe { PostMessageW(self.hwnd, WM_WAKE, 0, 0) };
+            }
+            _ => {}
+        }
+    }
+
+    /// The Delete key.
+    fn recycle(&mut self, _id: &str, paths: &[String]) {
+        self.recycle_items(paths);
     }
 
     fn icon(&self, path: &str, px: u32) -> Option<Arc<IconPixels>> {
@@ -1620,13 +1727,13 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
                 ItemCommand::Delete,
                 ItemCommand::Properties,
             ];
-            let path = a
+            let target = a
                 .engine
                 .layout()
                 .nooks
                 .first()
                 .and_then(|n| n.items.first().cloned());
-            match (path, COMMANDS.get(wparam)) {
+            match (target, COMMANDS.get(wparam)) {
                 (Some(path), Some(&command)) => {
                     a.run_item_command(&[path], command);
                     0
@@ -1643,6 +1750,26 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             Err(_) => -2,
         },
+        #[cfg(debug_assertions)]
+        test_messages::DELETE_NOOK => {
+            if let Some(id) = first {
+                a.run_nook_command(&id, NookCommand::DeleteNook);
+            }
+            0
+        }
+        #[cfg(debug_assertions)]
+        test_messages::NOTICE_BUTTON => {
+            let Some(id) = first.filter(|id| a.asking.contains_key(id)) else {
+                return -2;
+            };
+            // What the window does for a click on the button: the notice goes, then the
+            // answer.
+            if let Some(shown) = a.windows.get_mut(&id) {
+                shown.window.show_notice(None);
+            }
+            NookHost::notice_answered(&mut *a, &id, Some(wparam));
+            0
+        }
         #[cfg(feature = "measure")]
         test_messages::TIMERS => nookery_win::measure::timers() as LRESULT,
         #[cfg(feature = "measure")]
@@ -1684,6 +1811,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             LRESULT::from(a.ticking)
                 | (LRESULT::from(a.hidden) << 1)
                 | (LRESULT::from(a.any_menu_open()) << 2)
+                | (LRESULT::from(!a.asking.is_empty()) << 3)
         }
     }
 }
