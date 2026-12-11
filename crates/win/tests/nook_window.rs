@@ -152,22 +152,62 @@ struct Fixture {
 }
 
 fn window_with(n: usize, rolled_up: bool, showing: bool) -> Fixture {
+    window_at(n, rolled_up, showing, None)
+}
+
+/// With `scale` layout units per pixel in place of the system's.
+fn window_at(n: usize, rolled_up: bool, showing: bool, scale: Option<f64>) -> Fixture {
     per_monitor_v2();
     let host = recorder();
     let dyn_host: Rc<RefCell<dyn NookHost>> = host.clone();
-    let window = NookWindow::create_unattached(
-        &nook(n, rolled_up),
-        items(n, showing),
-        START,
-        false,
-        dyn_host,
-    )
+    let (nook, items) = (nook(n, rolled_up), items(n, showing));
+    let window = match scale {
+        Some(scale) => {
+            NookWindow::create_unattached_at_scale(&nook, items, START, false, dyn_host, scale)
+        }
+        None => NookWindow::create_unattached(&nook, items, START, false, dyn_host),
+    }
     .expect("window");
     Fixture {
         window,
         host,
-        scale: displays::system_scale(),
+        scale: scale.unwrap_or_else(displays::system_scale),
     }
+}
+
+/// A system scale that is neither the real one nor the monitor's, so a mix-up of layout units
+/// and the window's DIPs shows.
+fn odd_scale() -> f64 {
+    per_monitor_v2();
+    let monitor = f64::from(displays::monitor_dpi(to_px(
+        START,
+        displays::system_scale(),
+    ))) / 96.0;
+    [1.25, 1.75, 2.25]
+        .into_iter()
+        .find(|&s| s != monitor && s != displays::system_scale())
+        .expect("a scale")
+}
+
+/// Handles this thread's waiting messages for `d`; how many there were.
+fn pump(d: Duration) -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+    let until = Instant::now() + d;
+    let mut count = 0;
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while Instant::now() < until {
+        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            count += 1;
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    count
 }
 
 fn window() -> Fixture {
@@ -348,7 +388,17 @@ fn a_place_on_no_monitor_still_draws() {
 
 #[test]
 fn nc_hit_test_gives_the_caption_the_edges_and_the_client() {
-    let f = window_with(6, false, true);
+    nc_hit_test(window_with(6, false, true));
+}
+
+#[test]
+fn nc_hit_test_works_in_the_window_dips_whatever_the_scales() {
+    let f = window_at(6, false, true, Some(odd_scale()));
+    assert_eq!(ltrb(f.window_rect()), ltrb(to_px(START, f.scale)));
+    nc_hit_test(f);
+}
+
+fn nc_hit_test(f: Fixture) {
     let (w, h) = (
         START.width * f.scale / f.dpi_scale(),
         START.height * f.scale / f.dpi_scale(),
@@ -401,7 +451,15 @@ fn layout_point(p: POINT, scale: f64) -> (f64, f64) {
 
 #[test]
 fn moving_snaps_from_where_the_drag_started() {
-    let f = window();
+    moving_snaps(window());
+}
+
+#[test]
+fn moving_snaps_in_layout_units_whatever_the_scales() {
+    moving_snaps(window_at(6, false, false, Some(odd_scale())));
+}
+
+fn moving_snaps(f: Fixture) {
     let host = f.host.borrow();
     let (others, area) = (host.others.clone(), host.area);
     drop(host);
@@ -434,6 +492,15 @@ fn moving_snaps_from_where_the_drag_started() {
 
 #[test]
 fn each_sizing_edge_snaps_from_where_the_drag_started() {
+    sizing_snaps(None);
+}
+
+#[test]
+fn sizing_snaps_in_layout_units_whatever_the_scales() {
+    sizing_snaps(Some(odd_scale()));
+}
+
+fn sizing_snaps(scale: Option<f64>) {
     let edges = [
         (WMSZ_LEFT, Edges::LEFT),
         (WMSZ_RIGHT, Edges::RIGHT),
@@ -445,7 +512,7 @@ fn each_sizing_edge_snaps_from_where_the_drag_started() {
         (WMSZ_BOTTOMRIGHT, Edges::BOTTOM | Edges::RIGHT),
     ];
     for (wmsz, e) in edges {
-        let f = window();
+        let f = window_at(6, false, false, scale);
         let (others, area) = (f.host.borrow().others.clone(), f.host.borrow().area);
         let from = f.screen(5.0, 5.0);
         let start = begin_drag(&f, from);
@@ -506,20 +573,84 @@ fn a_rolled_up_nook_keeps_its_top_and_height_while_sized() {
     assert_eq!(ltrb(proposed), ltrb(start_px));
 }
 
-#[test]
-fn exit_size_move_commits_and_a_rolled_up_nook_keeps_its_open_height() {
-    let f = window_with(6, true, false);
-    let from = f.screen(5.0, 5.0);
-    begin_drag(&f, from);
+/// A drag of `dx` pixels to the right, played as Windows would: a step, the move, the end.
+/// Returns the commit.
+fn drag_right(f: &Fixture, dx: i32) -> Rect {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+    let from = f.screen(60.0, 15.0);
+    begin_drag(f, from);
+    f.pointer(POINT {
+        x: from.x + dx,
+        y: from.y,
+    });
+    let mut proposed = f.window_rect();
+    f.send(WM_MOVING, 0, &mut proposed as *mut RECT as LPARAM);
+    unsafe {
+        SetWindowPos(
+            f.hwnd(),
+            std::ptr::null_mut(),
+            proposed.left,
+            proposed.top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
     f.send(WM_EXITSIZEMOVE, 0, 0);
-
     let calls = f.calls();
     let Some(Call::Commit(id, rect)) = calls.last() else {
         panic!("no commit: {calls:?}");
     };
     assert_eq!(id, "nook-1");
+    *rect
+}
+
+#[test]
+fn exit_size_move_commits_and_a_rolled_up_nook_keeps_its_open_height() {
+    let f = window_with(6, true, false);
+    let rect = drag_right(&f, 30);
     assert!((rect.height - START.height).abs() < 1.0, "{rect:?}");
-    assert!((rect.x - START.x).abs() < 1.0 && (rect.width - START.width).abs() < 1.0);
+    assert!((rect.width - START.width).abs() < 1.0, "{rect:?}");
+    assert!(
+        (rect.x - (START.x + 30.0 / f.scale)).abs() < 1.0,
+        "{rect:?}"
+    );
+}
+
+#[test]
+fn a_commit_is_in_layout_units_whatever_the_scales() {
+    let f = window_at(6, false, false, Some(odd_scale()));
+    let rect = drag_right(&f, 30);
+    assert!(
+        (rect.x - (START.x + 30.0 / f.scale)).abs() < 1.0,
+        "{rect:?}"
+    );
+    assert!((rect.width - START.width).abs() < 1.0, "{rect:?}");
+    assert!((rect.height - START.height).abs() < 1.0, "{rect:?}");
+}
+
+#[test]
+fn a_press_on_the_title_that_moves_nothing_commits_nothing() {
+    let f = window();
+    begin_drag(&f, f.screen(60.0, 15.0));
+    f.send(WM_EXITSIZEMOVE, 0, 0);
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn a_move_mid_animation_commits_the_open_height() {
+    let mut f = window_with(6, true, false);
+    // Opening: part way up when the drag starts.
+    f.window.update(&nook(6, false), items(6, false));
+    f.window.animate_roll();
+    nook_window::wait_for_frame();
+    nook_window::tick_animations();
+    let p = f.window.probe();
+    assert!(p.animating);
+    let rect = drag_right(&f, 30);
+    assert!((rect.height - START.height).abs() < 1.0, "{rect:?}");
 }
 
 // ---- DPI -------------------------------------------------------------------------------------------
@@ -584,11 +715,15 @@ fn a_dpi_change_mid_animation_ends_at_the_new_title_height() {
         right: 10,
         bottom: 10,
     };
+    let other = other_dpi(new);
     f.send(
         WM_DPICHANGED,
-        (96 | 96 << 16) as WPARAM,
+        (other | other << 16) as WPARAM,
         &mut zero as *mut RECT as LPARAM,
     );
+    assert_eq!(f.window.probe().dpi, other);
+    let held = f.window_rect();
+    assert!(held.right - held.left > 0 && held.bottom - held.top > 0);
     assert!(
         f.window
             .probe()
@@ -757,4 +892,153 @@ fn the_wheel_scrolls_within_range() {
     assert!(max > one);
     f.send(WM_MOUSEWHEEL, ((120u32) << 16) as WPARAM, 0);
     assert!((f.window.probe().scroll - (max - one)).abs() < 1e-6);
+}
+
+// ---- a busy host, re-entrancy and destruction -------------------------------------------------------
+
+#[test]
+fn effects_wait_for_a_busy_host_without_spinning() {
+    let f = window_with(40, false, false);
+    let w = START.width * f.scale / f.dpi_scale();
+    let chevron = f.client(w - 1.0 - 8.0 - 11.0, 18.0);
+    let busy = f.host.borrow_mut();
+    f.send(WM_LBUTTONDOWN, 0, chevron);
+    f.send(WM_LBUTTONUP, 0, chevron);
+    let p = f.window.probe();
+    assert_eq!(p.pending, 1);
+    assert!(p.needs_redraw);
+    let draws = p.draws;
+    // While it stays busy: a few retries, no draws.
+    let handled = pump(Duration::from_millis(300));
+    assert!(handled < 30, "{handled} messages");
+    assert_eq!(f.window.probe().draws, draws);
+    drop(busy);
+
+    pump(Duration::from_millis(200));
+    assert_eq!(f.calls(), vec![Call::Toggle("nook-1".into())]);
+    let p = f.window.probe();
+    assert!(!p.needs_redraw && p.pending == 0 && p.draws > draws);
+}
+
+/// The app's side as Task 7 will have it: it owns the window and calls back into it.
+struct Owner {
+    window: Option<NookWindow>,
+    calls: Vec<&'static str>,
+    /// Messages and draws seen while the menu was up.
+    during_menu: (usize, u64, u64),
+}
+
+impl NookHost for Owner {
+    fn others(&self, _id: &str) -> Vec<Rect> {
+        Vec::new()
+    }
+    fn work_area(&self, _r: Rect) -> Rect {
+        r(0.0, 0.0, 1600.0, 900.0)
+    }
+    fn commit(&mut self, _id: &str, r: Rect) {
+        self.calls.push("commit");
+        self.window.as_mut().unwrap().place(r);
+    }
+    fn toggle_rolled_up(&mut self, _id: &str) {
+        self.calls.push("toggle");
+        let w = self.window.as_mut().unwrap();
+        w.update(&nook(6, true), items(6, false));
+        w.animate_roll();
+    }
+    fn open(&mut self, _paths: &[String]) {}
+    fn hide_shared_now(&mut self) {}
+    fn nook_menu(&mut self, _id: &str, _at: POINT) {
+        self.calls.push("menu");
+        // A modal menu: the window is redrawn (its host busy), then messages pump a while.
+        let w = self.window.as_mut().unwrap();
+        w.redraw();
+        let before = w.probe().draws;
+        let handled = pump(Duration::from_millis(300));
+        let after = self.window.as_ref().unwrap().probe().draws;
+        self.during_menu = (handled, before, after);
+    }
+    fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
+        Some(Arc::new(IconPixels {
+            width: px,
+            height: px,
+            pixels: vec![0x80; (px * px * 4) as usize],
+        }))
+    }
+}
+
+fn owned() -> (Rc<RefCell<Owner>>, HWND, f64) {
+    per_monitor_v2();
+    let owner = Rc::new(RefCell::new(Owner {
+        window: None,
+        calls: Vec::new(),
+        during_menu: (0, 0, 0),
+    }));
+    let host: Rc<RefCell<dyn NookHost>> = owner.clone();
+    let w = NookWindow::create_unattached(&nook(6, false), items(6, false), START, false, host)
+        .expect("window");
+    let hwnd = w.hwnd();
+    let s = f64::from(w.probe().dpi) / 96.0;
+    owner.borrow_mut().window = Some(w);
+    (owner, hwnd, s)
+}
+
+#[test]
+fn the_host_may_call_back_into_the_window_from_commit_toggle_and_the_menu() {
+    let (owner, hwnd, s) = owned();
+    let send = |msg: u32, wparam: WPARAM, lparam: LPARAM| unsafe {
+        SendMessageW(hwnd, msg, wparam, lparam)
+    };
+    let client = |x: f64, y: f64| lparam((x * s).round() as i32, (y * s).round() as i32);
+
+    // The menu, on empty space: the host redraws and runs a modal loop.
+    send(WM_RBUTTONUP, 0, client(100.0, 250.0));
+    let (handled, before, after) = owner.borrow().during_menu;
+    assert!(handled < 30, "{handled} messages during the menu");
+    assert!(
+        after <= before + 1,
+        "{before} -> {after} draws during the menu"
+    );
+    // Once it's over, the icons the busy draw left out are drawn.
+    let p = owner.borrow().window.as_ref().unwrap().probe();
+    assert!(!p.needs_redraw && p.draws > after);
+
+    // A move commits, and the host places the window.
+    let rect = owner.borrow().window.as_ref().unwrap().probe().window;
+    owner
+        .borrow()
+        .window
+        .as_ref()
+        .unwrap()
+        .set_pointer_for_tests(Some(POINT {
+            x: rect.left + 50,
+            y: rect.top + 10,
+        }));
+    send(WM_ENTERSIZEMOVE, 0, 0);
+    let mut proposed = rect;
+    send(WM_MOVING, 0, &mut proposed as *mut RECT as LPARAM);
+    send(WM_EXITSIZEMOVE, 0, 0);
+
+    // The chevron: the host rolls the window up from inside the click.
+    let w = START.width * displays::system_scale() / s;
+    send(WM_LBUTTONDOWN, 0, client(w - 1.0 - 8.0 - 11.0, 18.0));
+    send(WM_LBUTTONUP, 0, client(w - 1.0 - 8.0 - 11.0, 18.0));
+    assert_eq!(owner.borrow().calls, vec!["menu", "commit", "toggle"]);
+    assert!(owner.borrow().window.as_ref().unwrap().probe().animating);
+    // Drop the window before the owner, as the app will.
+    let window = owner.borrow_mut().window.take();
+    drop(window);
+    assert!(!nook_window::animating());
+}
+
+#[test]
+fn a_window_destroyed_elsewhere_is_no_longer_alive_and_ignores_calls() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    let mut f = window();
+    assert!(f.window.is_alive());
+    unsafe { DestroyWindow(f.hwnd()) };
+    assert!(!f.window.is_alive());
+    f.window.place(START);
+    f.window.redraw();
+    f.window.animate_roll();
+    assert!(!nook_window::animating());
 }

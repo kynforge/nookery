@@ -53,8 +53,8 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
-    VK_LBUTTON, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GetAncestor, GetCursorPos,
@@ -62,14 +62,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassExW, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WINDOWPOS, WM_CONTEXTMENU,
-    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP,
-    WM_RBUTTONUP, WM_SETFOCUS, WM_SIZING, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
-    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
-    WindowFromPoint,
+    SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WINDOWPOS, WM_CAPTURECHANGED,
+    WM_CONTEXTMENU, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZING, WM_TIMER, WM_USER,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT,
+    WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 use windows_sys::core::w;
 
@@ -99,10 +99,16 @@ pub trait NookHost {
 pub const PEEK_TIMER: usize = 1;
 /// The tooltip timer's id.
 pub const TIP_TIMER: usize = 2;
+/// Tries again, every 50 ms while the host stays busy, to run waiting effects and draw the
+/// icons a busy draw left out. Armed only while there is such work.
+pub const RETRY_TIMER: usize = 3;
+const RETRY_MS: u32 = 50;
 /// Runs effects that waited for the host to be free.
 const WM_NOOK_FLUSH: u32 = WM_USER + 1;
 /// Redraws after a draw that couldn't ask the host for icons.
 const WM_NOOK_REDRAW: u32 = WM_USER + 2;
+/// Applies a `WM_DPICHANGED` that arrived while the window was busy.
+const WM_NOOK_DPI: u32 = WM_USER + 3;
 
 const CLASS: windows_sys::core::PCWSTR = w!("Nookery.Nook");
 /// WPF's `ScrollViewer` scrolls a line of 16 DIPs, `WheelScrollLines` lines a notch.
@@ -112,6 +118,8 @@ thread_local! {
     static WINDOWS: RefCell<HashMap<isize, Weak<RefCell<State>>>> = RefCell::new(HashMap::new());
     static ANIMATING: RefCell<Vec<Weak<RefCell<State>>>> = const { RefCell::new(Vec::new()) };
     static RENDERER: OnceCell<Rc<Renderer>> = const { OnceCell::new() };
+    /// DPI changes that arrived while their window was busy: (dpi, suggested rectangle).
+    static DPI_LATER: RefCell<HashMap<isize, (u32, RECT)>> = RefCell::new(HashMap::new());
 }
 
 /// Development only: `NOOKERY_TOPMOST=1` floats nooks above windows (0.1.4's `NOOKS_TOPMOST`).
@@ -165,11 +173,13 @@ pub fn tick_animations() {
     let now = Instant::now();
     let list: Vec<Rc<RefCell<State>>> =
         ANIMATING.with(|a| a.borrow().iter().filter_map(Weak::upgrade).collect());
-    for state in &list {
-        if let Ok(mut s) = state.try_borrow_mut() {
-            s.frame(now);
+    per_monitor_v2(|| {
+        for state in &list {
+            if let Ok(mut s) = state.try_borrow_mut() {
+                s.frame(now);
+            }
         }
-    }
+    });
     ANIMATING.with(|a| {
         a.borrow_mut().retain(|w| {
             w.upgrade()
@@ -196,6 +206,10 @@ pub struct Probe {
     pub scroll: f64,
     pub selected: Vec<usize>,
     pub draws: u64,
+    /// A draw left the icons out (the host was busy) and waits to be done again.
+    pub needs_redraw: bool,
+    /// Effects waiting for the host to be free.
+    pub pending: usize,
 }
 
 /// One nook window. Dropping it destroys the window.
@@ -213,7 +227,7 @@ impl NookWindow {
         dark: bool,
         host: Rc<RefCell<dyn NookHost>>,
     ) -> io::Result<Self> {
-        Self::make(nook, items, rect, dark, host, true)
+        Self::make(nook, items, rect, dark, host, true, None)
     }
 
     /// As [`create`](Self::create), but never put on the desktop layer (not owned by
@@ -225,7 +239,21 @@ impl NookWindow {
         dark: bool,
         host: Rc<RefCell<dyn NookHost>>,
     ) -> io::Result<Self> {
-        Self::make(nook, items, rect, dark, host, false)
+        Self::make(nook, items, rect, dark, host, false, None)
+    }
+
+    /// As [`create_unattached`](Self::create_unattached), with `scale` physical pixels per
+    /// layout unit in place of the system's, for tests.
+    #[doc(hidden)]
+    pub fn create_unattached_at_scale(
+        nook: &Nook,
+        items: Vec<ViewItem>,
+        rect: Rect,
+        dark: bool,
+        host: Rc<RefCell<dyn NookHost>>,
+        scale: f64,
+    ) -> io::Result<Self> {
+        Self::make(nook, items, rect, dark, host, false, Some(scale))
     }
 
     fn make(
@@ -235,6 +263,7 @@ impl NookWindow {
         dark: bool,
         host: Rc<RefCell<dyn NookHost>>,
         attach: bool,
+        scale: Option<f64>,
     ) -> io::Result<Self> {
         register_class()?;
         let renderer = renderer()?;
@@ -243,7 +272,9 @@ impl NookWindow {
         // it gets physical pixels and WM_DPICHANGED.
         let previous =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        let scale = system_scale();
+        let scale = scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or_else(system_scale);
         let open = sanitize(rect);
         let px = to_px(open, scale);
         let dpi = monitor_dpi(px);
@@ -333,6 +364,9 @@ impl NookWindow {
             pending: VecDeque::new(),
             flush_posted: false,
             redraw_posted: false,
+            needs_redraw: false,
+            moved: false,
+            retry_timer: false,
             pointer_for_tests: None,
             draws: 0,
         }));
@@ -344,6 +378,12 @@ impl NookWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// False once the window was destroyed by something other than dropping this (the app
+    /// then makes it again). A dead window ignores every call.
+    pub fn is_alive(&self) -> bool {
+        alive(self.hwnd)
     }
 
     /// A fresh nook and item list. Selection follows items by path. If the nook rolled up or
@@ -451,6 +491,8 @@ impl NookWindow {
                 .filter(|&i| s.view.is_selected(i))
                 .collect(),
             draws: s.draws,
+            needs_redraw: s.needs_redraw,
+            pending: s.pending.len(),
         }
     }
 
@@ -463,27 +505,50 @@ impl NookWindow {
     /// Runs `f` on the state, unless a handler further up the stack has it (the host called
     /// back from `others`, `work_area` or `icon`, which it mustn't): then it's skipped.
     fn with(&mut self, f: impl FnOnce(&mut State)) {
+        if !self.is_alive() {
+            return;
+        }
         let Ok(mut s) = self.state.try_borrow_mut() else {
             debug_assert!(false, "a nook window was called back while busy");
             return;
         };
-        // Physical pixels, whatever the calling thread runs (the window runs Per-Monitor v2).
-        let previous =
-            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        f(&mut s);
-        if !previous.is_null() {
-            unsafe { SetThreadDpiAwarenessContext(previous) };
-        }
+        per_monitor_v2(|| f(&mut s));
     }
 }
 
 impl Drop for NookWindow {
     fn drop(&mut self) {
-        WINDOWS.with(|w| w.borrow_mut().remove(&(self.hwnd as isize)));
-        let me = Rc::downgrade(&self.state);
-        ANIMATING.with(|a| a.borrow_mut().retain(|w| !w.ptr_eq(&me)));
-        unsafe { DestroyWindow(self.hwnd) };
+        // A window destroyed elsewhere is gone already, and its handle may be reused.
+        let alive = alive(self.hwnd);
+        forget(self.hwnd);
+        if alive {
+            unsafe { DestroyWindow(self.hwnd) };
+        }
     }
+}
+
+fn alive(hwnd: HWND) -> bool {
+    WINDOWS.with(|w| w.borrow().contains_key(&(hwnd as isize)))
+}
+
+/// Drops a window from this thread's map and its animation from the list.
+fn forget(hwnd: HWND) {
+    let gone = WINDOWS.with(|w| w.borrow_mut().remove(&(hwnd as isize)));
+    if let Some(gone) = gone {
+        ANIMATING.with(|a| a.borrow_mut().retain(|w| !w.ptr_eq(&gone)));
+    }
+}
+
+/// Runs `f` with this thread Per-Monitor v2, so window rectangles are physical pixels
+/// whatever the thread otherwise runs (the window itself is Per-Monitor v2).
+fn per_monitor_v2<R>(f: impl FnOnce() -> R) -> R {
+    let previous =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let r = f();
+    if !previous.is_null() {
+        unsafe { SetThreadDpiAwarenessContext(previous) };
+    }
+    r
 }
 
 // ---- the window's state ------------------------------------------------------------------------
@@ -575,7 +640,13 @@ struct State {
     /// Effects waiting for the host to be free.
     pending: VecDeque<Effect>,
     flush_posted: bool,
+    /// A redraw message is on its way; no more are posted until a draw gets the icons.
     redraw_posted: bool,
+    /// The last draw couldn't ask the host for icons: draw again once it's free.
+    needs_redraw: bool,
+    /// A move or resize actually moved or sized (a click on the title doesn't).
+    moved: bool,
+    retry_timer: bool,
     pointer_for_tests: Option<POINT>,
     draws: u64,
 }
@@ -597,6 +668,17 @@ impl State {
     /// Open and still: the window's height is the open height.
     fn shows_open(&self) -> bool {
         self.anim.is_none() && self.peek.height(f64::INFINITY) == f64::INFINITY
+    }
+
+    fn host_busy(&self) -> bool {
+        self.host.upgrade().is_some_and(|h| h.try_borrow().is_err())
+    }
+
+    /// Draws again if a draw while the host was busy left icons out, now that it's free.
+    fn catch_up(&mut self) {
+        if self.needs_redraw && !self.host_busy() {
+            self.paint();
+        }
     }
 
     fn report(&self, message: &str) {
@@ -662,10 +744,17 @@ impl State {
 
         let host = self.host.upgrade();
         let guard = host.as_ref().and_then(|h| h.try_borrow().ok());
-        if host.is_some() && guard.is_none() && !self.redraw_posted {
-            // The host is busy (it called in here): draw the icons once it's free.
-            self.redraw_posted = true;
-            unsafe { PostMessageW(self.hwnd, WM_NOOK_REDRAW, 0, 0) };
+        if host.is_some() && guard.is_none() {
+            // The host is busy (it called in here, or runs a modal loop): draw the icons once
+            // it's free. One message at most, so a long modal loop doesn't spin on it.
+            self.needs_redraw = true;
+            if !self.redraw_posted {
+                self.redraw_posted = true;
+                unsafe { PostMessageW(self.hwnd, WM_NOOK_REDRAW, 0, 0) };
+            }
+        } else {
+            self.needs_redraw = false;
+            self.redraw_posted = false;
         }
         let source = |path: &str, px: u32| guard.as_ref().and_then(|g| g.icon(path, px));
 
@@ -988,10 +1077,18 @@ impl State {
             WM_LBUTTONUP => {
                 let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
                 let pressed = self.pressed.take();
+                unsafe { ReleaseCapture() };
                 self.view.release();
                 self.paint();
                 if pressed == Some(Hit::BannerButton) && self.view.hit(x, y) == Hit::BannerButton {
                     return Handled::effect(0, Effect::HideShared);
+                }
+                Handled::with(0)
+            }
+            WM_CAPTURECHANGED => {
+                // The press is over without a release here (another window took the mouse).
+                if self.pressed.take().is_some() {
+                    self.view.drag_started();
                 }
                 Handled::with(0)
             }
@@ -1051,27 +1148,37 @@ impl State {
                 self.drag_from = from_px(window_rect(self.hwnd), self.scale);
                 let p = self.cursor();
                 self.pointer_from = (f64::from(p.x) / self.scale, f64::from(p.y) / self.scale);
-                // Acrylic makes a dragged window trail behind the pointer: plain blur meanwhile.
-                desktop_layer::apply_glass(self.hwnd, self.view.dark(), GLASS_TINT, false);
+                // The glass turns to plain blur on the first step (see `started_moving`).
+                self.moved = false;
+                None
+            }
+            WM_MOVING | WM_SIZING => {
+                // Here only when snapping couldn't run (the host was busy).
+                if self.in_size_move {
+                    self.started_moving();
+                }
                 None
             }
             WM_EXITSIZEMOVE => {
                 self.in_size_move = false;
+                self.peek.exit_size_move(Instant::now());
+                self.arm_peek();
+                if !std::mem::take(&mut self.moved) {
+                    return Handled::with(0); // a click on the title: nothing moved
+                }
                 desktop_layer::apply_glass(self.hwnd, self.view.dark(), GLASS_TINT, true);
                 let now = from_px(window_rect(self.hwnd), self.scale);
-                // A rolled-up nook keeps its open height: a peek is only for the moment, and
-                // may be mid-animation.
-                let height = if self.rolled {
-                    self.open.height
-                } else {
+                // Unless the nook is open and still, it keeps its open height: a rolled-up
+                // nook's peek is only for the moment, and an animation may be mid-way.
+                let height = if self.shows_open() {
                     now.height
+                } else {
+                    self.open.height
                 };
                 self.open = sanitize(Rect {
                     height: height.max(MIN_HEIGHT),
                     ..now
                 });
-                self.peek.exit_size_move(Instant::now());
-                self.arm_peek();
                 Handled::effect(0, Effect::Commit(self.open))
             }
             WM_WINDOWPOSCHANGED => {
@@ -1093,23 +1200,44 @@ impl State {
                 self.on_peek_timer();
                 Handled::with(0)
             }
+            WM_TIMER if wparam == RETRY_TIMER => {
+                unsafe { KillTimer(self.hwnd, RETRY_TIMER) };
+                self.retry_timer = false;
+                Handled::with(0) // `catch_up` follows
+            }
             WM_TIMER if wparam == TIP_TIMER => {
                 self.on_tip_timer();
                 Handled::with(0)
             }
             WM_NOOK_REDRAW => {
-                self.redraw_posted = false;
-                self.paint();
+                // Still busy (a modal loop of the host's): don't draw, and don't post again;
+                // the draw happens once the host is free (see `catch_up`).
+                if !self.host_busy() {
+                    self.paint();
+                }
                 Handled::with(0)
             }
-            WM_NOOK_FLUSH => {
-                self.flush_posted = false;
-                Some(Handled {
-                    result: Some(0),
-                    effects: self.pending.drain(..).collect(),
-                })
+            WM_NOOK_DPI => {
+                if let Some((dpi, suggested)) =
+                    DPI_LATER.with(|d| d.borrow_mut().remove(&(self.hwnd as isize)))
+                {
+                    self.dpi_changed(dpi, suggested);
+                }
+                Handled::with(0)
             }
+            // The waiting effects run in `catch_up` once the host is free; while it stays
+            // busy no further flush is posted.
+            WM_NOOK_FLUSH => Handled::with(0),
             _ => None,
+        }
+    }
+
+    /// The first step of a move or resize: acrylic makes a dragged window trail behind the
+    /// pointer, so plain blur until it's done.
+    fn started_moving(&mut self) {
+        if !self.moved {
+            self.moved = true;
+            desktop_layer::apply_glass(self.hwnd, self.view.dark(), GLASS_TINT, false);
         }
     }
 
@@ -1118,6 +1246,8 @@ impl State {
         self.keyboard = false;
         let hit = self.view.hit(x, y);
         self.pressed = Some(hit);
+        // The button-up comes here even if the pointer leaves the nook first.
+        unsafe { SetCapture(self.hwnd) };
         let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
         let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
         let mut effects = Vec::new();
@@ -1226,6 +1356,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // SAFETY: WM_WINDOWPOSCHANGING's lParam is a WINDOWPOS.
         desktop_layer::keep_at_bottom(unsafe { &mut *(lparam as *mut WINDOWPOS) });
     }
+    if msg == WM_NCDESTROY {
+        // Destroyed, by `Drop` or by anything else: the window is gone.
+        forget(hwnd);
+        DPI_LATER.with(|d| d.borrow_mut().remove(&(hwnd as isize)));
+    }
     if let Some(state) = lookup(hwnd) {
         if (msg == WM_MOVING || msg == WM_SIZING)
             && let Some(result) = snap(&state, msg, wparam, lparam)
@@ -1234,13 +1369,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         let handled = match state.try_borrow_mut() {
             Ok(mut s) => s.handle(msg, wparam, lparam),
-            Err(_) => None, // sent from inside a handler (UpdateLayeredWindow, say)
-        };
-        if let Some(h) = handled {
-            run_effects(&state, h.effects);
-            if let Some(result) = h.result {
-                return result;
+            // Sent from inside a handler (UpdateLayeredWindow, say).
+            Err(_) if msg == WM_DPICHANGED => {
+                // SAFETY: WM_DPICHANGED's lParam is the suggested RECT.
+                let suggested = unsafe { *(lparam as *const RECT) };
+                let dpi = (wparam & 0xFFFF) as u32;
+                DPI_LATER.with(|d| d.borrow_mut().insert(hwnd as isize, (dpi, suggested)));
+                unsafe { PostMessageW(hwnd, WM_NOOK_DPI, 0, 0) };
+                return 0;
             }
+            Err(_) => None,
+        };
+        let result = handled.and_then(|h| {
+            run_effects(&state, h.effects);
+            h.result
+        });
+        catch_up(&state);
+        if let Some(result) = result {
+            return result;
         }
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1304,7 +1450,33 @@ fn snap(state: &Rc<RefCell<State>>, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         snapping::follow(from, dx, dy, Edges::NONE, &others, area)
     };
     *rect = to_px(snapped, scale);
+    if let Ok(mut s) = state.try_borrow_mut() {
+        s.started_moving();
+    }
     Some(1)
+}
+
+/// Once the host is free: runs effects that waited for it and draws the icons a busy draw
+/// left out.
+fn catch_up(state: &Rc<RefCell<State>>) {
+    let pending: Vec<Effect> = match state.try_borrow_mut() {
+        Ok(mut s) if !s.host_busy() => {
+            s.flush_posted = false;
+            s.pending.drain(..).collect()
+        }
+        Ok(mut s) => {
+            if (s.needs_redraw || !s.pending.is_empty()) && !s.retry_timer {
+                unsafe { SetTimer(s.hwnd, RETRY_TIMER, RETRY_MS, None) };
+                s.retry_timer = true;
+            }
+            return;
+        }
+        Err(_) => return,
+    };
+    run_effects(state, pending);
+    if let Ok(mut s) = state.try_borrow_mut() {
+        per_monitor_v2(|| s.catch_up());
+    }
 }
 
 /// Runs the effects of a message, with the state free. If the host is busy (a message sent
