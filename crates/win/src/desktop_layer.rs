@@ -115,7 +115,7 @@ pub fn pointer_over_desktop() -> bool {
     is_icon_list(unsafe { WindowFromPoint(p) })
 }
 
-fn class_of(hwnd: HWND) -> String {
+pub(crate) fn class_of(hwnd: HWND) -> String {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])

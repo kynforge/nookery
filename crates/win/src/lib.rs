@@ -14,6 +14,7 @@ pub mod instance;
 pub mod measure;
 pub mod nook_window;
 pub mod path;
+pub mod quick_hide;
 pub mod render;
 pub mod shell_host;
 pub mod watcher;

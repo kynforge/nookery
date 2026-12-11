@@ -8,8 +8,9 @@
 
 use nookery_core::journal::HiddenJournal;
 use nookery_core::json_file;
-use nookery_core::model::{Layout, Nook, NookKind, Placement, Rect, SortOrder};
+use nookery_core::model::{Category, Layout, Nook, NookKind, Placement, Rect, Settings, SortOrder};
 use nookery_core::paths::PathKey;
+use nookery_win::engine::SORT_DELAY;
 use nookery_win::hider;
 use std::fs;
 use std::path::PathBuf;
@@ -1512,5 +1513,127 @@ fn a_drop_holding_a_path_outside_the_sandbox_is_refused_and_nothing_moves() {
     assert!(!helper_logs(&sb).contains("transfer started"));
     let mut all = files.clone();
     all.push(loose);
+    release_all(&sb, &mut app, &all);
+}
+
+// ---- quick-hide and settings (Task 8) ----------------------------------------------------------
+
+const TEST_DOUBLE_CLICK: u32 = WM_APP + 41;
+const TEST_SETTING: u32 = WM_APP + 42;
+
+/// `state` bit 4: quick-hide's watcher runs.
+const WATCHING: isize = 16;
+const SETTING_QUICK_HIDE: usize = 0;
+const SETTING_KEEP_TIDY: usize = 1;
+
+/// Turns a setting on or off, as Settings will.
+fn set(hwnd: HWND, setting: usize, on: bool) {
+    assert_eq!(
+        ask_with(hwnd, TEST_SETTING, setting << 1 | usize::from(on)),
+        0
+    );
+}
+
+fn saved_settings(sb: &TempDir) -> Option<Settings> {
+    json_file::load(
+        &data(sb, "settings.json"),
+        || panic!("no settings"),
+        &|_| {},
+    )
+    .ok()
+}
+
+#[test]
+fn turning_quick_hide_off_stops_its_watcher_and_saves_and_on_starts_it_again() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = App::start(&sb);
+    let hwnd = app_window(&app);
+    assert_eq!(state(hwnd) & WATCHING, WATCHING, "on by default");
+
+    set(hwnd, SETTING_QUICK_HIDE, false);
+
+    assert_eq!(state(hwnd) & WATCHING, 0, "stopped");
+    assert!(saved_settings(&sb).is_some_and(|s| !s.quick_hide && s.keep_tidy));
+
+    set(hwnd, SETTING_QUICK_HIDE, true);
+
+    assert_eq!(state(hwnd) & WATCHING, WATCHING, "started again");
+    assert!(saved_settings(&sb).is_some_and(|s| s.quick_hide));
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn a_double_click_toggles_the_nooks_only_while_quick_hide_is_on() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = App::start(&sb);
+    let hwnd = app_window(&app);
+
+    ask(hwnd, TEST_DOUBLE_CLICK);
+
+    assert_eq!(state(hwnd) & 2, 2, "nooks hidden");
+    let log = log_text(&sb);
+    assert!(
+        log.contains("Nooks hidden (sandbox: the desktop's icons are left alone)."),
+        "{log}"
+    );
+    assert!(!log.contains("desktop icons hidden"));
+
+    ask(hwnd, TEST_DOUBLE_CLICK);
+    assert_eq!(state(hwnd) & 2, 0, "shown again");
+
+    set(hwnd, SETTING_QUICK_HIDE, false);
+    ask(hwnd, TEST_DOUBLE_CLICK);
+    assert_eq!(state(hwnd) & 2, 0, "quick-hide off: nothing happens");
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn keep_tidy_sorts_a_new_desktop_file_only_while_it_is_on() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    // The group nook collects documents.
+    let mut l = layout(&sb).unwrap();
+    l.nooks[0].collects = Some(Category::Documents);
+    json_file::save(&data(&sb, "layout.json"), &l).unwrap();
+    let mut app = App::start(&sb);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+
+    set(hwnd, SETTING_KEEP_TIDY, false);
+    let untidy = file(&sb, "user", "left alone.txt");
+    std::thread::sleep(SORT_DELAY + Duration::from_secs(3));
+
+    assert!(
+        !items_of(&sb, 0)
+            .iter()
+            .any(|p| same_items(std::slice::from_ref(p), std::slice::from_ref(&untidy)))
+    );
+    assert!(!hider::is_hidden(&untidy));
+    assert!(saved_settings(&sb).is_some_and(|s| !s.keep_tidy));
+
+    set(hwnd, SETTING_KEEP_TIDY, true);
+    let tidy = file(&sb, "user", "sorted.txt");
+
+    assert!(
+        eventually(SORT_DELAY + Duration::from_secs(5), || items_of(&sb, 0)
+            .iter()
+            .any(|p| same_items(
+                std::slice::from_ref(p),
+                std::slice::from_ref(&tidy)
+            ))),
+        "sorted into the nook"
+    );
+    assert!(eventually(Duration::from_secs(2), || hider::is_hidden(
+        &tidy
+    )));
+    let mut all = files.clone();
+    all.extend([untidy, tidy]);
     release_all(&sb, &mut app, &all);
 }

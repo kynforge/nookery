@@ -24,9 +24,13 @@
 //! (`notice_answered`). Deleting items (`recycle`) shows Nookery's own first, sends them to
 //! the Recycle Bin in the shell helper, and hides again whatever the user kept.
 //!
-//! Still to come with later tasks: drag and drop, rename, folder views, quick-hide,
-//! Tidy, Welcome, Settings and Start with Windows. Each slots in as a command or a host call
-//! here.
+//! Quick-hide (a double-click on an empty spot of the desktop hides or shows the nooks, and
+//! outside a sandbox the desktop's icons) is watched for on a thread of its own
+//! ([`QuickHide`]), which runs only while the setting is on. Settings apply at once
+//! (`update_settings`).
+//!
+//! Still to come with later tasks: folder views, Tidy, Welcome, Settings and Start with
+//! Windows. Each slots in as a command or a host call here.
 
 use crate::menus::{self, ItemCommand, NookCommand, TrayCommand};
 use crate::tray::{self, Tray};
@@ -48,6 +52,7 @@ use nookery_win::engine::{DesktopEngine, EngineDeps, EngineEvent};
 use nookery_win::hider;
 use nookery_win::instance::Instance;
 use nookery_win::nook_window::{self, NookHost, NookWindow};
+use nookery_win::quick_hide::QuickHide;
 use nookery_win::render::IconPixels;
 use nookery_win::shell_host::{IconCache, MenuOutcome, Reply, ShellHost, Ticket, Verb};
 use nookery_win::watcher::{DesktopChange, DesktopWatcher};
@@ -81,6 +86,8 @@ const WM_ICONS: u32 = WM_APP + 2;
 const WM_TRAY: u32 = WM_APP + 3;
 /// The shell helper has open or shell answers (menus, verbs).
 const WM_SHELL: u32 = WM_APP + 4;
+/// Posted by quick-hide's thread: a double-click on an empty spot of the desktop.
+const WM_QUICK_HIDE: u32 = WM_APP + 5;
 
 /// `ERROR_CANCELLED`: the user said no (at the admin prompt, say). Not a failure.
 const CANCELLED: u32 = 1223;
@@ -135,7 +142,7 @@ mod test_messages {
     /// Rolls the first nook up or down.
     pub const ROLL: u32 = WM_APP + 22;
     /// Returns the app's state: bit 0 the tick timer runs, bit 1 nooks are hidden, bit 2 a
-    /// menu is open, bit 3 a nook shows a notice; -1 busy.
+    /// menu is open, bit 3 a nook shows a notice, bit 4 quick-hide's watcher runs; -1 busy.
     pub const STATE: u32 = WM_APP + 23;
     /// Measurement builds: `WM_TIMER` messages since the start.
     pub const TIMERS: u32 = WM_APP + 24;
@@ -180,7 +187,13 @@ mod test_messages {
     /// layout (bits 0-7), Ctrl (bit 8), Nookery's own format (bit 9), and the drop index
     /// plus one (bits 16 and up; 0 for none).
     pub const DROP: u32 = WM_APP + 40;
-    pub const LAST: u32 = DROP;
+    /// Development builds: a double-click on an empty spot of the desktop, as quick-hide's
+    /// watcher reports one.
+    pub const DOUBLE_CLICK: u32 = WM_APP + 41;
+    /// Development builds: turns a setting on (bit 0 of wParam set) or off, as Settings will.
+    /// The rest of wParam says which: 0 quick-hide, 1 Keep tidy.
+    pub const SETTING: u32 = WM_APP + 42;
+    pub const LAST: u32 = SETTING;
 
     /// The labels `RENAME_ITEM` and `RENAME_NOOK` give: a good one, a bad one, one a test
     /// makes sure is taken, and a title with spaces around it.
@@ -242,6 +255,7 @@ struct Inbox {
     resumed: Cell<bool>,
     explorer: Cell<bool>,
     end_session: Cell<bool>,
+    double_click: Cell<bool>,
 }
 
 /// The layout waiting for the save timer, and where it goes: reachable without borrowing the
@@ -508,6 +522,12 @@ pub struct App {
     /// The layout the engine last asked to save, until the save timer writes it.
     pending_save: Rc<RefCell<Option<Layout>>>,
     layout_path: PathBuf,
+    settings: Settings,
+    settings_path: PathBuf,
+    /// Keep tidy, as the engine reads it (afresh each time, so a change applies at once).
+    keep_tidy: Rc<Cell<bool>>,
+    /// Quick-hide's watcher: runs while the setting is on.
+    quick_hide: Option<QuickHide>,
     windows: HashMap<String, Shown>,
     desktop_watcher: Option<DesktopWatcher>,
     changes: mpsc::Receiver<DesktopChange>,
@@ -563,7 +583,7 @@ impl App {
         let exe = std::env::current_exe()?;
         let events: Rc<RefCell<Vec<EngineEvent>>> = Rc::default();
         let pending_save: Rc<RefCell<Option<Layout>>> = Rc::default();
-        let keep_tidy = settings.keep_tidy;
+        let keep_tidy = Rc::new(Cell::new(settings.keep_tidy));
         let timer_window = hwnd as usize;
         let deps = EngineDeps {
             // Read afresh (the Desktop folder can move), keeping the last ones if that fails.
@@ -600,7 +620,10 @@ impl App {
                     outcome == Outcome::Done
                 }
             }),
-            keep_tidy: Box::new(move || keep_tidy),
+            keep_tidy: Box::new({
+                let keep_tidy = keep_tidy.clone();
+                move || keep_tidy.get()
+            }),
             clock: Box::new(Instant::now),
             log: Box::new(log::report),
             on_event: Box::new({
@@ -633,6 +656,10 @@ impl App {
                 events,
                 pending_save,
                 layout_path,
+                settings,
+                settings_path,
+                keep_tidy,
+                quick_hide: None,
                 windows: HashMap::new(),
                 desktop_watcher: None,
                 changes,
@@ -671,6 +698,7 @@ impl App {
         self.after_engine();
         self.save_now();
         self.sync_windows();
+        self.apply_quick_hide();
     }
 
     // ---- the engine ---------------------------------------------------------------------------
@@ -782,6 +810,9 @@ impl App {
         if inbox(|i| &i.settings) {
             self.on_settings_changed();
         }
+        if inbox(|i| &i.double_click) {
+            self.on_double_click();
+        }
         while let Ok(change) = self.changes.try_recv() {
             self.engine.on_desktop_change(change);
             self.after_engine();
@@ -842,6 +873,63 @@ impl App {
         self.tray.add();
         // The new desktop always shows its icons, so show the nooks too.
         if self.hidden {
+            self.toggle_hidden();
+        }
+    }
+
+    // ---- settings and quick-hide -----------------------------------------------------------------
+
+    /// `UpdateSettings`: changes the settings, saves them, and applies them at once.
+    // Called by the test messages now, and by Settings with the UI plan.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) {
+        f(&mut self.settings);
+        if let Err(e) = json_file::save(&self.settings_path, &self.settings) {
+            log::report(
+                "Couldn't save the settings.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+        }
+        self.keep_tidy.set(self.settings.keep_tidy);
+        self.apply_quick_hide();
+    }
+
+    /// `StartClickWatcher` and `StopClickWatcher`: quick-hide's watcher runs while the
+    /// setting is on (and never once the app has closed).
+    fn apply_quick_hide(&mut self) {
+        let wanted = self.settings.quick_hide && !self.closed;
+        if !wanted {
+            if self.quick_hide.take().is_some() {
+                log::line("Quick-hide off: stopped watching the desktop for double-clicks.");
+            }
+            return;
+        }
+        if self.quick_hide.is_some() {
+            return;
+        }
+        let wake = self.hwnd as usize;
+        match QuickHide::start(
+            // SAFETY: posting to a window that has gone fails harmlessly.
+            move || unsafe {
+                PostMessageW(wake as HWND, WM_QUICK_HIDE, 0, 0);
+            },
+            log::report,
+        ) {
+            Ok(watcher) => {
+                self.quick_hide = Some(watcher);
+                log::line("Quick-hide on: watching the desktop for double-clicks.");
+            }
+            Err(e) => log::report(
+                "Couldn't start quick-hide.",
+                e.raw_os_error().map(|c| c as u32),
+            ),
+        }
+    }
+
+    /// A double-click on an empty spot of the desktop hides or shows the nooks, only while
+    /// quick-hide is on.
+    fn on_double_click(&mut self) {
+        if self.settings.quick_hide && !self.closed {
             self.toggle_hidden();
         }
     }
@@ -1656,6 +1744,8 @@ impl App {
         }
         self.ticking = false;
         self.save_now();
+        // Its hooks come out before anything else is undone.
+        self.quick_hide = None;
         self.desktop_watcher = None;
         self.folder_watchers.clear();
         if self.hidden && !self.sandbox {
@@ -1976,6 +2066,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             flag(|i| &i.shell);
             pump(hwnd);
         }
+        WM_QUICK_HIDE => {
+            flag(|i| &i.double_click);
+            pump(hwnd);
+        }
         WM_TIMER => {
             #[cfg(feature = "measure")]
             nookery_win::measure::timer_fired();
@@ -2248,6 +2342,21 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             0
         }
         #[cfg(debug_assertions)]
+        test_messages::DOUBLE_CLICK => {
+            a.on_double_click();
+            0
+        }
+        #[cfg(debug_assertions)]
+        test_messages::SETTING => {
+            let on = wparam & 1 == 1;
+            match wparam >> 1 {
+                0 => a.update_settings(|s| s.quick_hide = on),
+                1 => a.update_settings(|s| s.keep_tidy = on),
+                _ => return -2,
+            }
+            0
+        }
+        #[cfg(debug_assertions)]
         test_messages::DELETE_NOOK => {
             if let Some(id) = first {
                 a.run_nook_command(&id, NookCommand::DeleteNook);
@@ -2309,6 +2418,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
                 | (LRESULT::from(a.hidden) << 1)
                 | (LRESULT::from(a.any_menu_open()) << 2)
                 | (LRESULT::from(!a.asking.is_empty()) << 3)
+                | (LRESULT::from(a.quick_hide.is_some()) << 4)
         }
     }
 }
