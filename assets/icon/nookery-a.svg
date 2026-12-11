@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- A, "The nook": a glass nook with a neon edge, a warm title and four icon blanks. -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#13244d"/>
+      <stop offset="1" stop-color="#060b1a"/>
+    </linearGradient>
+    <linearGradient id="neon" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="warm" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f97316"/>
+      <stop offset="1" stop-color="#ef4444"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8fdcff" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#3b82f6" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#plate)"/>
+  <rect x="9" y="9" width="238" height="238" rx="51" fill="none" stroke="#22d3ee" stroke-opacity="0.35" stroke-width="2"/>
+  <g stroke="#22d3ee" stroke-opacity="0.07" stroke-width="2">
+    <path d="M8 72H248M8 128H248M8 184H248M72 8V248M128 8V248M184 8V248"/>
+  </g>
+  <rect x="44" y="52" width="168" height="152" rx="24" fill="url(#glass)"/>
+  <rect x="44" y="52" width="168" height="152" rx="24" fill="none" stroke="url(#neon)" stroke-opacity="0.10" stroke-width="30"/>
+  <rect x="44" y="52" width="168" height="152" rx="24" fill="none" stroke="url(#neon)" stroke-opacity="0.18" stroke-width="18"/>
+  <rect x="44" y="52" width="168" height="152" rx="24" fill="none" stroke="url(#neon)" stroke-width="6"/>
+  <rect x="44" y="52" width="168" height="152" rx="24" fill="none" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.5"/>
+  <path d="M68 52H188A24 24 0 0 1 212 76V92H44V76A24 24 0 0 1 68 52Z" fill="url(#shine)"/>
+  <rect x="64" y="68" width="60" height="9" rx="4.5" fill="url(#warm)"/>
+  <g fill="#e6f6ff">
+    <rect x="82" y="104" width="38" height="38" rx="10"/>
+    <rect x="136" y="104" width="38" height="38" rx="10"/>
+    <rect x="82" y="152" width="38" height="38" rx="10"/>
+    <rect x="136" y="152" width="38" height="38" rx="10"/>
+  </g>
+</svg>

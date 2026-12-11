@@ -2049,3 +2049,96 @@ fn undo_after_release_everything_is_refused() {
     assert!(files.iter().all(|f| !hider::is_hidden(f)));
     release_all(&sb, &mut app, &files);
 }
+
+// ---- the tray icon -----------------------------------------------------------------------------
+
+/// `TEST_TRAY_ICON` (see `test_messages::TRAY_ICON`): a fingerprint of the tray's glyph after
+/// showing the dark taskbar's (1) or the light one's (2); 0 changes nothing.
+const TEST_TRAY_ICON: u32 = WM_APP + 60;
+
+fn tray_glyph(hwnd: HWND, which: usize) -> isize {
+    let mut print = -1;
+    // Again until the app isn't busy (it answers -1 then).
+    eventually(Duration::from_secs(5), || {
+        // SAFETY: the app's window.
+        print = unsafe { SendMessageW(hwnd, TEST_TRAY_ICON, which, 0) };
+        print != -1
+    });
+    assert!(print > 1, "the tray has an icon it can read ({print})");
+    print
+}
+
+/// Windows' default application icon, small (the tray's size) or large (`LoadIconW`'s, the
+/// tray's fallback), fingerprinted as `tray.rs`'s `icon_fingerprint` does: FNV-1a over the
+/// colour bitmap's width, height and bits.
+fn default_icon_print(small: bool) -> isize {
+    use windows_sys::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetBitmapBits, GetObjectW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetIconInfo, GetSystemMetrics, ICONINFO, IDI_APPLICATION, IMAGE_ICON, LR_SHARED,
+        LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    };
+    let (cx, cy) = if small {
+        (SM_CXSMICON, SM_CYSMICON)
+    } else {
+        (SM_CXICON, SM_CYICON)
+    };
+    // At the small icon size, as `LoadIconMetric(LIM_SMALL)` (which needs Common Controls 6,
+    // so not here, in a test binary without the app's manifest).
+    // SAFETY: a system icon id, shared (not to be destroyed).
+    let icon = unsafe {
+        LoadImageW(
+            std::ptr::null_mut(),
+            IDI_APPLICATION,
+            IMAGE_ICON,
+            GetSystemMetrics(cx),
+            GetSystemMetrics(cy),
+            LR_SHARED,
+        )
+    };
+    assert!(!icon.is_null());
+    let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+    assert_ne!(unsafe { GetIconInfo(icon, &mut info) }, 0);
+    let mut bitmap: BITMAP = unsafe { std::mem::zeroed() };
+    let mut bits;
+    // SAFETY: the icon's own bitmaps, read into a buffer of their size.
+    unsafe {
+        GetObjectW(
+            info.hbmColor,
+            size_of::<BITMAP>() as i32,
+            (&mut bitmap as *mut BITMAP).cast(),
+        );
+        bits = vec![0u8; (bitmap.bmWidthBytes * bitmap.bmHeight) as usize];
+        GetBitmapBits(info.hbmColor, bits.len() as i32, bits.as_mut_ptr().cast());
+        DeleteObject(info.hbmColor);
+        DeleteObject(info.hbmMask);
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let size = [bitmap.bmWidth.to_le_bytes(), bitmap.bmHeight.to_le_bytes()].concat();
+    for b in size.iter().chain(&bits) {
+        hash = (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    ((hash >> 2) as isize).max(2)
+}
+
+#[test]
+fn the_tray_shows_nookerys_glyph_for_the_taskbars_theme() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = App::start(&sb);
+    let hwnd = app_window(&app);
+
+    let dark = tray_glyph(hwnd, 1);
+    let light = tray_glyph(hwnd, 2);
+    // Not Windows' default application icon (what it showed before), in either theme.
+    for system in [default_icon_print(true), default_icon_print(false)] {
+        assert_ne!(dark, system);
+        assert_ne!(light, system);
+    }
+    // The light taskbar's glyph isn't the dark one's, and swaps back.
+    assert_ne!(dark, light);
+    assert_eq!(tray_glyph(hwnd, 0), light);
+    assert_eq!(tray_glyph(hwnd, 1), dark);
+
+    release_all(&sb, &mut app, &files);
+}

@@ -20,7 +20,7 @@ fn main() {
     for input in [
         "nookery.rc",
         "../../assets/versioninfo.rc",
-        "../../assets/icon/nookery.ico",
+        "../../assets/icon",
     ] {
         println!("cargo:rerun-if-changed={input}");
     }

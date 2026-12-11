@@ -31,7 +31,7 @@ fn main() {
     for input in [
         "nookery-ui.rc",
         "../../assets/versioninfo.rc",
-        "../../assets/icon/nookery.ico",
+        "../../assets/icon",
     ] {
         println!("cargo:rerun-if-changed={input}");
     }

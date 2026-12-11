@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" shape-rendering="crispEdges">
+  <!-- A's tray glyph at 16 px, pixel-fitted: every stroke and blank on whole pixels. -->
+  <path d="M2 2H14V3H2ZM2 13H14V14H2ZM1 3H2V13H1ZM14 3H15V13H14ZM2 5H14V6H2Z" fill="#FFFFFF"/>
+  <g fill="#FFFFFF">
+    <rect x="4" y="7" width="3" height="2"/>
+    <rect x="9" y="7" width="3" height="2"/>
+    <rect x="4" y="10" width="3" height="2"/>
+    <rect x="9" y="10" width="3" height="2"/>
+  </g>
+</svg>

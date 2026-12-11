@@ -1,0 +1,27 @@
+[package]
+name = "nookery-icons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Never shipped: renders assets/icon's SVGs to .ico files and a contact sheet."
+
+[[bin]]
+name = "icons"
+path = "src/main.rs"
+
+[dependencies]
+# Already in the tree through Slint; text and system fonts for the contact sheet's labels.
+resvg = { version = "=0.49.0", default-features = false, features = [
+    "text",
+    "system-fonts",
+    "raster-images",
+] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+# Catches usvg's warnings in the tests.
+log = "0.4.35"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.101", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

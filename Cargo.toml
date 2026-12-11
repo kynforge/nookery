@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/win", "crates/ipc", "apps/nookery", "apps/nookery-ui"]
+members = [
+    "crates/core",
+    "crates/win",
+    "crates/ipc",
+    "apps/nookery",
+    "apps/nookery-ui",
+    "tools/icons",
+]
 exclude = ["spike"]
 
 [workspace.package]

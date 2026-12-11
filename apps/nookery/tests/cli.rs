@@ -463,7 +463,8 @@ fn the_built_exe_says_it_is_nookery_and_its_version() {
             "© 2026 Matt Kynaston. MIT licence.",
         ]
     );
-    assert_eq!(icon_count(exe), 1);
+    // The app icon, then the tray's two glyphs.
+    assert_eq!(icon_count(exe), 3);
 }
 
 const MARKER: &str = "Zqxv7";

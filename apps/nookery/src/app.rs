@@ -252,7 +252,11 @@ mod test_messages {
     /// What runs: bit 0 guard mode, bit 1 a tray icon, bit 2 an engine, bit 3 a nook window
     /// (`guard.rs` answers 1).
     pub const WHAT_RUNS: u32 = WM_APP + 49;
-    pub const LAST: u32 = WHAT_RUNS;
+    /// Development builds: a fingerprint of the tray's glyph (`tray::icon_fingerprint`), after
+    /// showing the dark taskbar's (wParam 1) or the light one's (wParam 2); wParam 0 changes
+    /// nothing.
+    pub const TRAY_ICON: u32 = WM_APP + 60;
+    pub const LAST: u32 = TRAY_ICON;
 
     /// The commands `COMMAND` runs, by wParam.
     #[cfg(any(debug_assertions, feature = "measure"))]
@@ -1315,6 +1319,7 @@ impl App {
     }
 
     fn on_settings_changed(&mut self) {
+        self.tray.theme_changed();
         let dark = read_is_dark();
         if dark != self.dark {
             self.dark = dark;
@@ -3469,6 +3474,15 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         test_messages::UI_PID => a.ui.pid().map_or(0, |p| p as LRESULT),
         #[cfg(debug_assertions)]
         test_messages::WHAT_RUNS => what_runs(),
+        #[cfg(debug_assertions)]
+        test_messages::TRAY_ICON => {
+            match wparam {
+                1 => a.tray.set_taskbar_light(false),
+                2 => a.tray.set_taskbar_light(true),
+                _ => {}
+            }
+            a.tray.icon_fingerprint()
+        }
         #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::TRAY_TIDY => {
             a.run_tray_command(TrayCommand::Tidy);

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" shape-rendering="crispEdges">
+  <!-- B's tray glyph at 16 px, pixel-fitted. -->
+  <path d="M5 1H15V2H5ZM14 2H15V11H14ZM12 10H14V11H12ZM5 2H6V4H5Z" fill="#FFFFFF"/>
+  <path d="M1 5H12V6H1ZM1 14H12V15H1ZM1 6H2V14H1ZM11 6H12V14H11ZM2 8H11V9H2Z" fill="#FFFFFF"/>
+  <g fill="#FFFFFF">
+    <rect x="3" y="10" width="2" height="3"/>
+    <rect x="8" y="10" width="2" height="3"/>
+  </g>
+</svg>
