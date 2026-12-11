@@ -43,16 +43,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::{Instant, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindowVisible,
-    KillTimer, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-    WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EndMenu, GetCursorPos, GetWindowRect,
+    IsWindowVisible, KillTimer, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetTimer, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -81,6 +82,24 @@ const RETRY_MS: u32 = 100;
 
 /// 0.1.4's `FindFree` spacing.
 const SPACING: f64 = 16.0;
+
+/// An icon asked for and not answered this long is asked for again (the helper may have been
+/// restarted meanwhile).
+const ASK_AGAIN: Duration = Duration::from_secs(30);
+
+/// Development builds, sandbox only: messages tests send to the app's hidden window.
+#[cfg(debug_assertions)]
+mod test_messages {
+    use super::WM_APP;
+    /// Opens the first nook's menu, as a right-click on its title does.
+    pub const MENU: u32 = WM_APP + 20;
+    /// "Hide nooks" / "Show nooks", as the tray does.
+    pub const TOGGLE_HIDDEN: u32 = WM_APP + 21;
+    /// Rolls the first nook up or down.
+    pub const ROLL: u32 = WM_APP + 22;
+    /// Returns the app's state: bit 0 the tick timer runs, bit 1 nooks are hidden; -1 busy.
+    pub const STATE: u32 = WM_APP + 23;
+}
 
 // ---- requests from other threads -------------------------------------------------------------
 
@@ -129,9 +148,80 @@ struct Inbox {
     end_session: Cell<bool>,
 }
 
+/// The layout waiting for the save timer, and where it goes: reachable without borrowing the
+/// app, so signing out and the panic hook can write it.
+struct Saver {
+    path: PathBuf,
+    pending: Rc<RefCell<Option<Layout>>>,
+}
+
 thread_local! {
     static APP: RefCell<Option<Rc<RefCell<App>>>> = const { RefCell::new(None) };
     static INBOX: Inbox = Inbox::default();
+    static SAVER: RefCell<Option<Saver>> = const { RefCell::new(None) };
+}
+
+/// This run's requests, for the console's Ctrl+C handler and for closing while busy.
+static SIGNALS: OnceLock<Arc<Signals>> = OnceLock::new();
+/// Set while this run has hidden Explorer's icon list (never in a sandbox), so a panic shows
+/// it again.
+static ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Writes the layout waiting for the save timer, if any, without borrowing the app.
+fn flush_pending_save() {
+    let _ = SAVER.try_with(|saver| {
+        if let Ok(saver) = saver.try_borrow()
+            && let Some(saver) = saver.as_ref()
+            && let Ok(mut pending) = saver.pending.try_borrow_mut()
+            && let Some(layout) = pending.take()
+        {
+            save_layout_to(&saver.path, &layout);
+        }
+    });
+}
+
+/// Whether a close (asked for, or Windows signing out) is waiting.
+fn closing_requested() -> bool {
+    SIGNALS.get().is_some_and(|s| s.exit.load(Ordering::SeqCst))
+        || INBOX.with(|i| i.end_session.get())
+}
+
+/// A panic logs where it happened (never its message, which could hold a path), shows the
+/// desktop's icons if this run hid them, and writes a waiting layout.
+fn install_panic_hook(sandbox: bool) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let at = info.location().map_or_else(
+            || "an unknown place".to_owned(),
+            |l| format!("{}:{}", l.file(), l.line()),
+        );
+        log::line(&format!("Nookery panicked at {at}."));
+        if !sandbox && ICONS_HIDDEN.swap(false, Ordering::SeqCst) {
+            desktop_layer::set_icons_visible(true);
+        }
+        flush_pending_save();
+        previous(info);
+    }));
+}
+
+/// Development builds run with a console: Ctrl+C (or closing it) closes the app cleanly.
+#[cfg(debug_assertions)]
+fn install_console_handler() {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+    };
+    unsafe extern "system" fn on_ctrl(event: u32) -> windows_sys::core::BOOL {
+        if let Some(signals) = SIGNALS.get() {
+            signals.request_exit();
+        }
+        if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
+            // Closing the console ends the process when this returns: give the app a moment
+            // to close (the process ends sooner if it does).
+            std::thread::sleep(Duration::from_secs(4));
+        }
+        1
+    }
+    unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
 }
 
 // ---- the start ---------------------------------------------------------------------------------
@@ -148,6 +238,10 @@ pub fn run(instance: Instance, signals: Arc<Signals>) -> i32 {
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     ));
+    install_panic_hook(sandbox);
+    let _ = SIGNALS.set(signals.clone());
+    #[cfg(debug_assertions)]
+    install_console_handler();
 
     let hwnd = match create_hidden_window() {
         Ok(hwnd) => hwnd,
@@ -160,8 +254,19 @@ pub fn run(instance: Instance, signals: Arc<Signals>) -> i32 {
         }
     };
     signals.hwnd.store(hwnd as usize, Ordering::SeqCst);
+    let asked_to_close = || {
+        let asked = signals.exit.load(Ordering::SeqCst);
+        if asked {
+            log::line("Asked to close while starting, so nothing was changed.");
+        }
+        asked
+    };
+    if asked_to_close() {
+        unsafe { DestroyWindow(hwnd) };
+        return 0;
+    }
 
-    let app = match App::new(hwnd, signals, sandbox) {
+    let app = match App::new(hwnd, signals.clone(), sandbox) {
         Ok(app) => app,
         Err(e) => {
             log::report(
@@ -172,6 +277,19 @@ pub fn run(instance: Instance, signals: Arc<Signals>) -> i32 {
             return 1;
         }
     };
+    // Before anything is hidden: a close asked for at launch changes nothing.
+    if asked_to_close() {
+        drop(app);
+        unsafe { DestroyWindow(hwnd) };
+        return 0;
+    }
+    SAVER.with(|s| {
+        let a = app.borrow();
+        *s.borrow_mut() = Some(Saver {
+            path: a.layout_path.clone(),
+            pending: a.pending_save.clone(),
+        });
+    });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     app.borrow_mut().start();
     // A request that came in before the window existed.
@@ -186,6 +304,7 @@ pub fn run(instance: Instance, signals: Arc<Signals>) -> i32 {
         }
         drop(app);
     }
+    SAVER.with(|s| s.borrow_mut().take());
     unsafe { DestroyWindow(hwnd) };
     drop(instance);
     code
@@ -238,8 +357,8 @@ struct IconState {
     cache: IconCache,
     /// Each shown item's last change, by folded path: the cache's stamp.
     stamps: HashMap<String, u64>,
-    /// Asked for and not answered yet: (folded path, px) and the stamp asked with.
-    asked: HashMap<(String, u32), u64>,
+    /// Asked for and not answered yet: (folded path, px), the stamp asked with, and when.
+    asked: HashMap<(String, u32), (u64, Instant)>,
     /// Answered with no icon: not asked again until the windows are next brought up to date.
     tried: HashSet<(String, u32, u64)>,
 }
@@ -270,6 +389,8 @@ pub struct App {
     hidden: bool,
     /// Put every window where the layout says on the next sync (monitors changed).
     force_place: bool,
+    /// The housekeeping timer runs.
+    ticking: bool,
     closed: bool,
 }
 
@@ -381,6 +502,7 @@ impl App {
                 hide_extensions: read_hide_extensions(),
                 hidden: false,
                 force_place: false,
+                ticking: false,
                 closed: false,
             })
         }))
@@ -394,10 +516,12 @@ impl App {
         if !self.sandbox && !icons_visible() {
             desktop_layer::set_icons_visible(true);
         }
+        // Watching first, so nothing changing during the start is missed: changes wait in
+        // the channel until the app next drains it.
+        self.watch_desktop();
         self.engine.start();
         self.after_engine();
         self.save_now();
-        self.watch_desktop();
         self.sync_windows();
     }
 
@@ -415,9 +539,12 @@ impl App {
                 match e {
                     EngineEvent::Changed => changed = true,
                     EngineEvent::FoldersChanged => self.watch_desktop(),
-                    EngineEvent::WorkQueued => unsafe {
-                        SetTimer(self.hwnd, TICK_TIMER, TICK_MS, None);
-                    },
+                    EngineEvent::WorkQueued => {
+                        if !self.ticking {
+                            self.ticking = true;
+                            unsafe { SetTimer(self.hwnd, TICK_TIMER, TICK_MS, None) };
+                        }
+                    }
                 }
             }
             if changed {
@@ -538,6 +665,7 @@ impl App {
                 self.after_engine();
                 // Only runs while something is waiting.
                 if !self.engine.has_pending_work() {
+                    self.ticking = false;
                     unsafe { KillTimer(self.hwnd, TICK_TIMER) };
                 }
             }
@@ -596,8 +724,10 @@ impl App {
         // again below.
         self.windows.retain(|_, shown| shown.window.is_alive());
 
+        let mut shown_paths: HashSet<String> = HashSet::new();
         for nook in &nooks {
             let (items, changed_icons) = self.items_for(nook, &still);
+            shown_paths.extend(items.iter().map(|i| fold(&i.info.path)));
             let rect = placements::restore(&nook.placement, &displays);
             match self.windows.get_mut(&nook.id) {
                 None => {
@@ -642,6 +772,11 @@ impl App {
 
         self.windows
             .retain(|id, _| nooks.iter().any(|n| &n.id == id));
+        // Stamps only for what's shown, so the map doesn't grow with every item ever seen.
+        self.icons
+            .borrow_mut()
+            .stamps
+            .retain(|path, _| shown_paths.contains(path));
         self.sync_folder_watchers(&nooks);
     }
 
@@ -741,6 +876,7 @@ impl App {
                 let stamp = icons
                     .asked
                     .remove(&key)
+                    .map(|(stamp, _)| stamp)
                     .or_else(|| icons.stamps.get(&key.0).copied())
                     .unwrap_or(0);
                 match reply.icon {
@@ -829,6 +965,7 @@ impl App {
             });
         } else {
             desktop_layer::set_icons_visible(!self.hidden);
+            ICONS_HIDDEN.store(self.hidden, Ordering::SeqCst);
             log::line(if self.hidden {
                 "Nooks and desktop icons hidden."
             } else {
@@ -887,11 +1024,13 @@ impl App {
         for timer in [SAVE_TIMER, TICK_TIMER, REFRESH_TIMER, RETRY_TIMER] {
             unsafe { KillTimer(self.hwnd, timer) };
         }
+        self.ticking = false;
         self.save_now();
         self.desktop_watcher = None;
         self.folder_watchers.clear();
         if self.hidden && !self.sandbox {
             desktop_layer::set_icons_visible(true); // never leave the desktop's icons hidden
+            ICONS_HIDDEN.store(false, Ordering::SeqCst);
         }
         self.windows.clear();
         self.tray.remove();
@@ -921,7 +1060,7 @@ impl NookHost for App {
         let scale = displays::system_scale();
         self.windows
             .iter()
-            .filter(|(other, _)| other.as_str() != id)
+            .filter(|(other, shown)| other.as_str() != id && shown.window.is_alive())
             .map(|(_, shown)| shown.window.hwnd())
             .filter(|&hwnd| unsafe { IsWindowVisible(hwnd) } != 0)
             .map(|hwnd| {
@@ -992,10 +1131,12 @@ impl NookHost for App {
             return Some(icon);
         }
         let asking = (key, px);
-        if !icons.asked.contains_key(&asking)
-            && !icons.tried.contains(&(asking.0.clone(), asking.1, stamp))
-        {
-            icons.asked.insert(asking, stamp);
+        let waiting = icons
+            .asked
+            .get(&asking)
+            .is_some_and(|(_, at)| at.elapsed() < ASK_AGAIN);
+        if !waiting && !icons.tried.contains(&(asking.0.clone(), asking.1, stamp)) {
+            icons.asked.insert(asking, (stamp, Instant::now()));
             self.shell.request_icon(path, px);
         }
         None
@@ -1020,9 +1161,13 @@ fn pump(hwnd: HWND) {
     };
     match app.try_borrow_mut() {
         Ok(mut a) => a.drain(),
-        Err(_) => unsafe {
-            SetTimer(hwnd, RETRY_TIMER, RETRY_MS, None);
-        },
+        Err(_) => {
+            // Busy, most likely in a menu's loop: close the menu so the close can go ahead.
+            if closing_requested() {
+                unsafe { EndMenu() };
+            }
+            unsafe { SetTimer(hwnd, RETRY_TIMER, RETRY_MS, None) };
+        }
     }
 }
 
@@ -1101,12 +1246,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             return 1;
         }
-        WM_QUERYENDSESSION => return 1,
+        WM_QUERYENDSESSION => {
+            // Windows may end the process soon after: save now, whatever the app is doing.
+            flush_pending_save();
+            return 1;
+        }
         WM_ENDSESSION => {
             if wparam != 0 {
+                flush_pending_save();
                 flag(|i| &i.end_session);
+                unsafe { EndMenu() };
                 pump(hwnd);
             }
+        }
+        #[cfg(debug_assertions)]
+        m if (test_messages::MENU..=test_messages::STATE).contains(&m) => {
+            return on_test_message(m);
         }
         m if m == taskbar_created() => {
             flag(|i| &i.explorer);
@@ -1115,6 +1270,58 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     0
+}
+
+/// Development builds, sandbox only: what tests ask of the running app.
+#[cfg(debug_assertions)]
+fn on_test_message(msg: u32) -> LRESULT {
+    let Some(app) = app() else {
+        return -1;
+    };
+    let Ok(mut a) = app.try_borrow_mut() else {
+        return -1;
+    };
+    if !a.sandbox || a.closed {
+        return -1;
+    }
+    let first = a.engine.layout().nooks.first().map(|n| n.id.clone());
+    match msg {
+        test_messages::MENU => {
+            if let Some(id) = first {
+                let at = a
+                    .windows
+                    .get(&id)
+                    .map(|s| {
+                        let mut r = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        unsafe { GetWindowRect(s.window.hwnd(), &mut r) };
+                        POINT {
+                            x: r.left + 20,
+                            y: r.top + 10,
+                        }
+                    })
+                    .unwrap_or(POINT { x: 0, y: 0 });
+                // The same path a right-click on the title takes, with the app busy.
+                a.nook_menu(&id, at);
+            }
+            0
+        }
+        test_messages::TOGGLE_HIDDEN => {
+            a.toggle_hidden();
+            0
+        }
+        test_messages::ROLL => {
+            if let Some(id) = first {
+                a.toggle_rolled_up(&id);
+            }
+            0
+        }
+        _ => LRESULT::from(a.ticking) | (LRESULT::from(a.hidden) << 1),
+    }
 }
 
 // ---- helpers -----------------------------------------------------------------------------------

@@ -22,8 +22,12 @@ use nookery_win::instance;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// How long a running copy has to close. While uninstalling, it comes out of the deadline.
-const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// How long a running copy has to close: long enough for it to finish what it's doing (an
+/// admin prompt it's waiting on, say). While uninstalling, it comes out of the hook's 25 s,
+/// leaving the rest for the release's own admin prompt.
+const CLOSE_WAIT: Duration = Duration::from_secs(15);
+/// The close request is made again this often while waiting.
+const CLOSE_RETRY: Duration = Duration::from_secs(1);
 
 /// 0 when everything is showing, otherwise 1. With a deadline, an admin prompt still
 /// unanswered then is given up on.
@@ -42,7 +46,7 @@ pub fn run(deadline: Option<Duration>) -> i32 {
     // journal, which is safe whether or not 0.1.4 is installed.
     //
     // Held to the end, so no copy starts while items are being shown.
-    let _lock = match instance::close_running(&places::instance_name(), CLOSE_WAIT) {
+    let _lock = match close_running() {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             log::line("Nookery is still running and didn't close, so nothing was changed.");
@@ -83,6 +87,19 @@ pub fn run(deadline: Option<Duration>) -> i32 {
         }
     };
     if done { 0 } else { 1 }
+}
+
+/// Asks a running copy to close, again every second, until it has or `CLOSE_WAIT` is up.
+fn close_running() -> std::io::Result<Option<instance::InstanceGuard>> {
+    let until = Instant::now() + CLOSE_WAIT;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match instance::close_running(&places::instance_name(), left.min(CLOSE_RETRY))? {
+            Some(lock) => return Ok(Some(lock)),
+            None if left > CLOSE_RETRY => continue,
+            None => return Ok(None),
+        }
+    }
 }
 
 enum Released {

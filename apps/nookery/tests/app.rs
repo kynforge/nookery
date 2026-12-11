@@ -18,8 +18,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowThreadProcessId,
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, SendMessageW, WM_APP,
+    WM_ENDSESSION, WM_QUERYENDSESSION,
 };
 use windows_sys::core::BOOL;
 
@@ -186,11 +188,12 @@ fn journaled(sb: &TempDir, paths: &[String]) -> bool {
     })
 }
 
-/// The top-level windows of class `Nookery.Nook` that process `pid` owns.
-fn nook_windows(pid: u32) -> usize {
-    struct Search {
+/// The top-level windows of `class` that process `pid` owns.
+fn windows_of(pid: u32, class: &str) -> Vec<HWND> {
+    struct Search<'a> {
         pid: u32,
-        found: usize,
+        class: &'a str,
+        found: Vec<HWND>,
     }
     unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the `&mut Search` passed below, alive for the enumeration.
@@ -200,15 +203,64 @@ fn nook_windows(pid: u32) -> usize {
         if pid == search.pid {
             let mut buf = [0u16; 64];
             let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-            if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == NOOK_CLASS {
-                search.found += 1;
+            if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == search.class {
+                search.found.push(hwnd);
             }
         }
         1
     }
-    let mut search = Search { pid, found: 0 };
+    let mut search = Search {
+        pid,
+        class,
+        found: Vec::new(),
+    };
     unsafe { EnumWindows(Some(each), &mut search as *mut Search as LPARAM) };
     search.found
+}
+
+fn nook_windows(pid: u32) -> usize {
+    windows_of(pid, NOOK_CLASS).len()
+}
+
+/// The app's hidden window, once it has one.
+fn app_window(app: &App) -> HWND {
+    let mut found = std::ptr::null_mut();
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            found = windows_of(app.pid(), "Nookery.App")
+                .first()
+                .copied()
+                .unwrap_or(std::ptr::null_mut());
+            !found.is_null() && nook_windows(app.pid()) == 2
+        }),
+        "the app's window"
+    );
+    found
+}
+
+// The app's test messages (see `test_messages` in app.rs).
+const TEST_MENU: u32 = WM_APP + 20;
+const TEST_TOGGLE_HIDDEN: u32 = WM_APP + 21;
+const TEST_ROLL: u32 = WM_APP + 22;
+const TEST_STATE: u32 = WM_APP + 23;
+
+/// Sends a test message, again until the app isn't busy (it answers -1 then).
+fn ask(hwnd: HWND, msg: u32) -> isize {
+    let mut answer = -1;
+    eventually(Duration::from_secs(5), || {
+        answer = unsafe { SendMessageW(hwnd, msg, 0, 0) };
+        answer != -1
+    });
+    assert_ne!(answer, -1, "the app stayed busy");
+    answer
+}
+
+fn state(hwnd: HWND) -> isize {
+    ask(hwnd, TEST_STATE)
+}
+
+fn log_text(sb: &TempDir) -> String {
+    fs::read_to_string(sb.path().join("data").join("logs").join("nookery.log")).unwrap_or_default()
 }
 
 /// Ends the app the way an uninstall would, and checks it put everything back.
@@ -321,4 +373,127 @@ fn a_start_while_old_nooks_is_installed_hides_nothing_and_exits_2() {
     assert!(files.iter().all(|f| !hider::is_hidden(f)));
     assert!(!data(&sb, "hidden.json").exists());
     assert_eq!(fs::read(data(&sb, "layout.json")).unwrap(), layout_before);
+}
+
+#[test]
+fn release_all_closes_the_app_while_a_nook_menu_is_open() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = App::start(&sb);
+    let hwnd = app_window(&app);
+    state(hwnd); // started and free
+    unsafe { PostMessageW(hwnd, TEST_MENU, 0, 0) };
+    // The menu is open (its loop has the app busy).
+    assert!(
+        eventually(Duration::from_secs(5), || unsafe {
+            SendMessageW(hwnd, TEST_STATE, 0, 0)
+        } == -1),
+        "the menu opened"
+    );
+
+    let began = Instant::now();
+    release_all(&sb, &mut app, &files);
+    assert!(began.elapsed() < Duration::from_secs(10), "closed promptly");
+}
+
+#[test]
+fn signing_out_saves_a_waiting_layout_at_once_and_closes() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = App::start(&sb);
+    let hwnd = app_window(&app);
+    let rolled = |sb: &TempDir| {
+        let layout: Layout =
+            json_file::load(&data(sb, "layout.json"), || panic!("no layout"), &|_| {}).unwrap();
+        layout.nooks[0].rolled_up
+    };
+    assert!(!rolled(&sb));
+
+    // A change whose save waits 400 ms, then Windows asks to end the session.
+    ask(hwnd, TEST_ROLL);
+    assert_eq!(unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0) }, 1);
+    assert!(rolled(&sb), "saved when Windows asked");
+
+    unsafe { SendMessageW(hwnd, WM_ENDSESSION, 1, 0) };
+    assert!(
+        app.exited_within(Duration::from_secs(10)).is_some(),
+        "closed"
+    );
+    assert!(log_text(&sb).contains("Windows is signing out"));
+    // Items stay hidden in their nooks, as 0.1.4.
+    assert!(files.iter().all(|f| hider::is_hidden(f)));
+    assert_eq!(run(&sb, &["--release-all"]).code(), Some(0));
+}
+
+#[test]
+fn a_close_asked_for_at_launch_hides_nothing() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    // The exit request is waiting before the app starts, as from a release-all that began
+    // first. The event is held open so its signal isn't lost.
+    let name = format!(
+        r"Local\{}.Exit",
+        nookery_win::instance::sandbox_name(sb.path())
+    );
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
+    assert!(!event.is_null());
+    unsafe { SetEvent(event) };
+
+    let mut app = App::start(&sb);
+    let status = app.exited_within(Duration::from_secs(10));
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(event) };
+
+    assert_eq!(status.and_then(|s| s.code()), Some(0));
+    assert!(files.iter().all(|f| !hider::is_hidden(f)));
+    assert!(!data(&sb, "hidden.json").exists());
+}
+
+#[test]
+fn hide_nooks_in_a_sandbox_leaves_the_desktops_icons_alone() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = App::start(&sb);
+    let hwnd = app_window(&app);
+
+    ask(hwnd, TEST_TOGGLE_HIDDEN);
+
+    assert_eq!(state(hwnd) & 2, 2, "nooks hidden");
+    let log = log_text(&sb);
+    assert!(
+        log.contains("Nooks hidden (sandbox: the desktop's icons are left alone)."),
+        "{log}"
+    );
+    assert!(!log.contains("desktop icons hidden"));
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn the_tick_timer_runs_only_while_the_engine_has_work() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = App::start(&sb);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+    assert_eq!(state(hwnd) & 1, 0, "idle: no tick");
+
+    // A hidden item vanishing is looked for a moment later.
+    fs::remove_file(&files[0]).unwrap();
+
+    assert!(
+        eventually(Duration::from_secs(5), || state(hwnd) & 1 == 1),
+        "ticking while it waits"
+    );
+    assert!(
+        eventually(Duration::from_secs(10), || state(hwnd) & 1 == 0),
+        "stopped once done"
+    );
+    release_all(&sb, &mut app, &files[1..]);
 }
