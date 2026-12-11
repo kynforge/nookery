@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! `nookery.exe`. For now only its command-line modes: the windows plan adds the normal
-//! start.
+//! `nookery.exe`. Its command-line modes, and the start of a normal run: the lock and the
+//! guards. The nooks themselves come later in the windows plan (`app::run`).
 
 mod log;
 mod places;
@@ -48,9 +48,70 @@ fn main() -> ExitCode {
 
     let code = match args.first().map(String::as_str) {
         Some("--release-all") => release_all::run(None),
-        _ => 0,
+        _ => normal_start(),
     };
     exit_code(code)
+}
+
+/// The normal start: one copy at a time, and nothing at all while Nooks 0.1.4 is installed.
+/// For now it stops there and exits; the app itself comes later in the windows plan.
+fn normal_start() -> i32 {
+    // A development build never runs on the real desktop: it needs a sandbox. Checked before
+    // anything else, so it doesn't even write a log line in the real data folder.
+    if cfg!(debug_assertions) && !places::is_sandbox() {
+        eprintln!("A development build of Nookery needs NOOKERY_SANDBOX.");
+        return 1;
+    }
+    let lock = nookery_win::instance::Instance::acquire(&places::instance_name(), || {}, || {});
+    // Another copy is running and has been asked to show itself.
+    if let Ok(None) = lock {
+        return 0;
+    }
+    // Checked before the engine reads or writes anything, and before any log line.
+    if places::old_nooks_installed() {
+        tell_old_nooks_is_installed();
+        return 2;
+    }
+    let _instance = match lock {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return 0,
+        Err(e) => {
+            log::report(
+                "Couldn't take the single-instance lock.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+            return 1;
+        }
+    };
+    0
+}
+
+/// Says why Nookery won't start. Release builds only: a development build is run by tests.
+fn tell_old_nooks_is_installed() {
+    if cfg!(debug_assertions) {
+        eprintln!("Nooks 0.1.4 is installed: Nookery starts nothing.");
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let text = wide(
+        "Nooks 0.1.4 is still installed, and it looks after your desktop until it's          uninstalled. Nookery hasn't changed anything.
+
+Uninstall Nooks, then start          Nookery again.",
+    );
+    let caption = wide("Nookery");
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        )
+    };
 }
 
 fn exit_code(code: i32) -> ExitCode {

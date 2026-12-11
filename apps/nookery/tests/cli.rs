@@ -9,9 +9,12 @@ use nookery_core::json_file;
 use nookery_core::model::{Layout, Nook, Placement, Rect};
 use nookery_win::elevated;
 use nookery_win::hider;
+use nookery_win::instance::{self, Instance};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::mpsc;
+use std::time::Duration;
 use tempfile::TempDir;
 
 const HIDDEN: u32 = 0x2;
@@ -31,6 +34,7 @@ fn nookery(sb: &TempDir, args: &[&str]) -> ExitStatus {
     Command::new(env!("CARGO_BIN_EXE_nookery"))
         .args(args)
         .env("NOOKERY_SANDBOX", sb.path())
+        .env_remove("NOOKERY_OLD_NOOKS_ROOT")
         .status()
         .expect("run nookery.exe")
 }
@@ -185,4 +189,145 @@ fn release_all_reports_failure_when_the_journal_was_unreadable() {
 
     assert_eq!(nookery(&sb, &["--release-all"]).code(), Some(1));
     assert!(data(&sb, "hidden.json.bad").exists());
+}
+
+/// The running copy, played by the test: it holds the sandbox's lock until `on_exit` (when
+/// `closes`) or until the test ends.
+struct Running {
+    slot: std::sync::Arc<std::sync::Mutex<Option<Instance>>>,
+    shown: mpsc::Receiver<()>,
+    exited: mpsc::Receiver<()>,
+}
+
+fn running_copy(sb: &TempDir, closes: bool) -> Running {
+    let slot: std::sync::Arc<std::sync::Mutex<Option<Instance>>> = Default::default();
+    let in_exit = slot.clone();
+    let (shown_tx, shown) = mpsc::channel();
+    let (exited_tx, exited) = mpsc::channel();
+    let held = Instance::acquire(
+        &instance::sandbox_name(sb.path()),
+        move || {
+            let _ = shown_tx.send(());
+        },
+        move || {
+            let _ = exited_tx.send(());
+            if closes {
+                in_exit.lock().unwrap().take();
+            }
+        },
+    )
+    .unwrap()
+    .expect("the test's copy gets the lock");
+    *slot.lock().unwrap() = Some(held);
+    Running {
+        slot,
+        shown,
+        exited,
+    }
+}
+
+const WAIT: Duration = Duration::from_secs(10);
+
+#[test]
+fn release_all_closes_a_running_copy_first() {
+    let sb = sandbox();
+    let a = file(&sb, "user", "a.txt");
+    set_hidden(&a);
+    json_file::save(
+        &data(&sb, "layout.json"),
+        &Layout {
+            nooks: vec![nook("n", &[&a])],
+            ..Layout::default()
+        },
+    )
+    .unwrap();
+    json_file::save(
+        &data(&sb, "hidden.json"),
+        &HiddenJournal::empty().with(&a, "n", None),
+    )
+    .unwrap();
+    let running = running_copy(&sb, true);
+
+    assert_eq!(nookery(&sb, &["--release-all"]).code(), Some(0));
+
+    running.exited.recv_timeout(WAIT).expect("asked to exit");
+    assert!(running.slot.lock().unwrap().is_none());
+    assert!(!hider::is_hidden(&a));
+    assert!(load_layout(&sb).nooks.is_empty());
+}
+
+#[test]
+fn release_all_changes_nothing_when_a_running_copy_wont_close() {
+    let sb = sandbox();
+    let a = file(&sb, "user", "a.txt");
+    set_hidden(&a);
+    json_file::save(
+        &data(&sb, "layout.json"),
+        &Layout {
+            nooks: vec![nook("n", &[&a])],
+            ..Layout::default()
+        },
+    )
+    .unwrap();
+    json_file::save(
+        &data(&sb, "hidden.json"),
+        &HiddenJournal::empty().with(&a, "n", None),
+    )
+    .unwrap();
+    let running = running_copy(&sb, false);
+
+    assert_eq!(nookery(&sb, &["--release-all"]).code(), Some(1));
+
+    running.exited.recv_timeout(WAIT).expect("asked to exit");
+    assert!(hider::is_hidden(&a));
+    assert_eq!(load_layout(&sb).nooks.len(), 1);
+    assert_eq!(load_journal(&sb).entries.len(), 1);
+}
+
+#[test]
+fn a_second_start_asks_the_running_copy_to_show_itself_and_exits() {
+    let sb = sandbox();
+    let running = running_copy(&sb, true);
+
+    assert_eq!(nookery(&sb, &[]).code(), Some(0));
+
+    running.shown.recv_timeout(WAIT).expect("asked to show");
+    assert!(running.slot.lock().unwrap().is_some());
+}
+
+#[test]
+fn a_debug_start_without_a_sandbox_exits_before_touching_the_data_folder() {
+    let local = tempfile::Builder::new()
+        .prefix("nookery-local-")
+        .tempdir()
+        .unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_nookery"))
+        .env_remove("NOOKERY_SANDBOX")
+        .env("LOCALAPPDATA", local.path())
+        .env("NOOKERY_OLD_NOOKS_ROOT", local.path())
+        .status()
+        .unwrap();
+
+    assert_ne!(status.code(), Some(0));
+    assert_eq!(fs::read_dir(local.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_start_while_old_nooks_is_installed_starts_nothing_and_exits_2() {
+    let sb = sandbox();
+    let old = tempfile::Builder::new()
+        .prefix("nookery-old-")
+        .tempdir()
+        .unwrap();
+    fs::create_dir(old.path().join("Clearpane.Nooks")).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_nookery"))
+        .env("NOOKERY_SANDBOX", sb.path())
+        .env("NOOKERY_OLD_NOOKS_ROOT", old.path())
+        .status()
+        .unwrap();
+
+    assert_eq!(status.code(), Some(2));
+    assert!(!sb.path().join("data").exists());
 }

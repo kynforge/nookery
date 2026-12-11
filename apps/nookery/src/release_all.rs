@@ -6,8 +6,11 @@
 //! declined (or, while uninstalling, not answered in time) they stay in their nook, recorded,
 //! rather than hidden with nothing to show them.
 //!
-//! Still to come with the ship plan: closing a running copy of Nookery first, and switching
-//! off Start with Windows after a complete release.
+//! A running copy of Nookery is closed first, and the lock held to the end, so no engine
+//! runs beside the release.
+//!
+//! Still to come with the ship plan: switching off Start with Windows after a complete
+//! release.
 
 use crate::{log, places};
 use nookery_core::journal::HiddenJournal;
@@ -15,8 +18,12 @@ use nookery_core::json_file;
 use nookery_core::model::Layout;
 use nookery_win::elevated::{self, Outcome};
 use nookery_win::engine::{DesktopEngine, EngineDeps};
+use nookery_win::instance;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+/// How long a running copy has to close. While uninstalling, it comes out of the deadline.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// 0 when everything is showing, otherwise 1. With a deadline, an admin prompt still
 /// unanswered then is given up on.
@@ -30,6 +37,22 @@ pub fn run(deadline: Option<Duration>) -> i32 {
     } else {
         "Putting everything back on the desktop (--release-all)."
     });
+
+    // Held to the end, so no copy starts while items are being shown.
+    let _lock = match instance::close_running(&places::instance_name(), CLOSE_WAIT) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            log::line("Nookery is still running and didn't close, so nothing was changed.");
+            return 1;
+        }
+        Err(e) => {
+            log::report(
+                "Couldn't check for a running Nookery, so nothing was changed.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+            return 1;
+        }
+    };
 
     let done = match release(deadline) {
         Ok(Released::Everything) => {

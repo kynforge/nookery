@@ -63,3 +63,46 @@ fn sandboxed(root: PathBuf) -> io::Result<DesktopFolders> {
         text(root.join("shared"))?,
     ))
 }
+
+/// The single-instance name: `Nookery`, or in a sandbox one of its own
+/// (`Nookery.Sandbox.<hash of the sandbox folder>`), so a sandbox run never meets the real
+/// Nookery or another sandbox.
+pub fn instance_name() -> String {
+    match sandbox() {
+        Some(root) => nookery_win::instance::sandbox_name(&root),
+        None => "Nookery".to_owned(),
+    }
+}
+
+/// 0.1.4's install folder, under `%LOCALAPPDATA%`.
+const OLD_NOOKS_FOLDER: &str = "Clearpane.Nooks";
+
+/// Whether Nooks 0.1.4 is installed: `%LOCALAPPDATA%\Clearpane.Nooks` exists. Only looks; it
+/// never reads or writes inside. A development build looks under `NOOKERY_OLD_NOOKS_ROOT`
+/// instead of `%LOCALAPPDATA%`, for tests, and sees nothing without it.
+pub fn old_nooks_installed() -> bool {
+    let root = if cfg!(debug_assertions) {
+        std::env::var_os("NOOKERY_OLD_NOOKS_ROOT")
+    } else {
+        std::env::var_os("LOCALAPPDATA")
+    };
+    root.filter(|r| !r.is_empty())
+        .is_some_and(|r| old_nooks_under(std::path::Path::new(&r)))
+}
+
+fn old_nooks_under(root: &std::path::Path) -> bool {
+    root.join(OLD_NOOKS_FOLDER).is_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_nooks_installed_sees_a_fake_root() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!old_nooks_under(root.path()));
+        std::fs::create_dir(root.path().join("Clearpane.Nooks")).unwrap();
+        assert!(old_nooks_under(root.path()));
+    }
+}

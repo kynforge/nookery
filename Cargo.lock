@@ -524,6 +524,7 @@ dependencies = [
  "nookery-win",
  "tempfile",
  "velopack",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

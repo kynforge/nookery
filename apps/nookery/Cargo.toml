@@ -12,6 +12,7 @@ path = "src/main.rs"
 nookery-core = { path = "../../crates/core" }
 nookery-win = { path = "../../crates/win" }
 velopack = "=1.2.158"
+windows-sys = { version = "0.101", features = ["Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
