@@ -8,6 +8,13 @@ license.workspace = true
 name = "nookery"
 path = "src/main.rs"
 
+[features]
+# A release build for sandbox measurements only (Task 8 of the windows plan), never shipped:
+# it keeps the development build's sandbox rules (NOOKERY_SANDBOX required and honoured,
+# NOOKERY_OLD_NOOKS_ROOT for the 0.1.4 guard, NOOKERY_THEME, NOOKERY_TOPMOST) and the test
+# messages, and adds counters for timers and frame times.
+measure = ["nookery-win/measure"]
+
 [dependencies]
 nookery-core = { path = "../../crates/core" }
 nookery-win = { path = "../../crates/win" }

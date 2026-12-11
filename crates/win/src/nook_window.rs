@@ -122,9 +122,11 @@ thread_local! {
     static DPI_LATER: RefCell<HashMap<isize, (u32, RECT)>> = RefCell::new(HashMap::new());
 }
 
-/// Development only: `NOOKERY_TOPMOST=1` floats nooks above windows (0.1.4's `NOOKS_TOPMOST`).
+/// Development only (and sandbox measurement builds): `NOOKERY_TOPMOST=1` floats nooks above
+/// windows (0.1.4's `NOOKS_TOPMOST`).
 fn floating() -> bool {
-    cfg!(debug_assertions) && std::env::var("NOOKERY_TOPMOST").is_ok_and(|v| v == "1")
+    cfg!(any(debug_assertions, feature = "measure"))
+        && std::env::var("NOOKERY_TOPMOST").is_ok_and(|v| v == "1")
 }
 
 fn renderer() -> io::Result<Rc<Renderer>> {
@@ -171,6 +173,8 @@ pub fn animating() -> bool {
 /// each [`wait_for_frame`]; an app with its own loop does the same while [`animating`].
 pub fn tick_animations() {
     let now = Instant::now();
+    #[cfg(feature = "measure")]
+    crate::measure::frame_ticked(now);
     let list: Vec<Rc<RefCell<State>>> =
         ANIMATING.with(|a| a.borrow().iter().filter_map(Weak::upgrade).collect());
     per_monitor_v2(|| {
@@ -186,6 +190,8 @@ pub fn tick_animations() {
                 .is_some_and(|s| s.try_borrow().map_or(true, |s| s.anim.is_some()))
         })
     });
+    #[cfg(feature = "measure")]
+    crate::measure::frame_done(now, !animating());
 }
 
 /// What the window looks like inside, for tests.
@@ -886,7 +892,11 @@ impl State {
         } else {
             self.height = roll_height(elapsed, from, to);
         }
+        #[cfg(feature = "measure")]
+        let started = Instant::now();
         self.paint();
+        #[cfg(feature = "measure")]
+        crate::measure::painted(started.elapsed());
     }
 
     // ---- timers --------------------------------------------------------------------------------
@@ -1352,6 +1362,10 @@ fn lookup(hwnd: HWND) -> Option<Rc<RefCell<State>>> {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    #[cfg(feature = "measure")]
+    if msg == WM_TIMER {
+        crate::measure::timer_fired();
+    }
     if msg == WM_WINDOWPOSCHANGING && !floating() {
         // SAFETY: WM_WINDOWPOSCHANGING's lParam is a WINDOWPOS.
         desktop_layer::keep_at_bottom(unsafe { &mut *(lparam as *mut WINDOWPOS) });

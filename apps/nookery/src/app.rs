@@ -87,8 +87,10 @@ const SPACING: f64 = 16.0;
 /// restarted meanwhile).
 const ASK_AGAIN: Duration = Duration::from_secs(30);
 
-/// Development builds, sandbox only: messages tests send to the app's hidden window.
-#[cfg(debug_assertions)]
+/// Development (and measurement) builds, sandbox only: messages tests send to the app's
+/// hidden window.
+#[cfg(any(debug_assertions, feature = "measure"))]
+#[allow(dead_code)] // some are for one kind of build only
 mod test_messages {
     use super::WM_APP;
     /// Opens the first nook's menu, as a right-click on its title does.
@@ -99,7 +101,21 @@ mod test_messages {
     pub const ROLL: u32 = WM_APP + 22;
     /// Returns the app's state: bit 0 the tick timer runs, bit 1 nooks are hidden; -1 busy.
     pub const STATE: u32 = WM_APP + 23;
+    /// Measurement builds: `WM_TIMER` messages since the start.
+    pub const TIMERS: u32 = WM_APP + 24;
+    /// Measurement builds: logs the frame times recorded so far and forgets them; returns
+    /// how many frame intervals there were.
+    pub const FRAMES: u32 = WM_APP + 25;
+    /// Measurement builds: every nook's icon size (wParam 0 small, 1 medium, 2 large).
+    pub const ICON_SIZE: u32 = WM_APP + 26;
+    /// Measurement builds: the theme (wParam 0 light, 1 dark).
+    pub const THEME: u32 = WM_APP + 27;
+    pub const LAST: u32 = THEME;
 }
+
+/// Measurement builds: the theme set by `test_messages::THEME` (0 none, 1 light, 2 dark).
+#[cfg(feature = "measure")]
+static THEME_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 // ---- requests from other threads -------------------------------------------------------------
 
@@ -1212,6 +1228,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             pump(hwnd);
         }
         WM_TIMER => {
+            #[cfg(feature = "measure")]
+            nookery_win::measure::timer_fired();
             if wparam == RETRY_TIMER {
                 unsafe { KillTimer(hwnd, RETRY_TIMER) };
                 pump(hwnd);
@@ -1259,9 +1277,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 pump(hwnd);
             }
         }
-        #[cfg(debug_assertions)]
-        m if (test_messages::MENU..=test_messages::STATE).contains(&m) => {
-            return on_test_message(m);
+        #[cfg(any(debug_assertions, feature = "measure"))]
+        m if (test_messages::MENU..=test_messages::LAST).contains(&m) => {
+            return on_test_message(m, wparam);
         }
         m if m == taskbar_created() => {
             flag(|i| &i.explorer);
@@ -1272,9 +1290,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     0
 }
 
-/// Development builds, sandbox only: what tests ask of the running app.
-#[cfg(debug_assertions)]
-fn on_test_message(msg: u32) -> LRESULT {
+/// Development (and measurement) builds, sandbox only: what tests ask of the running app.
+#[cfg(any(debug_assertions, feature = "measure"))]
+fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
+    let _ = wparam;
     let Some(app) = app() else {
         return -1;
     };
@@ -1320,11 +1339,68 @@ fn on_test_message(msg: u32) -> LRESULT {
             }
             0
         }
+        #[cfg(feature = "measure")]
+        test_messages::TIMERS => nookery_win::measure::timers() as LRESULT,
+        #[cfg(feature = "measure")]
+        test_messages::FRAMES => {
+            let (intervals, paints) = nookery_win::measure::take_frames();
+            log::line(&format!(
+                "measure: frame interval ms {}; paint ms {}",
+                frame_stats(&intervals),
+                frame_stats(&paints)
+            ));
+            intervals.len() as LRESULT
+        }
+        #[cfg(feature = "measure")]
+        test_messages::ICON_SIZE => {
+            let size = match wparam {
+                0 => IconSize::Small,
+                1 => IconSize::Medium,
+                _ => IconSize::Large,
+            };
+            let ids: Vec<String> = a
+                .engine
+                .layout()
+                .nooks
+                .iter()
+                .map(|n| n.id.clone())
+                .collect();
+            for id in ids {
+                a.set(&id, |n| n.icon_size = size);
+            }
+            0
+        }
+        #[cfg(feature = "measure")]
+        test_messages::THEME => {
+            THEME_OVERRIDE.store(if wparam == 0 { 1 } else { 2 }, Ordering::SeqCst);
+            a.on_settings_changed();
+            0
+        }
         _ => LRESULT::from(a.ticking) | (LRESULT::from(a.hidden) << 1),
     }
 }
 
 // ---- helpers -----------------------------------------------------------------------------------
+
+/// Measurement builds: `n`, mean, p50, p95 and max of some times in ms.
+#[cfg(feature = "measure")]
+fn frame_stats(ms: &[f64]) -> String {
+    if ms.is_empty() {
+        return "n 0".to_owned();
+    }
+    let mut v = ms.to_vec();
+    v.sort_by(f64::total_cmp);
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    format!(
+        "n {} mean {:.2} p50 {:.2} p95 {:.2} max {:.2}",
+        v.len(),
+        mean,
+        at(0.5),
+        at(0.95),
+        v[v.len() - 1]
+    )
+}
 
 fn save_layout_to(path: &Path, layout: &Layout) {
     if let Err(e) = json_file::save(path, layout) {
@@ -1420,7 +1496,13 @@ fn icons_visible() -> bool {
 /// Apps use the dark theme. Development builds can preview the other with
 /// `NOOKERY_THEME=Light` or `Dark` (0.1.4's `NOOKS_THEME`).
 fn read_is_dark() -> bool {
-    if cfg!(debug_assertions) {
+    #[cfg(feature = "measure")]
+    match THEME_OVERRIDE.load(Ordering::SeqCst) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    if places::dev_rules() {
         match std::env::var("NOOKERY_THEME").as_deref() {
             Ok("Light") => return false,
             Ok("Dark") => return true,

@@ -7,6 +7,11 @@ license.workspace = true
 [lib]
 name = "nookery_win"
 
+[features]
+# Sandbox measurement builds only (Task 8 of the windows plan), never shipped: counts
+# WM_TIMER and logs animation frame times, and honours the development switches.
+measure = []
+
 [dependencies]
 nookery-core = { path = "../core" }
 windows-sys = { version = "0.101", features = [

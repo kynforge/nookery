@@ -78,7 +78,7 @@ fn main() -> ExitCode {
 fn normal_start() -> i32 {
     // A development build never runs on the real desktop: it needs a sandbox. Checked before
     // anything else, so it doesn't even write a log line in the real data folder.
-    if cfg!(debug_assertions) && !places::is_sandbox() {
+    if places::dev_rules() && !places::is_sandbox() {
         eprintln!("A development build of Nookery needs NOOKERY_SANDBOX.");
         return 1;
     }
@@ -114,7 +114,7 @@ fn normal_start() -> i32 {
 
 /// Says why Nookery won't start. Release builds only: a development build is run by tests.
 fn tell_old_nooks_is_installed() {
-    if cfg!(debug_assertions) {
+    if places::dev_rules() {
         eprintln!("Nooks 0.1.4 is installed: Nookery starts nothing.");
         return;
     }

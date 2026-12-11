@@ -9,6 +9,8 @@ pub mod engine;
 pub mod hider;
 pub mod identity;
 pub mod instance;
+#[cfg(feature = "measure")]
+pub mod measure;
 pub mod nook_window;
 pub mod path;
 pub mod render;

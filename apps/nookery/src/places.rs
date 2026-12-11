@@ -5,15 +5,22 @@ use nookery_win::desktop_folders::DesktopFolders;
 use std::io;
 use std::path::PathBuf;
 
-/// `NOOKERY_SANDBOX`, in development builds only: it names a throwaway desktop (its `user`
-/// and `shared` folders) and data folder (`data`). A release build never reads it.
+/// `NOOKERY_SANDBOX`, in development builds only (and measurement builds, see `dev_rules`):
+/// it names a throwaway desktop (its `user` and `shared` folders) and data folder (`data`). A
+/// shipped release build never reads it.
 fn sandbox() -> Option<PathBuf> {
-    if !cfg!(debug_assertions) {
+    if !dev_rules() {
         return None;
     }
     std::env::var_os("NOOKERY_SANDBOX")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+}
+
+/// Whether this build follows the development rules: a debug build, or a release build made
+/// with `--features measure` for sandbox measurements (never shipped).
+pub const fn dev_rules() -> bool {
+    cfg!(any(debug_assertions, feature = "measure"))
 }
 
 pub fn is_sandbox() -> bool {
@@ -81,7 +88,7 @@ const OLD_NOOKS_FOLDER: &str = "Clearpane.Nooks";
 /// never reads or writes inside. A development build looks under `NOOKERY_OLD_NOOKS_ROOT`
 /// instead of `%LOCALAPPDATA%`, for tests, and sees nothing without it.
 pub fn old_nooks_installed() -> bool {
-    let root = if cfg!(debug_assertions) {
+    let root = if dev_rules() {
         std::env::var_os("NOOKERY_OLD_NOOKS_ROOT")
     } else {
         std::env::var_os("LOCALAPPDATA")
