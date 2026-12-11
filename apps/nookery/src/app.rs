@@ -1448,6 +1448,9 @@ impl App {
             icon_size: Default::default(),
             sort: Default::default(),
             collects: None,
+            look: Default::default(),
+            gradient: None,
+            transparency: 0,
         };
         let id = nook.id.clone();
         self.change(|l| l.add(nook), false);
@@ -2044,6 +2047,9 @@ impl App {
             icon_size: Default::default(),
             sort: SortOrder::Name,
             collects: None,
+            look: Default::default(),
+            gradient: None,
+            transparency: 0,
         };
         self.change(|l| l.add(nook), false);
         log::line("A folder view was made.");
@@ -3192,6 +3198,9 @@ mod tests {
                     icon_size: Default::default(),
                     sort: Default::default(),
                     collects: None,
+                    look: Default::default(),
+                    gradient: None,
+                    transparency: 0,
                 })
                 .collect(),
             ..Layout::default()

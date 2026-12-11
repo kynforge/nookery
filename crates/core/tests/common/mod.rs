@@ -73,6 +73,9 @@ pub fn group(id: &str, items: &[&str]) -> nookery_core::model::Nook {
         icon_size: IconSize::Medium,
         sort: SortOrder::Manual,
         collects: None,
+        look: Default::default(),
+        gradient: None,
+        transparency: 0,
     }
 }
 

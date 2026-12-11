@@ -1,7 +1,8 @@
 //! The data Nookery keeps: nooks, where they sit, and settings. Field names follow 0.1.4's JSON.
 
+use serde::de::DeserializeOwned;
 use serde::ser::SerializeStruct;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A rectangle in device-independent pixels on the virtual screen.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -117,6 +118,120 @@ pub enum NookTint {
     Violet,
 }
 
+/// A nook's whole look: its corners, edge, title strip and highlights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Look {
+    /// 0.1.4's frosted panel.
+    #[default]
+    Fluent,
+    /// Clearer, lighter glass with a lit top edge.
+    Glass,
+    /// Dark and sharp, with a gradient edge that glows.
+    Neon,
+    /// Nothing but the glass and the icons.
+    Minimal,
+}
+
+impl Look {
+    pub const ALL: [Look; 4] = [Look::Fluent, Look::Glass, Look::Neon, Look::Minimal];
+}
+
+/// A gradient colour theme, kept apart from [`NookTint`] so 0.1.4 can still read the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Gradient {
+    Aurora,
+    Cyber,
+    Ember,
+    DeepSpace,
+    Matrix,
+}
+
+impl Gradient {
+    pub const ALL: [Gradient; 5] = [
+        Gradient::Aurora,
+        Gradient::Cyber,
+        Gradient::Ember,
+        Gradient::DeepSpace,
+        Gradient::Matrix,
+    ];
+}
+
+impl NookTint {
+    pub const ALL: [NookTint; 6] = [
+        NookTint::None,
+        NookTint::Blue,
+        NookTint::Green,
+        NookTint::Amber,
+        NookTint::Rose,
+        NookTint::Violet,
+    ];
+}
+
+/// The most see-through a nook can be, in percent.
+pub const TRANSPARENCY_MAX: u8 = 90;
+/// Transparency moves in steps of this many percent.
+pub const TRANSPARENCY_STEP: u8 = 5;
+
+/// Brings any number to a transparency this build draws: clamped to 0..=90 and rounded to
+/// the nearest step of 5 (halves round up).
+pub fn normalize_transparency(v: f64) -> u8 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    let step = f64::from(TRANSPARENCY_STEP);
+    let rounded = ((v / step).round() * step).min(f64::from(TRANSPARENCY_MAX));
+    rounded as u8
+}
+
+// ---- lenient reads: appearance must never make the layout unreadable ---------------------------
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// Anything at all, so an unexpected shape never fails the whole file.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Loose {
+    Text(String),
+    Whole(u64),
+    Signed(i64),
+    Real(f64),
+    #[allow(dead_code)]
+    Other(serde::de::IgnoredAny),
+}
+
+/// A known name gives its value; anything else gives the default.
+fn lenient_enum<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(lenient_option(d)?.unwrap_or_default())
+}
+
+/// A known name gives `Some`; anything else (null, an unknown name, a number) gives `None`.
+fn lenient_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Ok(match Loose::deserialize(d)? {
+        Loose::Text(s) => serde_json::from_value(serde_json::Value::String(s)).ok(),
+        _ => None,
+    })
+}
+
+/// A number is clamped and rounded to a step; anything else gives 0.
+fn lenient_transparency<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    Ok(match Loose::deserialize(d)? {
+        Loose::Whole(v) => normalize_transparency(v as f64),
+        Loose::Signed(v) => normalize_transparency(v as f64),
+        Loose::Real(v) => normalize_transparency(v),
+        _ => 0,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Category {
     Apps,
@@ -144,11 +259,31 @@ pub struct Nook {
     pub placement: Placement,
     #[serde(default)]
     pub rolled_up: bool,
-    // TODO(appearance): Matt's wish list (not built yet): a per-nook transparency slider, a
-    // few gradient colour themes, and a choice of whole nook "looks". They would sit beside
-    // `tint` here, and `render.rs` would draw them where it paints the body and title.
     #[serde(default)]
     pub tint: NookTint,
+    /// The nook's whole look. Fluent (0.1.4's) is the default and isn't written.
+    #[serde(
+        default,
+        deserialize_with = "lenient_enum",
+        skip_serializing_if = "is_default"
+    )]
+    pub look: Look,
+    /// A gradient colour theme. When set it overrides `tint` for the fills; `tint` keeps
+    /// only 0.1.4's values so 0.1.4 can still read the file.
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gradient: Option<Gradient>,
+    /// How see-through the body and title are, in percent: 0 to
+    /// [`TRANSPARENCY_MAX`], in steps of [`TRANSPARENCY_STEP`].
+    #[serde(
+        default,
+        deserialize_with = "lenient_transparency",
+        skip_serializing_if = "is_default"
+    )]
+    pub transparency: u8,
     #[serde(default)]
     pub icon_size: IconSize,
     #[serde(default)]
@@ -197,6 +332,13 @@ pub struct Settings {
     pub auto_start_decided: bool,
     #[serde(default = "yes")]
     pub check_for_updates: bool,
+    /// The look new nooks (Tidy's included) take. Not written while it is Fluent.
+    #[serde(
+        default,
+        deserialize_with = "lenient_enum",
+        skip_serializing_if = "is_default"
+    )]
+    pub default_look: Look,
 }
 
 fn yes() -> bool {
@@ -211,6 +353,7 @@ impl Default for Settings {
             has_welcomed: false,
             auto_start_decided: false,
             check_for_updates: true,
+            default_look: Look::Fluent,
         }
     }
 }

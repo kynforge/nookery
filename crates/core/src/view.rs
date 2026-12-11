@@ -1395,8 +1395,9 @@ pub mod tints {
     }
 
     /// The base blended with the wash, as C# did it: integer division for the alpha, and
-    /// colour channels truncated by the `(byte)` cast.
-    fn mix(tint: NookTint, dark: bool, base_alpha: u8, wash_alpha: u8) -> Argb {
+    /// colour channels truncated by the `(byte)` cast. `appearance` uses it with each look's
+    /// own base alpha.
+    pub(crate) fn mix(tint: NookTint, dark: bool, base_alpha: u8, wash_alpha: u8) -> Argb {
         let b = if dark {
             Argb {
                 a: 0xFF,

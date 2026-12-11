@@ -80,6 +80,9 @@ fn nook(id: &str, items: &[&str]) -> Nook {
         icon_size: Default::default(),
         sort: Default::default(),
         collects: None,
+        look: Default::default(),
+        gradient: None,
+        transparency: 0,
     }
 }
 

@@ -49,6 +49,9 @@ fn nook(kind: NookKind, tint: NookTint, n: usize) -> Nook {
         icon_size: IconSize::Medium,
         sort: SortOrder::Manual,
         collects: None,
+        look: Default::default(),
+        gradient: None,
+        transparency: 0,
     }
 }
 

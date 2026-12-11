@@ -4,7 +4,7 @@ use common::{at, at_on, second};
 use nookery_core::journal::HiddenJournal;
 use nookery_core::json_file;
 use nookery_core::model::{
-    Category, IconSize, Layout, Nook, NookKind, NookTint, Rect, Settings, SortOrder,
+    Category, Gradient, IconSize, Layout, Look, Nook, NookKind, NookTint, Rect, Settings, SortOrder,
 };
 use nookery_core::paths::PathKey;
 use std::fs;
@@ -34,6 +34,9 @@ fn nook(id: &str, title: &str) -> Nook {
         icon_size: IconSize::Medium,
         sort: SortOrder::Manual,
         collects: None,
+        look: Look::Fluent,
+        gradient: None,
+        transparency: 0,
     }
 }
 
@@ -391,4 +394,159 @@ fn an_unreadable_file_that_cannot_be_set_aside_is_an_error_and_stays() {
     assert!(log.borrow().is_empty());
     assert!(!path_for("layout.json.bad").exists());
     assert_eq!(fs::read(&path).unwrap(), b"{ not json");
+}
+
+// ---- appearance: it can never lose the layout ---------------------------------------------------
+
+fn fixture() -> &'static str {
+    concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/layout-0.1.4.json"
+    )
+}
+
+/// Line endings aside (git may check the fixture out with CRLF), the bytes are the same.
+fn normalized(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec())
+        .unwrap()
+        .replace("\r\n", "\n")
+        .trim_end()
+        .to_owned()
+}
+
+#[test]
+fn a_0_1_4_layout_saves_byte_for_byte_with_no_appearance_fields() {
+    let (_dir, path_for) = sandbox();
+    let layout = load_layout(std::path::Path::new(fixture()));
+    for n in &layout.nooks {
+        assert_eq!(
+            (n.look, n.gradient, n.transparency),
+            (Look::Fluent, None, 0)
+        );
+    }
+
+    json_file::save(&path_for("layout.json"), &layout).unwrap();
+
+    let saved = fs::read(path_for("layout.json")).unwrap();
+    assert_eq!(
+        normalized(&saved),
+        normalized(&fs::read(fixture()).unwrap())
+    );
+    let text = String::from_utf8(saved).unwrap();
+    for key in ["\"Look\"", "\"Gradient\"", "\"Transparency\""] {
+        assert!(!text.contains(key), "{key} was written for a default nook");
+    }
+}
+
+#[test]
+fn unknown_or_out_of_range_appearance_reads_as_the_default_and_keeps_the_layout() {
+    let (_dir, path_for) = sandbox();
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fixture()).unwrap()).unwrap();
+    let first = &mut doc["Nooks"][0];
+    first["Look"] = "Holo".into();
+    first["Gradient"] = "Rainbow".into();
+    first["Transparency"] = 250.into();
+    let second = &mut doc["Nooks"][1];
+    second["Look"] = 7.into();
+    second["Gradient"] = serde_json::json!({ "Stops": [] });
+    second["Transparency"] = "lots".into();
+    fs::write(path_for("layout.json"), doc.to_string()).unwrap();
+
+    let layout = load_layout(&path_for("layout.json"));
+
+    assert_eq!(layout.nooks.len(), 2);
+    let a = &layout.nooks[0];
+    assert_eq!(
+        (a.look, a.gradient, a.transparency),
+        (Look::Fluent, None, 90)
+    );
+    assert_eq!((a.tint, a.items.len()), (NookTint::Blue, 2));
+    assert_eq!(a.collects, Some(Category::Documents));
+    let b = &layout.nooks[1];
+    assert_eq!(
+        (b.look, b.gradient, b.transparency),
+        (Look::Fluent, None, 0)
+    );
+    assert_eq!(b.kind, NookKind::Folder);
+    assert!(!path_for("layout.json.bad").exists());
+}
+
+#[test]
+fn non_default_appearance_round_trips() {
+    let (_dir, path_for) = sandbox();
+    let mut nooks = vec![];
+    for (i, look) in Look::ALL.into_iter().enumerate() {
+        for (j, gradient) in Gradient::ALL
+            .into_iter()
+            .map(Some)
+            .chain([None])
+            .enumerate()
+        {
+            nooks.push(Nook {
+                look,
+                gradient,
+                transparency: (5 * (i + j) as u8).min(90),
+                tint: NookTint::Violet,
+                ..nook(&format!("{i}-{j}"), "T")
+            });
+        }
+    }
+    let layout = Layout {
+        nooks,
+        ..Layout::default()
+    };
+
+    json_file::save(&path_for("layout.json"), &layout).unwrap();
+
+    assert_eq!(load_layout(&path_for("layout.json")), layout);
+}
+
+#[test]
+fn appearance_writes_its_own_fields_and_tint_keeps_only_0_1_4_names() {
+    let n = Nook {
+        look: Look::Neon,
+        gradient: Some(Gradient::DeepSpace),
+        transparency: 40,
+        tint: NookTint::Amber,
+        ..nook("a", "T")
+    };
+
+    let v = serde_json::to_value(&n).unwrap();
+
+    assert_eq!(v["Look"], "Neon");
+    assert_eq!(v["Gradient"], "DeepSpace");
+    assert_eq!(v["Transparency"], 40);
+    assert_eq!(v["Tint"], "Amber");
+    for tint in NookTint::ALL {
+        let name = serde_json::to_value(tint).unwrap();
+        assert!(
+            ["None", "Blue", "Green", "Amber", "Rose", "Violet"].contains(&name.as_str().unwrap()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn settings_without_a_default_look_read_as_fluent_and_a_default_writes_none() {
+    let (_dir, path_for) = sandbox();
+    fs::write(path_for("settings.json"), r#"{ "QuickHide": false }"#).unwrap();
+    let s = json_file::load(&path_for("settings.json"), Settings::default, &|_| {}).unwrap();
+    assert_eq!(s.default_look, Look::Fluent);
+    assert!(!s.quick_hide);
+
+    let written = serde_json::to_string(&Settings::default()).unwrap();
+    assert!(!written.contains("DefaultLook"), "{written}");
+
+    let glass = Settings {
+        default_look: Look::Glass,
+        ..Settings::default()
+    };
+    json_file::save(&path_for("settings.json"), &glass).unwrap();
+    let back = json_file::load(&path_for("settings.json"), Settings::default, &|_| {}).unwrap();
+    assert_eq!(back, glass);
+
+    fs::write(path_for("settings.json"), r#"{ "DefaultLook": "Holo" }"#).unwrap();
+    let s = json_file::load(&path_for("settings.json"), Settings::default, &|_| {}).unwrap();
+    assert_eq!(s, Settings::default());
 }

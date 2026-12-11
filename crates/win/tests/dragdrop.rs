@@ -326,6 +326,9 @@ fn nook(id: &str, n: usize, rolled_up: bool, at: Rect) -> Nook {
         icon_size: IconSize::Medium,
         sort: SortOrder::Manual,
         collects: None,
+        look: Default::default(),
+        gradient: None,
+        transparency: 0,
     }
 }
 

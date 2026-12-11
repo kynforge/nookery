@@ -434,6 +434,9 @@ mod tests {
             icon_size: IconSize::Large,
             sort: SortOrder::Manual,
             collects: Some(Category::Pictures),
+            look: Default::default(),
+            gradient: None,
+            transparency: 0,
         }
     }
 

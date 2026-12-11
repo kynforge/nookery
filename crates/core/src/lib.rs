@@ -1,3 +1,4 @@
+pub mod appearance;
 pub mod claims;
 pub mod clicks;
 pub mod drops;

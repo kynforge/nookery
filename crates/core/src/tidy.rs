@@ -170,6 +170,9 @@ pub fn tidy(
             icon_size: IconSize::Medium,
             sort: Default::default(),
             collects: Some(category),
+            look: Default::default(),
+            gradient: None,
+            transparency: 0,
         });
     }
     result

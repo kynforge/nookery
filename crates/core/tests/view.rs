@@ -1,7 +1,7 @@
 mod common;
 
 use nookery_core::items::{ItemInfo, ItemMetrics};
-use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Rect};
+use nookery_core::model::{Gradient, IconSize, Look, Nook, NookKind, NookTint, Rect};
 use nookery_core::snapping::Edges;
 use nookery_core::view::{
     Action, Argb, Hit, Key, NookView, Notice, PEEK_DELAY, Peek, ROLL_DURATION, ViewItem,
@@ -1364,4 +1364,55 @@ fn a_notices_title_and_body_sit_inside_its_panel_above_the_buttons() {
     assert!(body.y >= title.bottom());
     assert!(body.bottom() <= button.y);
     assert!(body.height > 20.0);
+}
+
+// ---- looks change drawing, never where anything sits -------------------------------------------
+
+#[test]
+fn every_look_keeps_the_title_strip_list_and_items_where_they_were() {
+    for size in SIZES {
+        for kind in [NookKind::Group, NookKind::Folder] {
+            let plain = Nook {
+                kind,
+                ..nook_of(size, 12)
+            };
+            let base = NookView::new(&plain, items(12), true, 320.0, 240.0);
+            for look in Look::ALL {
+                for gradient in Gradient::ALL.into_iter().map(Some).chain([None]) {
+                    for transparency in [0, 45, 90] {
+                        let styled = Nook {
+                            look,
+                            gradient,
+                            transparency,
+                            ..plain.clone()
+                        };
+                        let v = NookView::new(&styled, items(12), true, 320.0, 240.0);
+                        let what =
+                            format!("{size:?} {kind:?} {look:?} {gradient:?} {transparency}");
+                        assert_eq!(v.title_rect(), base.title_rect(), "{what}");
+                        assert_eq!(v.title_text_rect(), base.title_text_rect(), "{what}");
+                        assert_eq!(v.chevron_rect(), base.chevron_rect(), "{what}");
+                        assert_eq!(v.folder_glyph_rect(), base.folder_glyph_rect(), "{what}");
+                        assert_eq!(v.list_rect(), base.list_rect(), "{what}");
+                        assert_eq!(v.viewport(), base.viewport(), "{what}");
+                        assert_eq!(v.columns(), base.columns(), "{what}");
+                        for i in 0..12 {
+                            assert_eq!(v.item_rect(i), base.item_rect(i), "{what} item {i}");
+                            assert_eq!(v.icon_rect(i), base.icon_rect(i), "{what} item {i}");
+                            assert_eq!(v.label_rect(i), base.label_rect(i), "{what} item {i}");
+                        }
+                        for (x, y) in [
+                            (2.0, 2.0),
+                            (20.0, 15.0),
+                            (300.0, 15.0),
+                            (60.0, 80.0),
+                            (318.0, 238.0),
+                        ] {
+                            assert_eq!(v.hit(x, y), base.hit(x, y), "{what} at ({x}, {y})");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
