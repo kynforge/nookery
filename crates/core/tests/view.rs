@@ -882,3 +882,155 @@ fn a_view_carries_its_theme() {
     v.set_dark(false);
     assert!(!v.dark());
 }
+
+// ---- review fixes ------------------------------------------------------------------------------
+
+#[test]
+fn dragging_over_a_rolled_up_nook_opens_it_at_once() {
+    let t0 = Instant::now();
+    let mut p = Peek::new(true);
+    assert!(p.drag_enter(t0));
+    assert!(p.peeking());
+    assert_eq!(p.deadline(), None);
+    assert!(!p.drag_enter(ms(t0, 10)), "already open");
+    p.drag_leave(ms(t0, 100));
+    assert_eq!(p.deadline(), Some(ms(t0, 100) + PEEK_DELAY));
+    assert_eq!(p.poll(ms(t0, 450), false), Some(false));
+    // An open nook has nothing to open.
+    let mut open = Peek::new(false);
+    assert!(!open.drag_enter(t0));
+    open.drag_leave(t0);
+    assert_eq!(open.deadline(), None);
+}
+
+#[test]
+fn a_drop_inside_leaves_the_peek_open() {
+    let t0 = Instant::now();
+    let mut p = Peek::new(true);
+    p.drag_enter(t0);
+    // The drop ends the drag without a leave; the pointer is over the nook.
+    assert_eq!(p.poll(ms(t0, 1000), false), None);
+    assert!(p.peeking());
+    p.leave(ms(t0, 1000));
+    assert_eq!(p.poll(ms(t0, 1350), false), Some(false));
+}
+
+#[test]
+fn a_drag_cancels_the_deferred_select() {
+    let mut v = view(IconSize::Medium, 4, 368.0, 400.0);
+    v.click(Some(0), false, false);
+    v.click(Some(1), true, false);
+    v.click(Some(1), false, false);
+    v.drag_started();
+    v.release();
+    assert_eq!(selected(&v), [0, 1]);
+}
+
+#[test]
+fn right_click_selects_the_item_unless_it_is_already_selected() {
+    let mut v = view(IconSize::Medium, 6, 368.0, 400.0);
+    v.click(Some(1), false, false);
+    v.click(Some(2), true, false);
+    v.context_select(2);
+    assert_eq!(selected(&v), [1, 2], "part of the selection: kept");
+    v.context_select(4);
+    assert_eq!(selected(&v), [4]);
+    // The anchor stayed on 2: Shift+click ranges from there.
+    v.click(Some(5), false, true);
+    assert_eq!(selected(&v), [2, 3, 4, 5]);
+}
+
+#[test]
+fn shift_click_without_an_anchor_starts_at_the_last_selected_or_the_first() {
+    let mut v = view(IconSize::Medium, 8, 368.0, 400.0);
+    v.click(Some(3), false, true);
+    assert_eq!(
+        selected(&v),
+        [0, 1, 2, 3],
+        "nothing selected: from the first item"
+    );
+    let mut v = view(IconSize::Medium, 8, 368.0, 400.0);
+    v.key(Key::A, true, false); // Ctrl+A sets no anchor
+    v.click(Some(5), false, true);
+    assert_eq!(selected(&v), [5, 6, 7], "from the last selected item");
+}
+
+#[test]
+fn left_and_right_stay_within_a_row() {
+    // 10 medium items in 4 columns: rows 0-3, 4-7, 8-9.
+    let mut v = view(IconSize::Medium, 10, 368.0, 400.0);
+    v.click(Some(3), false, false);
+    v.key(Key::Right, false, false);
+    assert_eq!(v.focused(), Some(3), "no wrap to the next row");
+    v.click(Some(4), false, false);
+    v.key(Key::Left, false, false);
+    assert_eq!(v.focused(), Some(4), "no wrap to the row before");
+    v.key(Key::Right, false, false);
+    assert_eq!(v.focused(), Some(5));
+}
+
+#[test]
+fn an_overflowing_list_keeps_its_columns() {
+    // The Fluent scrollbar overlays the items: no width is reserved for it.
+    let short = view(IconSize::Medium, 40, 368.0, 300.0);
+    let tall = view(IconSize::Medium, 40, 368.0, 5000.0);
+    assert!(short.max_scroll() > 0.0);
+    assert_eq!(tall.max_scroll(), 0.0);
+    assert_eq!(short.columns(), 4);
+    assert_eq!(short.columns(), tall.columns());
+    assert_eq!(short.item_rect(3).x, tall.item_rect(3).x);
+}
+
+#[test]
+fn a_banner_measurement_holds_only_for_its_text_and_width() {
+    let mut list = items(3);
+    list[0].still_on_desktop = true;
+    let nook = nook_of(IconSize::Medium, 3);
+    let mut v = NookView::new(&nook, list.clone(), true, 368.0, 300.0);
+    let estimated = v.banner_rect().unwrap().height;
+    v.set_banner_text_height(60.0);
+    assert_eq!(v.banner_rect().unwrap().height, 72.0);
+    // Another width: back to the estimate until measured again.
+    v.set_size(500.0, 300.0);
+    assert_ne!(v.banner_rect().unwrap().height, 72.0);
+    v.set_size(368.0, 300.0);
+    assert_eq!(v.banner_rect().unwrap().height, 72.0);
+    // Another text: the estimate.
+    list[1].still_on_desktop = true;
+    v.update(&nook, list);
+    assert_ne!(v.banner_rect().unwrap().height, 72.0);
+    assert!(v.banner_rect().unwrap().height >= estimated);
+}
+
+#[test]
+fn hover_follows_updates_scrolling_and_resizing() {
+    let mut v = view(IconSize::Medium, 40, 368.0, 300.0);
+    let first = v.item_rect(0);
+    let (x, y) = (first.x + 5.0, first.y + 5.0);
+    v.hover_at(x, y);
+    assert_eq!(v.hovered(), Some(0));
+    // One row down: the item under the pointer is now the one below.
+    v.scroll_by(98.0);
+    assert_eq!(v.hovered(), Some(4));
+    // An update that puts another item first.
+    let mut next = items(40);
+    next.swap(4, 7);
+    v.update(&nook_of(IconSize::Medium, 40), next);
+    assert_eq!(v.hovered(), Some(4), "by position, not by path");
+    // A width with fewer columns: the cell under the pointer is another item.
+    v.set_size(180.0, 300.0);
+    assert_eq!(v.hovered(), v.item_at(x, y));
+    assert!(v.pointer_left());
+    assert_eq!(v.hovered(), None);
+    v.scroll_by(98.0);
+    assert_eq!(v.hovered(), None);
+}
+
+#[test]
+fn the_banner_counts_its_own_items_ignoring_case() {
+    let mut list = items(2);
+    list[0].info.path = path(0).to_uppercase();
+    list[0].still_on_desktop = true;
+    let v = NookView::new(&nook_of(IconSize::Medium, 2), list, true, 368.0, 300.0);
+    assert!(v.banner().unwrap().starts_with("1 shared shortcut is"));
+}

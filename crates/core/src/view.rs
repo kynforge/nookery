@@ -2,15 +2,30 @@
 //! testing, scrolling, selection and the keyboard, the peek rules, the roll animation's
 //! curve, and the tint colours. The window and the renderer both read one [`NookView`], so
 //! what is drawn and what is clicked always agree. Everything is in device-independent
-//! pixels (DIPs) from the window's top-left corner.
+//! pixels (DIPs) from the window's top-left corner, and these are the window's own DIPs:
+//! client pixels divided by the DPI scale of the monitor the window is on (96 DPI = 1.0).
+//! They are not layout units, which use the system scale (see `displays` in the win crate).
 //!
 //! The layout mirrors 0.1.4's `NookWindow.xaml`: a 1 DIP frame, a 34 DIP title row, a
 //! `ListBox` with `Padding` 4 holding a `WrapPanel` of `CellWidth` x `CellHeight` slots
 //! (each item inset by its `Margin` 2), and a banner row of its own height at the bottom.
 //! `WindowChrome` gives 6 DIP resize borders.
+//!
+//! 0.1.4 ran WPF's Fluent theme (`ThemeMode.System`, .NET 9+). Its `ListBox` template adds
+//! no border or padding of its own (`Padding` 0 and `BorderThickness` 0 by default, with
+//! `Padding` handed to the `ScrollViewer`), and its `ScrollViewer` puts the content grid
+//! across both of its columns with the vertical bar on top in the second, so the bar
+//! overlays the items and reserves no width when the list overflows. Sources: dotnet/wpf,
+//! `src/Microsoft.DotNet.Wpf/src/Themes/PresentationFramework.Fluent/Styles/ListBox.xaml`
+//! and `.../Styles/ScrollViewer.xaml`. So the columns never change with overflow.
+//!
+//! Mouse buttons by hit: a right-click on [`Hit::Title`], [`Hit::Empty`] or [`Hit::Banner`]
+//! opens the nook's menu (0.1.4's `Root.MouseRightButtonUp`); a left-click on
+//! [`Hit::Banner`] does nothing.
 
 use crate::items::{ItemInfo, ItemMetrics};
 use crate::model::{Nook, NookKind, Rect};
+use crate::paths::{PathKey, PathSet};
 use crate::snapping::Edges;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -80,7 +95,7 @@ pub enum Hit {
     Item(usize),
     /// The list where there is no item (between items, in its padding, below the last).
     Empty,
-    /// The banner, outside its button.
+    /// The banner, outside its button. A right-click here opens the nook's menu.
     Banner,
     BannerButton,
     /// A resize border.
@@ -132,7 +147,10 @@ pub struct NookView {
     anchor: Option<usize>,
     /// A press on one of several selected items, which selects it alone on release.
     deferred: Option<usize>,
-    banner_text_height: Option<f64>,
+    /// The renderer's measurement of the banner text: (text, width, height).
+    banner_measured: Option<(String, f64, f64)>,
+    /// Where the pointer was last seen over the window, so hover follows layout changes.
+    pointer: Option<(f64, f64)>,
 }
 
 impl NookView {
@@ -150,7 +168,8 @@ impl NookView {
             focus: None,
             anchor: None,
             deferred: None,
-            banner_text_height: None,
+            banner_measured: None,
+            pointer: None,
         };
         v.clamp_scroll();
         v
@@ -190,7 +209,7 @@ impl NookView {
         self.focus = focus;
         self.anchor = anchor;
         self.deferred = deferred;
-        self.clamp_scroll();
+        self.layout_changed();
     }
 
     pub fn nook(&self) -> &Nook {
@@ -221,7 +240,16 @@ impl NookView {
     pub fn set_size(&mut self, width: f64, height: f64) {
         self.width = width;
         self.height = height;
+        self.layout_changed();
+    }
+
+    /// After anything that moves items: keep the scroll in range and, if the pointer is
+    /// over the window, hover whatever is now under it.
+    fn layout_changed(&mut self) {
         self.clamp_scroll();
+        if let Some((x, y)) = self.pointer {
+            self.hover = self.item_under(x, y);
+        }
     }
 
     pub fn metrics(&self) -> ItemMetrics {
@@ -268,7 +296,7 @@ impl NookView {
             return 0.0;
         }
         let text = self
-            .banner_text_height
+            .measured_banner_text_height()
             .unwrap_or_else(|| self.estimated_banner_text_height());
         2.0 * BANNER_PADDING_Y + text.max(BANNER_BUTTON_MIN_HEIGHT)
     }
@@ -289,10 +317,21 @@ impl NookView {
     }
 
     /// The renderer's measurement of the banner text at [`banner_text_width`](Self::banner_text_width),
-    /// which replaces the estimate.
+    /// which replaces the estimate for as long as the text and that width stay the same.
     pub fn set_banner_text_height(&mut self, height: f64) {
-        self.banner_text_height = height.is_finite().then_some(nonneg(height));
-        self.clamp_scroll();
+        self.banner_measured = match self.banner() {
+            Some(text) if height.is_finite() => {
+                Some((text, self.banner_text_width(), nonneg(height)))
+            }
+            _ => None,
+        };
+        self.layout_changed();
+    }
+
+    fn measured_banner_text_height(&self) -> Option<f64> {
+        let (text, width, height) = self.banner_measured.as_ref()?;
+        let current = self.banner()?;
+        (*text == current && *width == self.banner_text_width()).then_some(*height)
     }
 
     /// The row between the title and the banner that holds the list.
@@ -346,7 +385,8 @@ impl NookView {
         )
     }
 
-    /// How many cells fit across (at least one, as a `WrapPanel`).
+    /// How many cells fit across (at least one, as a `WrapPanel`). The Fluent scrollbar
+    /// overlays the items, so overflowing doesn't take a column away (see the module doc).
     pub fn columns(&self) -> usize {
         let fit = (self.viewport().width / self.metrics().cell_width + 1e-9).floor();
         if fit >= 1.0 { fit as usize } else { 1 }
@@ -489,7 +529,7 @@ impl NookView {
         if dips.is_finite() {
             self.scroll += dips;
         }
-        self.clamp_scroll();
+        self.layout_changed();
     }
 
     fn clamp_scroll(&mut self) {
@@ -507,7 +547,7 @@ impl NookView {
         } else if item.bottom() > v.bottom() {
             self.scroll += (item.bottom() - v.bottom()).min(item.y - v.y);
         }
-        self.clamp_scroll();
+        self.layout_changed();
     }
 
     // ---- hover ---------------------------------------------------------------------------------
@@ -520,15 +560,28 @@ impl NookView {
         self.hover = i.filter(|&i| i < self.items.len());
     }
 
-    /// The pointer moved to (`x`, `y`); true when the hovered item changed.
-    pub fn hover_at(&mut self, x: f64, y: f64) -> bool {
-        let now = match self.hit(x, y) {
+    fn item_under(&self, x: f64, y: f64) -> Option<usize> {
+        match self.hit(x, y) {
             Hit::Item(i) => Some(i),
             _ => None,
-        };
+        }
+    }
+
+    /// The pointer moved to (`x`, `y`); true when the hovered item changed. The position is
+    /// kept, so the hover follows updates, scrolling and resizing until
+    /// [`pointer_left`](Self::pointer_left).
+    pub fn hover_at(&mut self, x: f64, y: f64) -> bool {
+        self.pointer = Some((x, y));
+        let now = self.item_under(x, y);
         let changed = now != self.hover;
         self.hover = now;
         changed
+    }
+
+    /// The pointer left the window; true when an item was hovered.
+    pub fn pointer_left(&mut self) -> bool {
+        self.pointer = None;
+        self.hover.take().is_some()
     }
 
     // ---- selection -----------------------------------------------------------------------------
@@ -554,6 +607,16 @@ impl NookView {
     fn select_only(&mut self, i: usize) {
         self.selected.iter_mut().for_each(|s| *s = false);
         self.selected[i] = true;
+    }
+
+    /// Where a Shift range starts: the anchor, else (as WPF's `ListBox.MakeAnchorSelection`)
+    /// the last selected item, else the first item. Without a record of the order items
+    /// were selected in, "last" is the last in the nook's order.
+    fn range_anchor(&self) -> usize {
+        self.anchor
+            .filter(|&a| a < self.items.len())
+            .or_else(|| self.selected.iter().rposition(|s| *s))
+            .unwrap_or(0)
     }
 
     fn select_range(&mut self, from: usize, to: usize, keep: bool) {
@@ -582,11 +645,7 @@ impl NookView {
             return;
         }
         if shift {
-            let anchor = self
-                .anchor
-                .or(self.focus)
-                .unwrap_or(i)
-                .min(self.items.len() - 1);
+            let anchor = self.range_anchor();
             self.anchor = Some(anchor);
             self.select_range(anchor, i, ctrl);
         } else if ctrl {
@@ -608,6 +667,21 @@ impl NookView {
         }
     }
 
+    /// A drag of the pressed item started (0.1.4's `OnListMouseMove`): there's no deferred
+    /// select to finish.
+    pub fn drag_started(&mut self) {
+        self.deferred = None;
+    }
+
+    /// A right-click on item `i` (0.1.4's `OnListRightClick`): it becomes the selection
+    /// unless it is already part of it. The anchor stays where it was.
+    pub fn context_select(&mut self, i: usize) {
+        self.deferred = None;
+        if i < self.items.len() && !self.selected[i] {
+            self.select_only(i);
+        }
+    }
+
     /// A double-click on item `i` opens it.
     pub fn double_click(&mut self, i: usize) -> Option<Action> {
         self.deferred = None;
@@ -618,7 +692,9 @@ impl NookView {
     // ---- keyboard ------------------------------------------------------------------------------
 
     /// A key pressed while the list has the keyboard focus. Arrows move by one item or one
-    /// row and stop at the ends; Shift extends from the anchor, Ctrl moves the focus only.
+    /// row and stop at the ends. Left and Right stay within a row, as WPF's directional
+    /// navigation in a `WrapPanel` does (it never wraps to the next row); Down from an item
+    /// with nothing below goes to the last item when that is on a later row. Shift extends from the anchor, Ctrl moves the focus only.
     /// Home and End go to the ends. Space selects the focused item (Ctrl+Space toggles it),
     /// Ctrl+A selects all, Esc clears, Enter opens the selection, Tab leaves the list.
     pub fn key(&mut self, key: Key, ctrl: bool, shift: bool) -> Option<Action> {
@@ -632,8 +708,9 @@ impl NookView {
                 return Some(if matches!(key, Key::End) { n - 1 } else { 0 });
             };
             Some(match key {
-                Key::Left => f.saturating_sub(1),
-                Key::Right => (f + 1).min(n - 1),
+                Key::Left if f % columns > 0 => f - 1,
+                Key::Right if f % columns + 1 < columns && f + 1 < n => f + 1,
+                Key::Left | Key::Right => f,
                 Key::Up => f.checked_sub(columns).unwrap_or(f),
                 Key::Down if f + columns < n => f + columns,
                 // Nothing directly below: the last item, if it's on a later row.
@@ -648,7 +725,7 @@ impl NookView {
             Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
                 let to = target(self.focus)?;
                 if shift {
-                    let anchor = self.anchor.filter(|&a| a < n).unwrap_or(to);
+                    let anchor = self.range_anchor();
                     self.anchor = Some(anchor);
                     self.select_range(anchor, to, ctrl);
                 } else if !ctrl {
@@ -692,10 +769,16 @@ impl NookView {
     /// The note across the bottom when some of the nook's shared shortcuts still show on the
     /// desktop (`NookManager.SyncWindows`). Counts the nook's own items that are marked.
     pub fn banner(&self) -> Option<String> {
+        let own: PathSet = self
+            .nook
+            .items
+            .iter()
+            .map(|p| PathKey::from(p.as_str()))
+            .collect();
         let showing = self
             .items
             .iter()
-            .filter(|it| it.still_on_desktop && self.nook.items.contains(&it.info.path))
+            .filter(|it| it.still_on_desktop && own.contains(&PathKey::from(it.info.path.as_str())))
             .count();
         match showing {
             0 => None,
@@ -832,6 +915,26 @@ impl Peek {
             self.restart(now);
         } else {
             self.stop();
+        }
+    }
+
+    /// Something is dragged over the nook (0.1.4's `OnDragEnter`): a rolled-up nook opens at
+    /// once. True when it opened.
+    pub fn drag_enter(&mut self, _now: Instant) -> bool {
+        self.over = true;
+        if self.rolled_up && !self.peeking {
+            self.peeking = true;
+            self.stop();
+            return true;
+        }
+        false
+    }
+
+    /// The drag left the nook (`OnDragLeave`): a peek closes after the usual delay.
+    pub fn drag_leave(&mut self, now: Instant) {
+        self.over = false;
+        if self.peeking {
+            self.restart(now);
         }
     }
 
