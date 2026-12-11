@@ -11,3 +11,7 @@ path = "src/main.rs"
 [dependencies]
 nookery-core = { path = "../../crates/core" }
 nookery-win = { path = "../../crates/win" }
+velopack = "=1.2.158"
+
+[dev-dependencies]
+tempfile = "3.27.0"
