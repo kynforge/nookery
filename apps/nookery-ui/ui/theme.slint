@@ -1,0 +1,72 @@
+// The shared pieces of Nookery's windows, styled like 0.1.4's Styles.xaml (Card,
+// SectionTitle, SecondaryText, CaptionText), on top of the Fluent style's palette.
+import { Palette, Switch } from "std-widgets.slint";
+
+export global Theme {
+    // Segoe UI Variable is a system font (its licence doesn't allow bundling it), so it is
+    // named, not imported. The software renderer finds it through the system's fonts.
+    out property <string> font-family: "Segoe UI Variable Text";
+    out property <length> body-size: 14px;
+    out property <length> caption-size: 12px;
+}
+
+// A card: Fluent's card background and stroke, radius 8, padding 16.
+export component Card inherits Rectangle {
+    background: Palette.alternate-background;
+    border-color: Palette.border;
+    border-width: 1px;
+    border-radius: 8px;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        @children
+    }
+}
+
+export component SectionTitle inherits Text {
+    font-size: 14px;
+    font-weight: 600;
+    color: Palette.foreground;
+    accessible-role: text;
+}
+
+export component SecondaryText inherits Text {
+    font-size: Theme.body-size;
+    color: Palette.foreground.transparentize(0.3);
+    wrap: word-wrap;
+}
+
+export component CaptionText inherits Text {
+    font-size: Theme.caption-size;
+    color: Palette.foreground.transparentize(0.3);
+    wrap: word-wrap;
+}
+
+// A title, a description and a Switch on the right.
+export component ToggleRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> description;
+    in-out property <bool> checked;
+    callback toggled(bool);
+    spacing: 12px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 2px;
+        alignment: center;
+        Text {
+            text: root.title;
+            font-size: Theme.body-size;
+            color: Palette.foreground;
+        }
+        if root.description != "": CaptionText {
+            text: root.description;
+        }
+    }
+    Switch {
+        accessible-label: root.title;
+        checked <=> root.checked;
+        toggled => {
+            root.toggled(self.checked);
+        }
+    }
+}

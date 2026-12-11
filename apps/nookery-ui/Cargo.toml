@@ -1,0 +1,56 @@
+[package]
+name = "nookery-ui"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nookery-ui"
+path = "src/main.rs"
+
+[lib]
+name = "nookery_ui"
+path = "src/lib.rs"
+
+[features]
+# A release build for measuring only, never shipped: it keeps `--measure-ui`.
+measure = []
+
+[dependencies]
+nookery-ipc = { path = "../../crates/ipc" }
+# Software rendering only: femtovg and Skia aren't compiled in, so no GPU device can be made,
+# whatever SLINT_BACKEND says. The three Slint crates are pinned to one version.
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-18",
+    "backend-winit",
+    "renderer-software",
+    "software-renderer-systemfonts",
+    "accessibility",
+    "raw-window-handle-06",
+] }
+raw-window-handle = "0.6"
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[dev-dependencies]
+i-slint-backend-testing = "=1.19.1"
+tempfile = "3.27.0"
+windows-sys = { version = "0.101", features = ["Win32_System_ProcessStatus"] }
+
+# Its own runner: Slint's components live on one thread, and the test binary doubles as the
+# stub `nookery.exe` that a lone `nookery-ui.exe` starts.
+[[test]]
+name = "windows"
+harness = false

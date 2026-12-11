@@ -1,0 +1,157 @@
+// Nookery's windows. Each is its own component, so the process keeps at most one of each
+// kind (see windows.rs). This task gives them their frames; later tasks fill them.
+import { Palette, Button, Slider, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme, Card, SectionTitle, SecondaryText, CaptionText, ToggleRow } from "theme.slint";
+
+export { Theme }
+
+// What Rust reads and sets on every window. Each window has its own instance of a global.
+export global Shell {
+    // A sandbox run: the title says so.
+    in property <bool> sandbox;
+    // The Fluent style picked its dark colours (for the title bar).
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    // The size the window opens at, so it can be placed before it is shown.
+    in-out property <length> natural-width;
+    in-out property <length> natural-height;
+}
+
+// What every window has: the title (with "Sandbox" in a sandbox), the font, the background.
+component NookeryWindow inherits Window {
+    in property <string> window-title;
+    in property <length> natural-width: 640px;
+    in property <length> natural-height: 560px;
+    preferred-width: root.natural-width;
+    preferred-height: root.natural-height;
+    init => {
+        Shell.natural-width = root.natural-width;
+        Shell.natural-height = root.natural-height;
+    }
+    title: Shell.sandbox ? root.window-title + " (Sandbox)" : root.window-title;
+    default-font-family: Theme.font-family;
+    default-font-size: Theme.body-size;
+    background: Palette.background;
+}
+
+export component SettingsWindow inherits NookeryWindow {
+    window-title: "Nookery settings";
+    natural-width: 720px;
+    natural-height: 640px;
+    min-width: 480px;
+    min-height: 360px;
+    VerticalLayout {
+        padding: 24px;
+        spacing: 12px;
+        alignment: start;
+        Text {
+            text: "Settings";
+            font-size: 28px;
+            font-weight: 600;
+            color: Palette.foreground;
+        }
+    }
+}
+
+export component WelcomeWindow inherits NookeryWindow {
+    window-title: "Welcome to Nookery";
+    min-width: 480px;
+    min-height: 360px;
+    VerticalLayout {
+        padding: 24px;
+        spacing: 12px;
+        alignment: start;
+        Text {
+            text: "Welcome to Nookery";
+            font-size: 28px;
+            font-weight: 600;
+            color: Palette.foreground;
+        }
+    }
+}
+
+export component TidyWindow inherits NookeryWindow {
+    window-title: "Tidy my desktop";
+    natural-width: 560px;
+    natural-height: 520px;
+    min-width: 420px;
+    min-height: 320px;
+    VerticalLayout {
+        padding: 24px;
+        spacing: 12px;
+        alignment: start;
+        Text {
+            text: "Tidy my desktop";
+            font-size: 28px;
+            font-weight: 600;
+            color: Palette.foreground;
+        }
+    }
+}
+
+// The `--measure-ui` window (debug and measure builds only): Settings-sized, with Fluent
+// widgets and nook titles in three scripts side by side, to check memory, start time and text.
+export component MeasureWindow inherits NookeryWindow {
+    window-title: "Nookery settings";
+    natural-width: 720px;
+    natural-height: 640px;
+    in-out property <float> transparency: 30;
+    ScrollView {
+        VerticalLayout {
+            padding: 24px;
+            spacing: 12px;
+            Text {
+                text: "Settings";
+                font-size: 28px;
+                font-weight: 600;
+                color: Palette.foreground;
+            }
+            Card {
+                SectionTitle { text: "Nooks"; }
+                HorizontalLayout {
+                    spacing: 16px;
+                    Text { text: "Projects"; font-size: 16px; color: Palette.foreground; accessible-label: "Latin title"; }
+                    Text { text: "我的文件"; font-size: 16px; color: Palette.foreground; accessible-label: "Chinese title"; }
+                    Text { text: "مستنداتي"; font-size: 16px; color: Palette.foreground; accessible-label: "Arabic title"; }
+                }
+                SecondaryText { text: "Each nook gets its own page: its look, its colour and how much of the desktop shows through."; }
+            }
+            Card {
+                SectionTitle { text: "Look"; }
+                ToggleRow {
+                    title: "Start with Windows";
+                    description: "Nookery starts when you sign in.";
+                    checked: true;
+                }
+                ToggleRow {
+                    title: "Hide nooks";
+                    description: "Double-click the desktop to show them again.";
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text { text: "Transparency"; vertical-alignment: center; color: Palette.foreground; }
+                    Slider {
+                        accessible-label: "Transparency";
+                        minimum: 0;
+                        maximum: 100;
+                        value <=> root.transparency;
+                    }
+                }
+                ComboBox {
+                    accessible-label: "Look";
+                    model: ["Classic", "Glass", "Neon"];
+                }
+                LineEdit {
+                    accessible-label: "Title";
+                    text: "Projects";
+                }
+                CaptionText { text: "Caption text: the smallest words in a window."; }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button { text: "Tidy my desktop…"; }
+                    Button { text: "New nook"; primary: true; }
+                }
+            }
+        }
+    }
+}
