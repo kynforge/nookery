@@ -10,6 +10,7 @@ pub mod elevated;
 pub mod engine;
 pub mod hider;
 pub mod identity;
+pub mod install;
 pub mod instance;
 #[cfg(feature = "measure")]
 pub mod measure;

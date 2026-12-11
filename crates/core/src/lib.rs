@@ -9,6 +9,7 @@ pub mod layout_ops;
 pub mod model;
 pub mod paths;
 pub mod placements;
+pub mod release;
 pub mod snapping;
 pub mod tidy;
 pub mod view;

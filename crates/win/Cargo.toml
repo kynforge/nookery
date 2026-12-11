@@ -14,6 +14,8 @@ measure = []
 
 [dependencies]
 nookery-core = { path = "../core" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -46,6 +48,7 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -57,6 +60,7 @@ windows = { version = "0.101", features = [
     "Win32_UI_Accessibility",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 # For `#[implement]` (the windows crate's proc macros name this crate): the file operation
