@@ -746,13 +746,10 @@ mod switches {
     fn in_recycle_bin(original: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
         let wanted: Vec<u16> = original.to_str()?.encode_utf16().collect();
         let drive = original.to_str()?.get(..2)?;
-        let bin = PathBuf::from(format!(r"{drive}\$Recycle.Bin"));
-        for folder in std::fs::read_dir(bin).ok()?.flatten() {
-            // Other users' folders can't be read; they're skipped.
-            let Ok(entries) = std::fs::read_dir(folder.path()) else {
-                continue;
-            };
-            for entry in entries.flatten() {
+        // Only this user's own folder of the bin, named by their SID.
+        let mine = PathBuf::from(format!(r"{drive}\$Recycle.Bin\{}", user_sid()?));
+        {
+            for entry in std::fs::read_dir(&mine).ok()?.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let Some(rest) = name.strip_prefix("$I") else {
                     continue;
@@ -780,11 +777,23 @@ mod switches {
                 let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
                 let path = String::from_utf16_lossy(&units[..len]);
                 if path.eq_ignore_ascii_case(&String::from_utf16_lossy(&wanted)) {
-                    return Some((entry.path(), folder.path().join(format!("$R{rest}"))));
+                    return Some((entry.path(), mine.join(format!("$R{rest}"))));
                 }
             }
         }
         None
+    }
+
+    /// This user's SID (`S-1-5-…`), from `whoami /user`.
+    fn user_sid() -> Option<String> {
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let out = std::process::Command::new(format!(r"{windir}\System32\whoami.exe"))
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let sid = text.trim().rsplit(',').next()?.trim_matches('"').to_owned();
+        sid.starts_with("S-1-").then_some(sid)
     }
 
     #[test]
@@ -810,6 +819,8 @@ mod switches {
         // Leave the bin as it was: delete that one item from it for good.
         match in_recycle_bin(&file) {
             Some((record, content)) => {
+                // Only ever the one-byte test file.
+                assert_eq!(std::fs::metadata(&content).unwrap().len(), 1);
                 assert_eq!(std::fs::read_to_string(&content).unwrap(), "x");
                 std::fs::remove_file(&content).unwrap();
                 std::fs::remove_file(&record).unwrap();

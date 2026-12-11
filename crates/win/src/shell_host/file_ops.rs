@@ -64,6 +64,7 @@ pub(super) fn transfer(sources: &[String], folder: &str, copy: bool) -> Result<V
     let mut flags = FOF_ALLOWUNDO | FOFX_SHOWELEVATIONPROMPT | FOFX_NOMINIMIZEBOX;
     #[cfg(debug_assertions)]
     if test::no_ui() {
+        test::all_in_sandbox(&sources, std::slice::from_ref(&folder))?;
         flags |=
             windows::Win32::UI::Shell::FOF_NO_UI | windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION;
     }
@@ -97,9 +98,22 @@ pub(super) fn transfer(sources: &[String], folder: &str, copy: bool) -> Result<V
     };
     let arrived = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
     match result {
-        Err(e) if arrived.is_empty() && !cancelled(e.code().0 as u32) => Err(code(&e)),
-        _ => Ok(arrived),
+        Err(e) if cancelled(e.code().0 as u32) => Ok(arrived),
+        Err(e) if arrived.is_empty() => Err(code(&e)),
+        Err(_e) => {
+            // Part of it arrived: the app claims that. The helper keeps no log of its own
+            // (its client logs replies), so only development builds note the code.
+            #[cfg(debug_assertions)]
+            menu_log(&format!("transfer failed part way: 0x{:08X}", code(&_e)));
+            Ok(arrived)
+        }
+        Ok(()) => Ok(arrived),
     }
+}
+
+#[cfg(debug_assertions)]
+fn menu_log(line: &str) {
+    super::menu::test::log(line);
 }
 
 /// A new `IFileOperation` owned by the helper's window, with `flags`.
@@ -135,6 +149,23 @@ fn path_of(item: &IShellItem) -> Option<String> {
     }
 }
 
+/// `COPYENGINE_S_MERGE`: a folder was merged into one of the same name.
+const S_MERGE: i32 = 0x0027_0006;
+/// `COPYENGINE_S_KEEP_BOTH`: the newcomer was kept under a new name.
+const S_KEEP_BOTH: i32 = 0x0027_000C;
+/// `COPYENGINE_S_DONT_PROCESS_CHILDREN`: the item was handled whole (a move on one drive,
+/// which is a rename), so its contents needn't be.
+const S_WHOLE: i32 = 0x0027_0008;
+
+/// Whether a `PostCopyItem` or `PostMoveItem` result means the item is in the folder now:
+/// `S_OK`, "Keep both", a folder merge, or an item moved whole (measured: a move on one drive
+/// reports `S_DONT_PROCESS_CHILDREN`). Every other success code is a skip of some kind
+/// (`COPYENGINE_S_USER_IGNORED`, `S_ALREADY_DONE`, `S_NOT_HANDLED` and so on), so the item
+/// reported is one that was already there, never claimed as arrived.
+fn counts_as_arrived(hr: HRESULT) -> bool {
+    matches!(hr.0, 0 | S_MERGE | S_KEEP_BOTH | S_WHOLE)
+}
+
 /// Listens to an `IFileOperation` for items created directly in `folder`.
 #[implement(IFileOperationProgressSink)]
 struct Arrivals {
@@ -144,7 +175,7 @@ struct Arrivals {
 
 impl Arrivals {
     fn note(&self, hr: HRESULT, created: Ref<IShellItem>) {
-        if hr.is_err() {
+        if !counts_as_arrived(hr) {
             return;
         }
         let Some(path) = created.as_ref().and_then(path_of) else {
@@ -292,12 +323,13 @@ pub(super) fn recycle(paths: &[String]) -> Result<bool, u32> {
         if test::recycle_cancels() {
             return Ok(false);
         }
-        if test::no_ui() {
-            test::all_in_sandbox(paths)?;
-            flags |= windows::Win32::UI::Shell::FOF_NO_UI;
-        }
     }
     let paths: Vec<&String> = paths.iter().filter(|p| check(p).is_ok()).collect();
+    #[cfg(debug_assertions)]
+    if test::no_ui() {
+        test::all_in_sandbox(&paths, &[])?;
+        flags |= windows::Win32::UI::Shell::FOF_NO_UI;
+    }
     if paths.is_empty() {
         return Ok(true);
     }
@@ -392,8 +424,9 @@ pub(super) fn pick_folder(title: &str) -> Option<String> {
 /// Development builds only: the switches the client's tests use.
 ///
 /// - `NOOKERY_TEST_NO_UI`: transfers add `FOF_NO_UI | FOF_RENAMEONCOLLISION` (standing in for
-///   "Keep both"); recycles add `FOF_NO_UI`, but only when every path is inside
-///   `NOOKERY_SANDBOX`, and are refused otherwise, deleting nothing.
+///   "Keep both"); recycles add `FOF_NO_UI`. Either is refused, touching nothing, unless
+///   every item (and a transfer's folder) resolves, through any junction or link, to a
+///   place inside `NOOKERY_SANDBOX`.
 /// - `NOOKERY_TEST_RECYCLE=cancel`: a recycle answers `Ok(false)` without deleting.
 /// - `NOOKERY_TEST_PICK=<folder>`: the picker returns that folder without showing.
 /// - `NOOKERY_TEST_PICK_CLOSE`: the real picker is closed (as Cancel) as soon as it shows.
@@ -439,19 +472,77 @@ pub(super) mod test {
         std::env::var("NOOKERY_TEST_RECYCLE").is_ok_and(|v| v == "cancel")
     }
 
-    /// Every path strictly inside `NOOKERY_SANDBOX`, once `.` and `..` are collapsed; else
-    /// `ERROR_ACCESS_DENIED`. With no sandbox set, every path is refused.
-    pub fn all_in_sandbox(paths: &[String]) -> Result<(), u32> {
-        let sandbox = std::env::var("NOOKERY_SANDBOX").unwrap_or_default();
-        let inside = |p: &String| {
-            !sandbox.is_empty() && is_same_or_inside(p, &sandbox) && !is_same_or_inside(&sandbox, p)
-        };
-        if paths.iter().all(inside) {
+    /// Every one of `items` strictly inside `NOOKERY_SANDBOX`, and every one of `folders`
+    /// the sandbox or inside it; else `ERROR_ACCESS_DENIED`. Each path, and the sandbox, is
+    /// first resolved to its final path (`GetFinalPathNameByHandleW`), so a junction or
+    /// symbolic link can't lead out of the sandbox, and `.` and `..` don't matter. A path that
+    /// can't be resolved, or no sandbox set, is refused.
+    pub fn all_in_sandbox(items: &[&String], folders: &[&str]) -> Result<(), u32> {
+        let sandbox = std::env::var("NOOKERY_SANDBOX")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| final_path(&s));
+        let fine = sandbox.is_some_and(|sandbox| {
+            let resolved = |p: &str| final_path(p);
+            items.iter().all(|p| {
+                resolved(p).is_some_and(|p| {
+                    is_same_or_inside(&p, &sandbox) && !is_same_or_inside(&sandbox, &p)
+                })
+            }) && folders
+                .iter()
+                .all(|f| resolved(f).is_some_and(|f| is_same_or_inside(&f, &sandbox)))
+        });
+        if fine {
             Ok(())
         } else {
-            menu::test::log("recycle refused outside the sandbox");
+            menu::test::log("refused outside the sandbox");
             Err(ERROR_ACCESS_DENIED)
         }
+    }
+
+    /// `path` as the file system finally resolves it, through every junction and link, in
+    /// its plain `C:\...` or `\\server\share\...` form.
+    fn final_path(path: &str) -> Option<String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
+        };
+        if path.contains('\0') {
+            return None;
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide` lives for the call; no access asked, only the handle; closed below.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut buffer = vec![0u16; 32_768];
+        // SAFETY: the handle is open; the buffer is as long as said. 0: normalized, DOS name.
+        let len = unsafe {
+            let len =
+                GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0);
+            CloseHandle(handle);
+            len as usize
+        };
+        if len == 0 || len >= buffer.len() {
+            return None;
+        }
+        let full = String::from_utf16(&buffer[..len]).ok()?;
+        Some(match full.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => full.strip_prefix(r"\\?\").unwrap_or(&full).to_owned(),
+        })
     }
 
     pub fn picked() -> Option<String> {
@@ -529,6 +620,9 @@ pub(super) mod test {
             (visible || watch.checks >= PICK_MAX_CHECKS).then_some(window)
         });
         if let Some(window) = window {
+            // One close is enough: stop watching.
+            // SAFETY: the owner window is this thread's.
+            unsafe { KillTimer(owner(), TIMER_PICK) };
             match window {
                 // SAFETY: posting to a window that has gone fails harmlessly.
                 Some(h) => unsafe {
@@ -543,5 +637,31 @@ pub(super) mod test {
             }
         }
         Some(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{S_KEEP_BOTH, S_MERGE, S_WHOLE, counts_as_arrived};
+    use windows::core::HRESULT;
+
+    #[test]
+    fn only_a_real_arrival_counts() {
+        for hr in [0, S_MERGE, S_KEEP_BOTH, S_WHOLE] {
+            assert!(counts_as_arrived(HRESULT(hr)), "{hr:#x}");
+        }
+        // COPYENGINE_S_YES, _NOT_HANDLED, _USER_RETRY, _USER_IGNORED, _ALREADY_DONE,
+        // _PENDING; then a failure.
+        for hr in [
+            0x0027_0001,
+            0x0027_0003,
+            0x0027_0004,
+            0x0027_0005,
+            0x0027_000A,
+            0x0027_000B,
+            0x8027_0000_u32 as i32,
+        ] {
+            assert!(!counts_as_arrived(HRESULT(hr)), "{hr:#x}");
+        }
     }
 }
