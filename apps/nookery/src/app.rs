@@ -1,0 +1,1318 @@
+//! The running app (0.1.4's `App.xaml.cs` and `NookManager.cs`): one window per nook, the
+//! tray, the nook menus, saving, and the desktop engine behind them. Everything runs on the
+//! UI thread.
+//!
+//! A hidden window of the app's own takes the UI thread's messages: wake-ups posted from
+//! other threads (the desktop and folder watchers, the shell helper's answers, the
+//! single-instance requests), the timers, and Windows' broadcasts (`TaskbarCreated`, display,
+//! setting and power changes, signing out). It is a top-level window, never shown, rather than
+//! a message-only one: those don't receive broadcasts.
+//!
+//! The app's state lives in `Rc<RefCell<App>>`, which is also every nook window's
+//! [`NookHost`]. The hidden window borrows it only when it is free: what arrives while it is
+//! busy waits in [`Inbox`] and a short retry timer brings it back (a nook's menu is shown from
+//! inside its host call, so the state is busy while it's open; the tray's menu is shown with
+//! the state free).
+//!
+//! Still to come with later plans (see the plan's "After this plan"): item menus, drag and
+//! drop, rename, delete, folder views, quick-hide, Tidy, Welcome, Settings and Start with
+//! Windows. Each slots in as a command or a host call here.
+
+use crate::menus::{self, NookCommand, TrayCommand};
+use crate::tray::Tray;
+use crate::{log, places};
+use nookery_core::items::{self, ItemInfo, ItemMetrics};
+use nookery_core::journal::HiddenJournal;
+use nookery_core::json_file;
+use nookery_core::model::{Display, IconSize, Layout, Nook, NookKind, Placement, Rect, Settings};
+use nookery_core::paths::{PathKey, PathSet, fold};
+use nookery_core::placements;
+use nookery_core::view::ViewItem;
+use nookery_win::collate::natural_names;
+use nookery_win::desktop_layer;
+use nookery_win::displays;
+use nookery_win::elevated::{self, Outcome};
+use nookery_win::engine::{DesktopEngine, EngineDeps, EngineEvent};
+use nookery_win::instance::Instance;
+use nookery_win::nook_window::{self, NookHost, NookWindow};
+use nookery_win::render::IconPixels;
+use nookery_win::shell_host::{IconCache, ShellHost};
+use nookery_win::watcher::{DesktopChange, DesktopWatcher};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Instant, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindowVisible,
+    KillTimer, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
+    WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+};
+use windows_sys::core::w;
+
+// ---- messages and timers of the hidden window ----------------------------------------------------
+
+/// Something is waiting: desktop changes, a folder nook's folder changed, or a request from
+/// another start.
+const WM_WAKE: u32 = WM_APP + 1;
+/// The shell helper has answers.
+const WM_ICONS: u32 = WM_APP + 2;
+/// The tray icon was clicked; lParam is the mouse message.
+const WM_TRAY: u32 = WM_APP + 3;
+
+/// The layout is saved this long after the last change (0.1.4's `_saveTimer`).
+const SAVE_TIMER: usize = 1;
+const SAVE_MS: u32 = 400;
+/// The engine's housekeeping, only while it has work waiting.
+const TICK_TIMER: usize = 2;
+const TICK_MS: u32 = 1000;
+/// Folder nooks are refreshed this long after their folder last changed.
+const REFRESH_TIMER: usize = 3;
+const REFRESH_MS: u32 = 250;
+/// Brings back what arrived while the app was busy.
+const RETRY_TIMER: usize = 4;
+const RETRY_MS: u32 = 100;
+
+/// 0.1.4's `FindFree` spacing.
+const SPACING: f64 = 16.0;
+
+// ---- requests from other threads -------------------------------------------------------------
+
+/// Requests from the single-instance thread: another start asked this copy to show itself,
+/// or release-all (or the uninstaller) asked it to close. Made before the lock is taken, so
+/// nothing is lost if one arrives before the app's window exists.
+#[derive(Default)]
+pub struct Signals {
+    hwnd: AtomicUsize,
+    show: AtomicBool,
+    exit: AtomicBool,
+}
+
+impl Signals {
+    pub fn new() -> Arc<Signals> {
+        Arc::new(Signals::default())
+    }
+
+    pub fn request_show(&self) {
+        self.show.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    pub fn request_exit(&self) {
+        self.exit.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            // SAFETY: posting to a window that has gone fails harmlessly.
+            unsafe { PostMessageW(hwnd as HWND, WM_WAKE, 0, 0) };
+        }
+    }
+}
+
+/// What the hidden window saw while the app was busy, handled when it is next free.
+#[derive(Default)]
+struct Inbox {
+    icons: Cell<bool>,
+    displays: Cell<bool>,
+    settings: Cell<bool>,
+    resumed: Cell<bool>,
+    explorer: Cell<bool>,
+    end_session: Cell<bool>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<Rc<RefCell<App>>>> = const { RefCell::new(None) };
+    static INBOX: Inbox = Inbox::default();
+}
+
+// ---- the start ---------------------------------------------------------------------------------
+
+/// Runs the app until it exits: the start (as `App.OnStartup` and `NookManager.Start`), then
+/// the message loop. `instance` is the single-instance lock, held until this returns.
+pub fn run(instance: Instance, signals: Arc<Signals>) -> i32 {
+    let sandbox = places::is_sandbox();
+    if sandbox {
+        log::line("Running in a sandbox (NOOKERY_SANDBOX).");
+    }
+    log::line(&format!(
+        "Nookery {} starting (pid {}).",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    ));
+
+    let hwnd = match create_hidden_window() {
+        Ok(hwnd) => hwnd,
+        Err(e) => {
+            log::report(
+                "Couldn't make the app's window.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+            return 1;
+        }
+    };
+    signals.hwnd.store(hwnd as usize, Ordering::SeqCst);
+
+    let app = match App::new(hwnd, signals, sandbox) {
+        Ok(app) => app,
+        Err(e) => {
+            log::report(
+                "Couldn't read Nookery's data, so nothing was changed.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+            unsafe { DestroyWindow(hwnd) };
+            return 1;
+        }
+    };
+    APP.with(|a| *a.borrow_mut() = Some(app.clone()));
+    app.borrow_mut().start();
+    // A request that came in before the window existed.
+    pump(hwnd);
+
+    let code = nook_window::run_message_loop();
+
+    // Ends whatever is left if the loop stopped some other way.
+    if let Some(app) = APP.with(|a| a.borrow_mut().take()) {
+        if let Ok(mut a) = app.try_borrow_mut() {
+            a.shut_down("the message loop ended");
+        }
+        drop(app);
+    }
+    unsafe { DestroyWindow(hwnd) };
+    drop(instance);
+    code
+}
+
+fn create_hidden_window() -> std::io::Result<HWND> {
+    unsafe {
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: GetModuleHandleW(std::ptr::null()),
+            lpszClassName: w!("Nookery.App"),
+            ..Default::default()
+        };
+        // Registered once per process; a second registration fails harmlessly.
+        RegisterClassExW(&class);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("Nookery.App"),
+            w!("Nookery"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(hwnd)
+        }
+    }
+}
+
+// ---- the app -----------------------------------------------------------------------------------
+
+/// A nook window and the nook it last showed.
+struct Shown {
+    window: NookWindow,
+    nook: Nook,
+}
+
+/// Icons from the shell helper, kept by path, size and the item's last change.
+#[derive(Default)]
+struct IconState {
+    cache: IconCache,
+    /// Each shown item's last change, by folded path: the cache's stamp.
+    stamps: HashMap<String, u64>,
+    /// Asked for and not answered yet: (folded path, px) and the stamp asked with.
+    asked: HashMap<(String, u32), u64>,
+    /// Answered with no icon: not asked again until the windows are next brought up to date.
+    tried: HashSet<(String, u32, u64)>,
+}
+
+pub struct App {
+    me: Weak<RefCell<App>>,
+    hwnd: HWND,
+    sandbox: bool,
+    signals: Arc<Signals>,
+    engine: DesktopEngine,
+    events: Rc<RefCell<Vec<EngineEvent>>>,
+    /// The layout the engine last asked to save, until the save timer writes it.
+    pending_save: Rc<RefCell<Option<Layout>>>,
+    layout_path: PathBuf,
+    windows: HashMap<String, Shown>,
+    desktop_watcher: Option<DesktopWatcher>,
+    changes: mpsc::Receiver<DesktopChange>,
+    changes_sender: mpsc::Sender<DesktopChange>,
+    /// Folder nooks' watchers, by nook id, with the folder each watches.
+    folder_watchers: HashMap<String, (String, DesktopWatcher)>,
+    folder_changed: Arc<AtomicBool>,
+    shell: ShellHost,
+    icons: RefCell<IconState>,
+    tray: Tray,
+    dark: bool,
+    hide_extensions: bool,
+    /// "Hide nooks" is on.
+    hidden: bool,
+    /// Put every window where the layout says on the next sync (monitors changed).
+    force_place: bool,
+    closed: bool,
+}
+
+impl App {
+    fn new(hwnd: HWND, signals: Arc<Signals>, sandbox: bool) -> std::io::Result<Rc<RefCell<App>>> {
+        let data = places::data_dir()?;
+        let folders = places::desktop_folders()?;
+        let layout_path = data.join("layout.json");
+        let journal_path = data.join("hidden.json");
+        let settings_path = data.join("settings.json");
+        let log_line = |m: &str| log::line(m);
+
+        // A file that can't be read stops the start rather than being taken as empty: an
+        // empty layout would show everything in nooks, and an empty journal would forget what
+        // is hidden. One that can't be parsed is set aside (and logged) by `load`.
+        let layout = json_file::load(&layout_path, Layout::default, &log_line)?;
+        let journal = json_file::load(&journal_path, HiddenJournal::empty, &log_line)?;
+        let settings =
+            json_file::load(&settings_path, Settings::default, &log_line).unwrap_or_default();
+        log::line(&format!(
+            "Nookery starting: {} nooks, {} journal entries.",
+            layout.nooks.len(),
+            journal.entries.len()
+        ));
+
+        let exe = std::env::current_exe()?;
+        let events: Rc<RefCell<Vec<EngineEvent>>> = Rc::default();
+        let pending_save: Rc<RefCell<Option<Layout>>> = Rc::default();
+        let keep_tidy = settings.keep_tidy;
+        let timer_window = hwnd as usize;
+        let deps = EngineDeps {
+            // Read afresh (the Desktop folder can move), keeping the last ones if that fails.
+            folders: Box::new(move || {
+                places::desktop_folders().unwrap_or_else(|_| folders.clone())
+            }),
+            save_layout: Box::new({
+                let pending = pending_save.clone();
+                move |l| {
+                    *pending.borrow_mut() = Some(l.clone());
+                    // Starting the timer again restarts its wait.
+                    unsafe { SetTimer(timer_window as HWND, SAVE_TIMER, SAVE_MS, None) };
+                    Ok(())
+                }
+            }),
+            // A failed save is returned on purpose: the engine logs it and hides nothing more
+            // until the list of hidden items can be saved.
+            save_journal: Box::new(move |j| json_file::save(&journal_path, j)),
+            run_admin: Box::new({
+                let pending = pending_save.clone();
+                let layout_path = layout_path.clone();
+                move |hide, show| {
+                    // The prompt can sit there a while, and the usual (slightly delayed) save
+                    // can't run meanwhile.
+                    if let Some(l) = pending.borrow_mut().take() {
+                        save_layout_to(&layout_path, &l);
+                    }
+                    let outcome = elevated::run(&exe, hide, show, &log::report);
+                    log::line(&format!(
+                        "Admin helper (hide {}, show {}): {outcome:?}.",
+                        hide.len(),
+                        show.len()
+                    ));
+                    outcome == Outcome::Done
+                }
+            }),
+            keep_tidy: Box::new(move || keep_tidy),
+            clock: Box::new(Instant::now),
+            log: Box::new(log::report),
+            on_event: Box::new({
+                let events = events.clone();
+                move |e| events.borrow_mut().push(e)
+            }),
+        };
+        let engine = DesktopEngine::new(layout, journal, deps);
+
+        let shell_exe = std::env::current_exe()?;
+        let shell = ShellHost::posting(shell_exe, hwnd, WM_ICONS, log::report);
+        let tray = Tray::new(
+            hwnd,
+            WM_TRAY,
+            if sandbox {
+                "Nookery (sandbox)"
+            } else {
+                "Nookery"
+            },
+        );
+        let (changes_sender, changes) = mpsc::channel();
+
+        Ok(Rc::new_cyclic(|me| {
+            RefCell::new(App {
+                me: me.clone(),
+                hwnd,
+                sandbox,
+                signals,
+                engine,
+                events,
+                pending_save,
+                layout_path,
+                windows: HashMap::new(),
+                desktop_watcher: None,
+                changes,
+                changes_sender,
+                folder_watchers: HashMap::new(),
+                folder_changed: Arc::new(AtomicBool::new(false)),
+                shell,
+                icons: RefCell::default(),
+                tray,
+                dark: read_is_dark(),
+                hide_extensions: read_hide_extensions(),
+                hidden: false,
+                force_place: false,
+                closed: false,
+            })
+        }))
+    }
+
+    /// `NookManager.Start`.
+    fn start(&mut self) {
+        // If Nookery was stopped while nooks were hidden, the desktop's icons are still
+        // hidden: always start with them showing. Never in a sandbox, which leaves the real
+        // desktop alone.
+        if !self.sandbox && !icons_visible() {
+            desktop_layer::set_icons_visible(true);
+        }
+        self.engine.start();
+        self.after_engine();
+        self.save_now();
+        self.watch_desktop();
+        self.sync_windows();
+    }
+
+    // ---- the engine ---------------------------------------------------------------------------
+
+    /// Brings everything in step with what the engine just did.
+    fn after_engine(&mut self) {
+        loop {
+            let events = std::mem::take(&mut *self.events.borrow_mut());
+            if events.is_empty() {
+                return;
+            }
+            let mut changed = false;
+            for e in events {
+                match e {
+                    EngineEvent::Changed => changed = true,
+                    EngineEvent::FoldersChanged => self.watch_desktop(),
+                    EngineEvent::WorkQueued => unsafe {
+                        SetTimer(self.hwnd, TICK_TIMER, TICK_MS, None);
+                    },
+                }
+            }
+            if changed {
+                self.sync_windows();
+            }
+        }
+    }
+
+    fn change(&mut self, f: impl FnOnce(&Layout) -> Layout, ask_for_admin: bool) {
+        self.engine.change(f, ask_for_admin);
+        self.after_engine();
+    }
+
+    fn set(&mut self, id: &str, f: impl FnOnce(&mut Nook)) {
+        self.change(
+            |l| {
+                l.update(id, |n| {
+                    let mut n = n.clone();
+                    f(&mut n);
+                    n
+                })
+            },
+            false,
+        );
+    }
+
+    fn watch_desktop(&mut self) {
+        // The old watcher stops first, so a change is never reported twice.
+        self.desktop_watcher = None;
+        let folders: Vec<String> = self
+            .engine
+            .folders()
+            .all()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let send = self.changes_sender.clone();
+        let wake = self.hwnd as usize;
+        match DesktopWatcher::start(
+            &folders,
+            Box::new(move |change| {
+                if send.send(change).is_ok() {
+                    unsafe { PostMessageW(wake as HWND, WM_WAKE, 0, 0) };
+                }
+            }),
+        ) {
+            Ok(w) => self.desktop_watcher = Some(w),
+            Err(e) => log::report(
+                "Couldn't watch the desktop folders.",
+                e.raw_os_error().map(|c| c as u32),
+            ),
+        }
+    }
+
+    // ---- what arrives at the hidden window ------------------------------------------------------
+
+    /// Handles everything waiting, in order: closing first, then what changed outside.
+    fn drain(&mut self) {
+        if self.closed {
+            return;
+        }
+        let inbox = |f: fn(&Inbox) -> &Cell<bool>| INBOX.with(|i| f(i).replace(false));
+        if self.signals.exit.swap(false, Ordering::SeqCst) {
+            self.shut_down("asked to close, for an update or to put everything back");
+            return;
+        }
+        if inbox(|i| &i.end_session) {
+            self.shut_down("Windows is signing out");
+            return;
+        }
+        if inbox(|i| &i.explorer) {
+            self.on_explorer_restarted();
+        }
+        if inbox(|i| &i.resumed) {
+            // Monitors can come back in a different arrangement, and the desktop may have
+            // changed in ways the watcher didn't see.
+            log::line("Woke from sleep: checking the desktop again.");
+            self.engine.recheck();
+            self.after_engine();
+            self.force_place = true;
+            self.sync_windows();
+        }
+        if inbox(|i| &i.displays) {
+            self.force_place = true;
+            self.sync_windows();
+        }
+        if inbox(|i| &i.settings) {
+            self.on_settings_changed();
+        }
+        while let Ok(change) = self.changes.try_recv() {
+            self.engine.on_desktop_change(change);
+            self.after_engine();
+        }
+        if self.folder_changed.swap(false, Ordering::SeqCst) {
+            unsafe { SetTimer(self.hwnd, REFRESH_TIMER, REFRESH_MS, None) };
+        }
+        if inbox(|i| &i.icons) {
+            self.take_icons();
+        }
+        if self.signals.show.swap(false, Ordering::SeqCst) {
+            // Started again while running: bring the nooks back if they're hidden. (Welcome
+            // and Settings, which 0.1.4 opened here, arrive with the UI plan.)
+            log::line("Started again: showing the nooks.");
+            if self.hidden {
+                self.toggle_hidden();
+            }
+        }
+    }
+
+    fn on_timer(&mut self, id: usize) {
+        if self.closed {
+            return;
+        }
+        match id {
+            SAVE_TIMER => self.save_now(),
+            TICK_TIMER => {
+                self.engine.tick();
+                self.after_engine();
+                // Only runs while something is waiting.
+                if !self.engine.has_pending_work() {
+                    unsafe { KillTimer(self.hwnd, TICK_TIMER) };
+                }
+            }
+            REFRESH_TIMER => {
+                unsafe { KillTimer(self.hwnd, REFRESH_TIMER) };
+                self.sync_windows();
+            }
+            _ => {}
+        }
+    }
+
+    /// Explorer restarted. Windows only tells top-level windows that aren't hidden and owned,
+    /// which rules out the nooks while they're hidden, so the hidden window listens for it.
+    fn on_explorer_restarted(&mut self) {
+        log::line("Explorer restarted: re-attaching the nooks to the new desktop.");
+        for shown in self.windows.values_mut() {
+            shown.window.reattach();
+        }
+        self.sync_windows();
+        self.tray.add();
+        // The new desktop always shows its icons, so show the nooks too.
+        if self.hidden {
+            self.toggle_hidden();
+        }
+    }
+
+    fn on_settings_changed(&mut self) {
+        let dark = read_is_dark();
+        if dark != self.dark {
+            self.dark = dark;
+            for shown in self.windows.values_mut() {
+                shown.window.set_dark(dark);
+            }
+        }
+        let hide = read_hide_extensions();
+        if hide != self.hide_extensions {
+            self.hide_extensions = hide;
+            self.sync_windows();
+        }
+    }
+
+    // ---- the windows ----------------------------------------------------------------------------
+
+    /// `NookManager.SyncWindows`: a window for each nook, up to date, and none for nooks that
+    /// have gone.
+    fn sync_windows(&mut self) {
+        if self.closed {
+            return;
+        }
+        let displays = displays::current(displays::system_scale());
+        let force = std::mem::take(&mut self.force_place);
+        let still = self.engine.still_showing().clone();
+        let nooks = self.engine.layout().nooks.clone();
+        self.icons.borrow_mut().tried.clear();
+        // A window destroyed under the app (its owner went with an Explorer restart) is made
+        // again below.
+        self.windows.retain(|_, shown| shown.window.is_alive());
+
+        for nook in &nooks {
+            let (items, changed_icons) = self.items_for(nook, &still);
+            let rect = placements::restore(&nook.placement, &displays);
+            match self.windows.get_mut(&nook.id) {
+                None => {
+                    let Some(host) = self.me.upgrade() else {
+                        return;
+                    };
+                    let host: Rc<RefCell<dyn NookHost>> = host;
+                    match NookWindow::create(nook, items, rect, self.dark, host) {
+                        Ok(mut window) => {
+                            if !self.hidden {
+                                window.show(true);
+                            }
+                            self.windows.insert(
+                                nook.id.clone(),
+                                Shown {
+                                    window,
+                                    nook: nook.clone(),
+                                },
+                            );
+                        }
+                        Err(e) => log::report(
+                            "Couldn't make a nook's window.",
+                            e.raw_os_error().map(|c| c as u32),
+                        ),
+                    }
+                }
+                Some(shown) => {
+                    let old = std::mem::replace(&mut shown.nook, nook.clone());
+                    shown.window.update(nook, items);
+                    for path in &changed_icons {
+                        shown.window.icon_changed(path);
+                    }
+                    if force || old.placement != nook.placement {
+                        shown.window.place(rect);
+                    }
+                    if old.rolled_up != nook.rolled_up {
+                        shown.window.animate_roll();
+                    }
+                }
+            }
+        }
+
+        self.windows
+            .retain(|id, _| nooks.iter().any(|n| &n.id == id));
+        self.sync_folder_watchers(&nooks);
+    }
+
+    /// `ItemsFor`: the nook's items as it shows them, sorted. Also brings the icon stamps up
+    /// to date, returning the paths whose item changed since its icon was made.
+    fn items_for(&self, nook: &Nook, still: &PathSet) -> (Vec<ViewItem>, Vec<String>) {
+        let infos = match nook.kind {
+            NookKind::Folder => {
+                let order = match nook.sort {
+                    nookery_core::model::SortOrder::Manual => nookery_core::model::SortOrder::Name,
+                    other => other,
+                };
+                items::sort(
+                    folder_items(nook.folder_path.as_deref(), self.hide_extensions),
+                    order,
+                    &natural_names,
+                )
+            }
+            NookKind::Group => items::sort(
+                nook.items
+                    .iter()
+                    .filter_map(|p| info(p, self.hide_extensions))
+                    .collect(),
+                nook.sort,
+                &natural_names,
+            ),
+        };
+
+        let mut changed = Vec::new();
+        let mut icons = self.icons.borrow_mut();
+        for i in &infos {
+            let stamp = i
+                .modified
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            if let Some(old) = icons.stamps.insert(fold(&i.path), stamp)
+                && old != stamp
+            {
+                changed.push(i.path.clone());
+            }
+        }
+        let items = infos
+            .into_iter()
+            .map(|info| ViewItem {
+                still_on_desktop: still.contains(&PathKey::from(info.path.as_str())),
+                info,
+            })
+            .collect();
+        (items, changed)
+    }
+
+    /// `SyncFolderWatchers`: one watcher per folder nook.
+    fn sync_folder_watchers(&mut self, nooks: &[Nook]) {
+        let wanted: HashMap<&str, &str> = nooks
+            .iter()
+            .filter(|n| n.kind == NookKind::Folder)
+            .filter_map(|n| n.folder_path.as_deref().map(|f| (n.id.as_str(), f)))
+            .collect();
+        self.folder_watchers
+            .retain(|id, (folder, _)| wanted.get(id.as_str()) == Some(&folder.as_str()));
+        for (id, folder) in wanted {
+            if self.folder_watchers.contains_key(id) {
+                continue;
+            }
+            let flag = self.folder_changed.clone();
+            let wake = self.hwnd as usize;
+            match DesktopWatcher::start(
+                &[folder.to_owned()],
+                Box::new(move |_| {
+                    flag.store(true, Ordering::SeqCst);
+                    unsafe { PostMessageW(wake as HWND, WM_WAKE, 0, 0) };
+                }),
+            ) {
+                Ok(w) => {
+                    self.folder_watchers
+                        .insert(id.to_owned(), (folder.to_owned(), w));
+                }
+                Err(e) => log::report(
+                    "Couldn't watch a folder nook's folder.",
+                    e.raw_os_error().map(|c| c as u32),
+                ),
+            }
+        }
+    }
+
+    /// The shell helper's answers: keep the icons and draw them.
+    fn take_icons(&mut self) {
+        let replies = self.shell.take_replies();
+        if replies.is_empty() {
+            return;
+        }
+        let mut arrived: HashSet<String> = HashSet::new();
+        {
+            let mut icons = self.icons.borrow_mut();
+            for reply in replies {
+                let key = (fold(&reply.path), reply.px);
+                let stamp = icons
+                    .asked
+                    .remove(&key)
+                    .or_else(|| icons.stamps.get(&key.0).copied())
+                    .unwrap_or(0);
+                match reply.icon {
+                    Some(icon) => {
+                        icons.cache.insert(&reply.path, reply.px, stamp, icon);
+                        arrived.insert(key.0);
+                    }
+                    None => {
+                        icons.tried.insert((key.0, key.1, stamp));
+                    }
+                }
+            }
+        }
+        if arrived.is_empty() {
+            return;
+        }
+        for shown in self.windows.values_mut() {
+            let mine = match shown.nook.kind {
+                NookKind::Group => shown.nook.items.iter().any(|p| arrived.contains(&fold(p))),
+                // A folder nook's items aren't listed in the layout: just draw it again.
+                NookKind::Folder => true,
+            };
+            if mine {
+                shown.window.redraw();
+            }
+        }
+    }
+
+    // ---- commands -------------------------------------------------------------------------------
+
+    /// `CreateNook`, without the title rename (it arrives with the next plan).
+    fn create_nook(&mut self) {
+        let displays = displays::current(displays::system_scale());
+        let Some(primary) = primary(&displays) else {
+            log::line("No monitor was reported, so no nook was made.");
+            return;
+        };
+        let m = ItemMetrics::for_size(IconSize::Medium);
+        let (w, h) = (
+            ItemMetrics::PADDING * 2.0 + 4.0 * m.cell_width,
+            ItemMetrics::TITLE_HEIGHT + ItemMetrics::PADDING * 2.0 + 2.0 * m.cell_height,
+        );
+        let placed: Vec<Rect> = self
+            .engine
+            .layout()
+            .nooks
+            .iter()
+            .map(|n| placements::restore(&n.placement, std::slice::from_ref(&primary)))
+            .collect();
+        let rect = placements::find_free(w, h, &placed, primary.work_area, SPACING);
+        let nook = Nook {
+            id: new_id(),
+            title: unique_title(self.engine.layout(), "New nook"),
+            kind: NookKind::Group,
+            folder_path: None,
+            items: Vec::new(),
+            placement: Placement {
+                display_id: primary.id.clone(),
+                display_bounds: primary.bounds,
+                rect,
+            },
+            rolled_up: false,
+            tint: Default::default(),
+            icon_size: Default::default(),
+            sort: Default::default(),
+            collects: None,
+        };
+        self.change(|l| l.add(nook), false);
+        if self.hidden {
+            self.toggle_hidden();
+        }
+    }
+
+    /// `ToggleHidden`. In a sandbox only the nooks hide: Explorer's icon list belongs to the
+    /// real desktop.
+    fn toggle_hidden(&mut self) {
+        self.hidden = !self.hidden;
+        for shown in self.windows.values_mut() {
+            shown.window.show(!self.hidden);
+        }
+        if self.sandbox {
+            log::line(if self.hidden {
+                "Nooks hidden (sandbox: the desktop's icons are left alone)."
+            } else {
+                "Nooks shown (sandbox: the desktop's icons are left alone)."
+            });
+        } else {
+            desktop_layer::set_icons_visible(!self.hidden);
+            log::line(if self.hidden {
+                "Nooks and desktop icons hidden."
+            } else {
+                "Nooks and desktop icons shown."
+            });
+        }
+    }
+
+    fn run_nook_command(&mut self, id: &str, command: NookCommand) {
+        let Some(nook) = self.engine.layout().find(id).cloned() else {
+            return;
+        };
+        match command {
+            NookCommand::ToggleRolledUp => self.toggle_rolled_up(id),
+            NookCommand::IconSize(size) => self.set(id, |n| n.icon_size = size),
+            NookCommand::Sort(sort) => self.set(id, |n| n.sort = sort),
+            NookCommand::Tint(tint) => self.set(id, |n| n.tint = tint),
+            NookCommand::KeepTidy(None) => self.set(id, |n| n.collects = None),
+            NookCommand::KeepTidy(Some(c)) => {
+                self.change(|l| menus::claim_category(l, id, c), false)
+            }
+            NookCommand::OpenFolder => {
+                if let Some(folder) = &nook.folder_path {
+                    self.shell.open(folder);
+                }
+            }
+            NookCommand::NewNook => self.create_nook(),
+        }
+    }
+
+    fn run_tray_command(&mut self, command: TrayCommand) {
+        match command {
+            TrayCommand::NewNook => self.create_nook(),
+            TrayCommand::ToggleHidden => self.toggle_hidden(),
+            TrayCommand::Exit => self.shut_down("Exit chosen from the tray"),
+        }
+    }
+
+    // ---- saving and closing ---------------------------------------------------------------------
+
+    fn save_now(&mut self) {
+        unsafe { KillTimer(self.hwnd, SAVE_TIMER) };
+        self.pending_save.borrow_mut().take();
+        save_layout_to(&self.layout_path, self.engine.layout());
+    }
+
+    /// Exit, signing out, or asked to close: save, show the desktop's icons if they're
+    /// hidden, close the windows, then end the message loop (the lock is dropped after it).
+    /// Items stay hidden in their nooks until Nookery starts again, as 0.1.4.
+    fn shut_down(&mut self, reason: &str) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        log::line(&format!("Nookery exiting ({reason})."));
+        for timer in [SAVE_TIMER, TICK_TIMER, REFRESH_TIMER, RETRY_TIMER] {
+            unsafe { KillTimer(self.hwnd, timer) };
+        }
+        self.save_now();
+        self.desktop_watcher = None;
+        self.folder_watchers.clear();
+        if self.hidden && !self.sandbox {
+            desktop_layer::set_icons_visible(true); // never leave the desktop's icons hidden
+        }
+        self.windows.clear();
+        self.tray.remove();
+        unsafe { PostQuitMessage(0) };
+    }
+
+    fn work_area_for(&self, r: Rect) -> Rect {
+        let displays = displays::current(displays::system_scale());
+        displays
+            .iter()
+            .max_by(|a, b| {
+                a.bounds
+                    .overlap_area(&r)
+                    .total_cmp(&b.bounds.overlap_area(&r))
+                    .then(a.is_primary.cmp(&b.is_primary))
+            })
+            .map_or(r, |d| d.work_area)
+    }
+
+    fn toggle_rolled_up(&mut self, id: &str) {
+        self.set(id, |n| n.rolled_up = !n.rolled_up);
+    }
+}
+
+impl NookHost for App {
+    fn others(&self, id: &str) -> Vec<Rect> {
+        let scale = displays::system_scale();
+        self.windows
+            .iter()
+            .filter(|(other, _)| other.as_str() != id)
+            .map(|(_, shown)| shown.window.hwnd())
+            .filter(|&hwnd| unsafe { IsWindowVisible(hwnd) } != 0)
+            .map(|hwnd| {
+                let mut r = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                unsafe { GetWindowRect(hwnd, &mut r) };
+                displays::from_px(r, scale)
+            })
+            .collect()
+    }
+
+    fn work_area(&self, r: Rect) -> Rect {
+        self.work_area_for(r)
+    }
+
+    fn commit(&mut self, id: &str, r: Rect) {
+        let placement = placements::capture(r, &displays::current(displays::system_scale()));
+        self.set(id, |n| n.placement = placement);
+    }
+
+    fn toggle_rolled_up(&mut self, id: &str) {
+        App::toggle_rolled_up(self, id);
+    }
+
+    fn open(&mut self, paths: &[String]) {
+        for p in paths {
+            self.shell.open(p);
+        }
+    }
+
+    fn hide_shared_now(&mut self) {
+        self.engine.refresh(true);
+        self.after_engine();
+    }
+
+    /// Owned by the nook, and modal: the window knows the menu is open until this returns.
+    fn nook_menu(&mut self, id: &str, at_px: POINT) {
+        let Some(owner) = self.windows.get(id).map(|s| s.window.hwnd()) else {
+            return;
+        };
+        let Some(nook) = self.engine.layout().find(id) else {
+            return;
+        };
+        let entries = menus::nook_menu(nook);
+        if let Some(command) = menus::show(&entries, owner, at_px)
+            && !self.closed
+        {
+            self.run_nook_command(id, command);
+        }
+    }
+
+    fn icon(&self, path: &str, px: u32) -> Option<Arc<IconPixels>> {
+        let mut icons = self.icons.borrow_mut();
+        let key = fold(path);
+        let stamp = match icons.stamps.get(&key) {
+            Some(&s) => s,
+            None => {
+                let s = IconCache::stamp(path);
+                icons.stamps.insert(key.clone(), s);
+                s
+            }
+        };
+        if let Some(icon) = icons.cache.get(path, px, stamp) {
+            return Some(icon);
+        }
+        let asking = (key, px);
+        if !icons.asked.contains_key(&asking)
+            && !icons.tried.contains(&(asking.0.clone(), asking.1, stamp))
+        {
+            icons.asked.insert(asking, stamp);
+            self.shell.request_icon(path, px);
+        }
+        None
+    }
+
+    fn report(&self, message: &str) {
+        // The window's messages name no paths, only what failed and its error.
+        log::line(message);
+    }
+}
+
+// ---- the hidden window's procedure -------------------------------------------------------------
+
+fn app() -> Option<Rc<RefCell<App>>> {
+    APP.with(|a| a.borrow().clone())
+}
+
+/// Handles what's waiting if the app is free; otherwise tries again shortly.
+fn pump(hwnd: HWND) {
+    let Some(app) = app() else {
+        return;
+    };
+    match app.try_borrow_mut() {
+        Ok(mut a) => a.drain(),
+        Err(_) => unsafe {
+            SetTimer(hwnd, RETRY_TIMER, RETRY_MS, None);
+        },
+    }
+}
+
+fn show_tray_menu(hwnd: HWND) {
+    let Some(app) = app() else {
+        return;
+    };
+    let hidden = match app.try_borrow() {
+        Ok(a) if !a.closed => a.hidden,
+        _ => return,
+    };
+    let mut at = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut at) };
+    let Some(command) = menus::show(&menus::tray_menu(hidden), hwnd, at) else {
+        return;
+    };
+    if let Ok(mut a) = app.try_borrow_mut()
+        && !a.closed
+    {
+        a.run_tray_command(command);
+    }
+}
+
+fn taskbar_created() -> u32 {
+    static MESSAGE: AtomicU32 = AtomicU32::new(0);
+    match MESSAGE.load(Ordering::Relaxed) {
+        0 => {
+            let m = desktop_layer::taskbar_created_message();
+            MESSAGE.store(m, Ordering::Relaxed);
+            m
+        }
+        m => m,
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let flag = |f: fn(&Inbox) -> &Cell<bool>| INBOX.with(|i| f(i).set(true));
+    match msg {
+        WM_WAKE => pump(hwnd),
+        WM_ICONS => {
+            flag(|i| &i.icons);
+            pump(hwnd);
+        }
+        WM_TIMER => {
+            if wparam == RETRY_TIMER {
+                unsafe { KillTimer(hwnd, RETRY_TIMER) };
+                pump(hwnd);
+            } else if let Some(app) = app() {
+                // Busy: the timer fires again.
+                if let Ok(mut a) = app.try_borrow_mut() {
+                    a.on_timer(wparam);
+                }
+            }
+        }
+        WM_TRAY => {
+            let event = (lparam & 0xFFFF) as u32;
+            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                show_tray_menu(hwnd);
+            }
+            // A left-click does nothing yet (Settings arrives with the UI plan).
+        }
+        WM_DISPLAYCHANGE => {
+            flag(|i| &i.displays);
+            pump(hwnd);
+        }
+        WM_SETTINGCHANGE => {
+            // `ImmersiveColorSet` (the theme) or an Explorer option such as hiding
+            // extensions: both are read again.
+            flag(|i| &i.settings);
+            pump(hwnd);
+        }
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMRESUMEAUTOMATIC as WPARAM {
+                flag(|i| &i.resumed);
+                pump(hwnd);
+            }
+            return 1;
+        }
+        WM_QUERYENDSESSION => return 1,
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                flag(|i| &i.end_session);
+                pump(hwnd);
+            }
+        }
+        m if m == taskbar_created() => {
+            flag(|i| &i.explorer);
+            pump(hwnd);
+        }
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+    0
+}
+
+// ---- helpers -----------------------------------------------------------------------------------
+
+fn save_layout_to(path: &Path, layout: &Layout) {
+    if let Err(e) = json_file::save(path, layout) {
+        log::report(
+            "Couldn't save the layout.",
+            e.raw_os_error().map(|c| c as u32),
+        );
+    }
+}
+
+/// `Info`: one item as a nook shows it, or None if it's gone.
+fn info(path: &str, hide_extensions: bool) -> Option<ItemInfo> {
+    let meta = std::fs::metadata(path).ok()?;
+    let is_directory = meta.is_dir();
+    Some(ItemInfo {
+        path: path.to_owned(),
+        name: items::display_name(path, is_directory, hide_extensions),
+        is_directory,
+        modified: meta.modified().unwrap_or(UNIX_EPOCH),
+    })
+}
+
+/// `FolderItems`: what a folder nook's folder holds, leaving out hidden and system items.
+fn folder_items(folder: Option<&str>, hide_extensions: bool) -> Vec<ItemInfo> {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+    let Some(folder) = folder else {
+        return Vec::new();
+    };
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if Path::new(folder).is_dir() {
+                log::report(
+                    "Couldn't read a folder nook's folder.",
+                    e.raw_os_error().map(|c| c as u32),
+                );
+            }
+            return Vec::new();
+        }
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if meta.file_attributes() & HIDDEN_OR_SYSTEM != 0 {
+                return None;
+            }
+            let path = entry.path().into_os_string().into_string().ok()?;
+            let is_directory = meta.is_dir();
+            Some(ItemInfo {
+                name: items::display_name(&path, is_directory, hide_extensions),
+                path,
+                is_directory,
+                modified: meta.modified().unwrap_or(UNIX_EPOCH),
+            })
+        })
+        .collect()
+}
+
+fn primary(displays: &[Display]) -> Option<Display> {
+    displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+        .cloned()
+}
+
+/// `UniqueTitle`: "New nook", then "New nook 2" and so on.
+fn unique_title(layout: &Layout, base: &str) -> String {
+    let mut title = base.to_owned();
+    let mut i = 2;
+    while layout.nooks.iter().any(|n| n.title == title) {
+        title = format!("{base} {i}");
+        i += 1;
+    }
+    title
+}
+
+/// `NewId`: ten hex digits.
+fn new_id() -> String {
+    use std::hash::BuildHasher;
+    let v = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    format!("{:010x}", v & 0xFF_FFFF_FFFF)
+}
+
+/// Whether the desktop's icon list shows. True when it can't be found: nothing to show then.
+fn icons_visible() -> bool {
+    let list = desktop_layer::icon_list();
+    list.is_null() || unsafe { IsWindowVisible(list) } != 0
+}
+
+/// Apps use the dark theme. Development builds can preview the other with
+/// `NOOKERY_THEME=Light` or `Dark` (0.1.4's `NOOKS_THEME`).
+fn read_is_dark() -> bool {
+    if cfg!(debug_assertions) {
+        match std::env::var("NOOKERY_THEME").as_deref() {
+            Ok("Light") => return false,
+            Ok("Dark") => return true,
+            _ => {}
+        }
+    }
+    desktop_layer::is_dark()
+}
+
+/// Explorer's "Hide extensions for known file types" (`HideFileExt`, on unless it's 0).
+fn read_hide_extensions() -> bool {
+    let mut value = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+            w!("HideFileExt"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    err != 0 || value != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout_with_titles(titles: &[&str]) -> Layout {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        Layout {
+            nooks: titles
+                .iter()
+                .map(|t| Nook {
+                    id: t.to_string(),
+                    title: t.to_string(),
+                    kind: NookKind::Group,
+                    folder_path: None,
+                    items: vec![],
+                    placement: Placement {
+                        display_id: String::new(),
+                        display_bounds: rect,
+                        rect,
+                    },
+                    rolled_up: false,
+                    tint: Default::default(),
+                    icon_size: Default::default(),
+                    sort: Default::default(),
+                    collects: None,
+                })
+                .collect(),
+            ..Layout::default()
+        }
+    }
+
+    #[test]
+    fn unique_title_counts_up_from_2() {
+        assert_eq!(
+            unique_title(&layout_with_titles(&[]), "New nook"),
+            "New nook"
+        );
+        assert_eq!(
+            unique_title(&layout_with_titles(&["New nook", "New nook 2"]), "New nook"),
+            "New nook 3"
+        );
+    }
+
+    #[test]
+    fn new_ids_are_ten_hex_digits_and_differ() {
+        let (a, b) = (new_id(), new_id());
+        assert_eq!(a.len(), 10);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn folder_items_leave_out_hidden_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("seen.txt"), "x").unwrap();
+        let hidden = dir.path().join("unseen.txt");
+        std::fs::write(&hidden, "x").unwrap();
+        nookery_win::hider::set_hidden(&[hidden.to_str().unwrap().to_owned()], true);
+
+        let items = folder_items(dir.path().to_str(), false);
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "seen.txt");
+    }
+
+    #[test]
+    fn a_missing_item_has_no_info() {
+        assert!(info(r"C:\no\such\file.txt", true).is_none());
+    }
+}

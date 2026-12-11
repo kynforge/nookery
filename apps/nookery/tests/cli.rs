@@ -11,7 +11,7 @@ use nookery_win::elevated;
 use nookery_win::hider;
 use nookery_win::instance::{self, Instance};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -169,14 +169,6 @@ fn set_hidden_leaves_files_off_the_desktop_alone() {
         Some(3)
     );
     assert!(!hider::is_hidden(&b));
-}
-
-#[test]
-fn a_start_without_a_mode_changes_nothing() {
-    let sb = sandbox();
-
-    assert_eq!(nookery(&sb, &[]).code(), Some(0));
-    assert!(!Path::new(&sb.path().join("data")).exists());
 }
 
 /// Not in the plan's list: a journal that can't be parsed is set aside, so release-all can't

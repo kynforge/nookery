@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! `nookery.exe`. Its command-line modes, and the start of a normal run: the lock and the
-//! guards. The nooks themselves come later in the windows plan (`app::run`).
+//! `nookery.exe`. Its command-line modes, and the normal start: the guards, the lock, then the
+//! app itself (`app::run`).
 
+mod app;
 mod log;
+mod menus;
 mod places;
 mod release_all;
+mod tray;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -71,7 +74,7 @@ fn main() -> ExitCode {
 }
 
 /// The normal start: one copy at a time, and nothing at all while Nooks 0.1.4 is installed.
-/// For now it stops there and exits; the app itself comes later in the windows plan.
+/// Then the app runs until it's closed.
 fn normal_start() -> i32 {
     // A development build never runs on the real desktop: it needs a sandbox. Checked before
     // anything else, so it doesn't even write a log line in the real data folder.
@@ -86,21 +89,27 @@ fn normal_start() -> i32 {
         tell_old_nooks_is_installed();
         return 2;
     }
-    // Held until this returns; `app::run` keeps it for the life of the app.
-    let _instance =
-        match nookery_win::instance::Instance::acquire(&places::instance_name(), || {}, || {}) {
-            Ok(Some(instance)) => instance,
-            // Another copy is running and has been asked to show itself.
-            Ok(None) => return 0,
-            Err(e) => {
-                log::report(
-                    "Couldn't take the single-instance lock.",
-                    e.raw_os_error().map(|c| c as u32),
-                );
-                return 1;
-            }
-        };
-    0
+    // Requests from other starts arrive on the lock's own thread; the app picks them up.
+    let signals = app::Signals::new();
+    let (show, exit) = (signals.clone(), signals.clone());
+    // `app::run` keeps it for the life of the app.
+    let instance = match nookery_win::instance::Instance::acquire(
+        &places::instance_name(),
+        move || show.request_show(),
+        move || exit.request_exit(),
+    ) {
+        Ok(Some(instance)) => instance,
+        // Another copy is running and has been asked to show itself.
+        Ok(None) => return 0,
+        Err(e) => {
+            log::report(
+                "Couldn't take the single-instance lock.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+            return 1;
+        }
+    };
+    app::run(instance, signals)
 }
 
 /// Says why Nookery won't start. Release builds only: a development build is run by tests.
