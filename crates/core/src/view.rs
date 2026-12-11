@@ -1,0 +1,1018 @@
+//! What one nook window shows and where: the layout of its title, list and banner, hit
+//! testing, scrolling, selection and the keyboard, the peek rules, the roll animation's
+//! curve, and the tint colours. The window and the renderer both read one [`NookView`], so
+//! what is drawn and what is clicked always agree. Everything is in device-independent
+//! pixels (DIPs) from the window's top-left corner.
+//!
+//! The layout mirrors 0.1.4's `NookWindow.xaml`: a 1 DIP frame, a 34 DIP title row, a
+//! `ListBox` with `Padding` 4 holding a `WrapPanel` of `CellWidth` x `CellHeight` slots
+//! (each item inset by its `Margin` 2), and a banner row of its own height at the bottom.
+//! `WindowChrome` gives 6 DIP resize borders.
+
+use crate::items::{ItemInfo, ItemMetrics};
+use crate::model::{Nook, NookKind, Rect};
+use crate::snapping::Edges;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// The frame's edge, inside the window.
+pub const EDGE: f64 = 1.0;
+pub const CORNER_RADIUS: f64 = 8.0;
+/// `WindowChrome.ResizeBorderThickness`.
+pub const RESIZE_BORDER: f64 = 6.0;
+pub const TITLE_HEIGHT: f64 = ItemMetrics::TITLE_HEIGHT;
+/// The title row's content margin (`Margin="12,0,8,0"`).
+pub const TITLE_LEFT: f64 = 12.0;
+pub const TITLE_RIGHT: f64 = 8.0;
+/// The folder glyph (13 px Segoe Fluent Icons) and the space after it.
+pub const FOLDER_GLYPH_WIDTH: f64 = 13.0;
+pub const FOLDER_GLYPH_GAP: f64 = 8.0;
+/// The chevron's clickable box: a 10 px glyph with `Padding="6,8"`, and `Margin` 4 before it.
+pub const CHEVRON_WIDTH: f64 = 22.0;
+pub const CHEVRON_HEIGHT: f64 = 28.0;
+pub const CHEVRON_GAP: f64 = 4.0;
+/// The `ListBox`'s padding and each item's margin.
+pub const LIST_PADDING: f64 = 4.0;
+pub const ITEM_MARGIN: f64 = 2.0;
+/// The item template: its border, the gap above the icon, the gap above the label, and the
+/// label's two 16 DIP lines.
+pub const ITEM_BORDER: f64 = 1.0;
+pub const ICON_TOP: f64 = 6.0;
+pub const LABEL_GAP: f64 = 4.0;
+pub const LABEL_LINE_HEIGHT: f64 = 16.0;
+pub const LABEL_HEIGHT: f64 = 2.0 * LABEL_LINE_HEIGHT;
+/// The amber "still on the desktop" badge, hanging off the icon's bottom-right corner.
+pub const BADGE_SIZE: f64 = 14.0;
+pub const BADGE_OVERHANG_X: f64 = 4.0;
+pub const BADGE_OVERHANG_Y: f64 = 2.0;
+/// The banner: `Padding="10,6"`, the "Hide them" button docked right with 8 before it.
+pub const BANNER_PADDING_X: f64 = 10.0;
+pub const BANNER_PADDING_Y: f64 = 6.0;
+pub const BANNER_BUTTON_WIDTH: f64 = 76.0;
+pub const BANNER_BUTTON_MIN_HEIGHT: f64 = 22.0;
+pub const BANNER_BUTTON_GAP: f64 = 8.0;
+pub const BANNER_BUTTON_TEXT: &str = "Hide them";
+/// Banner text is 11.5 px Segoe UI. Until the renderer measures it, its height is estimated
+/// from these.
+pub const BANNER_LINE_HEIGHT: f64 = 15.0;
+const BANNER_CHAR_WIDTH: f64 = 5.6;
+
+/// The roll and peek animation: 170 ms, cubic ease-out.
+pub const ROLL_DURATION: Duration = Duration::from_millis(170);
+/// How long the pointer rests on (or stays off) a rolled-up nook before it peeks (or closes).
+pub const PEEK_DELAY: Duration = Duration::from_millis(350);
+
+/// One item as a nook shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewItem {
+    pub info: ItemInfo,
+    /// A shared shortcut Windows wouldn't let Nookery hide yet, so it also still shows on the
+    /// desktop.
+    pub still_on_desktop: bool,
+}
+
+/// What is under a point of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// Drag to move, double-click to roll up, right-click for the nook's menu.
+    Title,
+    Chevron,
+    Item(usize),
+    /// The list where there is no item (between items, in its padding, below the last).
+    Empty,
+    /// The banner, outside its button.
+    Banner,
+    BannerButton,
+    /// A resize border.
+    Edge(Edges),
+    /// Outside the window.
+    None,
+}
+
+/// The keys a nook's list handles. The window maps virtual-key codes to these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    Space,
+    Enter,
+    Escape,
+    Tab,
+    A,
+}
+
+/// Something a key or click asks the window to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Open(Vec<String>),
+    /// Tab moves the keyboard focus out of the list.
+    TabOut {
+        back: bool,
+    },
+}
+
+/// One nook window's state, as both the renderer and the input code see it.
+#[derive(Debug, Clone)]
+pub struct NookView {
+    nook: Nook,
+    items: Vec<ViewItem>,
+    dark: bool,
+    width: f64,
+    height: f64,
+    scroll: f64,
+    hover: Option<usize>,
+    selected: Vec<bool>,
+    /// The item with the keyboard focus (WPF's focused `ListBoxItem`).
+    focus: Option<usize>,
+    /// Where Shift ranges start.
+    anchor: Option<usize>,
+    /// A press on one of several selected items, which selects it alone on release.
+    deferred: Option<usize>,
+    banner_text_height: Option<f64>,
+}
+
+impl NookView {
+    pub fn new(nook: &Nook, items: Vec<ViewItem>, dark: bool, width: f64, height: f64) -> Self {
+        let n = items.len();
+        let mut v = NookView {
+            nook: nook.clone(),
+            items,
+            dark,
+            width,
+            height,
+            scroll: 0.0,
+            hover: None,
+            selected: vec![false; n],
+            focus: None,
+            anchor: None,
+            deferred: None,
+            banner_text_height: None,
+        };
+        v.clamp_scroll();
+        v
+    }
+
+    /// Takes a fresh nook and item list. Items are matched by path, as 0.1.4's
+    /// `CollectionSync`, so selection, focus and hover stay with their items; items that left
+    /// drop out.
+    pub fn update(&mut self, nook: &Nook, items: Vec<ViewItem>) {
+        let index: HashMap<&str, usize> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (it.info.path.as_str(), i))
+            .collect();
+        let remap = |i: Option<usize>| -> Option<usize> {
+            i.and_then(|i| self.items.get(i))
+                .and_then(|it| index.get(it.info.path.as_str()).copied())
+        };
+        let (hover, focus, anchor, deferred) = (
+            remap(self.hover),
+            remap(self.focus),
+            remap(self.anchor),
+            remap(self.deferred),
+        );
+        let mut selected = vec![false; items.len()];
+        for (old, it) in self.items.iter().enumerate() {
+            if self.selected[old]
+                && let Some(&new) = index.get(it.info.path.as_str())
+            {
+                selected[new] = true;
+            }
+        }
+        self.nook = nook.clone();
+        self.items = items;
+        self.selected = selected;
+        self.hover = hover;
+        self.focus = focus;
+        self.anchor = anchor;
+        self.deferred = deferred;
+        self.clamp_scroll();
+    }
+
+    pub fn nook(&self) -> &Nook {
+        &self.nook
+    }
+
+    pub fn items(&self) -> &[ViewItem] {
+        &self.items
+    }
+
+    pub fn dark(&self) -> bool {
+        self.dark
+    }
+
+    pub fn set_dark(&mut self, dark: bool) {
+        self.dark = dark;
+    }
+
+    pub fn width(&self) -> f64 {
+        self.width
+    }
+
+    pub fn height(&self) -> f64 {
+        self.height
+    }
+
+    /// The window's size changed (a resize, or a frame of the roll animation).
+    pub fn set_size(&mut self, width: f64, height: f64) {
+        self.width = width;
+        self.height = height;
+        self.clamp_scroll();
+    }
+
+    pub fn metrics(&self) -> ItemMetrics {
+        ItemMetrics::for_size(self.nook.icon_size)
+    }
+
+    // ---- layout --------------------------------------------------------------------------------
+
+    fn inner_width(&self) -> f64 {
+        nonneg(self.width - 2.0 * EDGE)
+    }
+
+    pub fn title_rect(&self) -> Rect {
+        rect(EDGE, EDGE, self.inner_width(), TITLE_HEIGHT)
+    }
+
+    pub fn chevron_rect(&self) -> Rect {
+        rect(
+            self.width - EDGE - TITLE_RIGHT - CHEVRON_WIDTH,
+            EDGE + (TITLE_HEIGHT - CHEVRON_HEIGHT) / 2.0,
+            CHEVRON_WIDTH,
+            CHEVRON_HEIGHT,
+        )
+    }
+
+    /// The folder glyph before a folder nook's title.
+    pub fn folder_glyph_rect(&self) -> Option<Rect> {
+        (self.nook.kind == NookKind::Folder)
+            .then(|| rect(EDGE + TITLE_LEFT, EDGE, FOLDER_GLYPH_WIDTH, TITLE_HEIGHT))
+    }
+
+    /// Where the title text goes (it ends in an ellipsis if it doesn't fit).
+    pub fn title_text_rect(&self) -> Rect {
+        let left = match self.folder_glyph_rect() {
+            Some(g) => g.right() + FOLDER_GLYPH_GAP,
+            None => EDGE + TITLE_LEFT,
+        };
+        let right = self.chevron_rect().x - CHEVRON_GAP;
+        rect(left, EDGE, nonneg(right - left), TITLE_HEIGHT)
+    }
+
+    fn banner_height(&self) -> f64 {
+        if self.banner().is_none() {
+            return 0.0;
+        }
+        let text = self
+            .banner_text_height
+            .unwrap_or_else(|| self.estimated_banner_text_height());
+        2.0 * BANNER_PADDING_Y + text.max(BANNER_BUTTON_MIN_HEIGHT)
+    }
+
+    fn estimated_banner_text_height(&self) -> f64 {
+        let chars = self.banner().map_or(0, |b| b.chars().count()) as f64;
+        let per_line = (self.banner_text_width() / BANNER_CHAR_WIDTH)
+            .floor()
+            .max(1.0);
+        (chars / per_line).ceil().max(1.0) * BANNER_LINE_HEIGHT
+    }
+
+    /// The width the banner's text wraps in, for the renderer to measure it.
+    pub fn banner_text_width(&self) -> f64 {
+        nonneg(
+            self.inner_width() - 2.0 * BANNER_PADDING_X - BANNER_BUTTON_WIDTH - BANNER_BUTTON_GAP,
+        )
+    }
+
+    /// The renderer's measurement of the banner text at [`banner_text_width`](Self::banner_text_width),
+    /// which replaces the estimate.
+    pub fn set_banner_text_height(&mut self, height: f64) {
+        self.banner_text_height = height.is_finite().then_some(nonneg(height));
+        self.clamp_scroll();
+    }
+
+    /// The row between the title and the banner that holds the list.
+    pub fn list_rect(&self) -> Rect {
+        let top = EDGE + TITLE_HEIGHT;
+        let height = nonneg(self.height - 2.0 * EDGE - TITLE_HEIGHT - self.banner_height());
+        rect(EDGE, top, self.inner_width(), height)
+    }
+
+    /// The banner across the bottom, when there is one. Like WPF's `Auto` row it keeps its
+    /// height while the nook rolls up, so it slides out of sight below the frame.
+    pub fn banner_rect(&self) -> Option<Rect> {
+        self.banner()?;
+        Some(rect(
+            EDGE,
+            self.list_rect().bottom(),
+            self.inner_width(),
+            self.banner_height(),
+        ))
+    }
+
+    pub fn banner_button_rect(&self) -> Option<Rect> {
+        let b = self.banner_rect()?;
+        Some(rect(
+            b.right() - BANNER_PADDING_X - BANNER_BUTTON_WIDTH,
+            b.y + BANNER_PADDING_Y,
+            BANNER_BUTTON_WIDTH,
+            nonneg(b.height - 2.0 * BANNER_PADDING_Y),
+        ))
+    }
+
+    /// Where the banner's text goes.
+    pub fn banner_text_rect(&self) -> Option<Rect> {
+        let b = self.banner_rect()?;
+        Some(rect(
+            b.x + BANNER_PADDING_X,
+            b.y + BANNER_PADDING_Y,
+            self.banner_text_width(),
+            nonneg(b.height - 2.0 * BANNER_PADDING_Y),
+        ))
+    }
+
+    /// The list's scrolling area: items are drawn clipped to it and hit only inside it.
+    pub fn viewport(&self) -> Rect {
+        let l = self.list_rect();
+        rect(
+            l.x + LIST_PADDING,
+            l.y + LIST_PADDING,
+            nonneg(l.width - 2.0 * LIST_PADDING),
+            nonneg(l.height - 2.0 * LIST_PADDING),
+        )
+    }
+
+    /// How many cells fit across (at least one, as a `WrapPanel`).
+    pub fn columns(&self) -> usize {
+        let fit = (self.viewport().width / self.metrics().cell_width + 1e-9).floor();
+        if fit >= 1.0 { fit as usize } else { 1 }
+    }
+
+    fn rows(&self) -> usize {
+        self.items.len().div_ceil(self.columns())
+    }
+
+    /// The height of all the rows.
+    pub fn content_height(&self) -> f64 {
+        self.rows() as f64 * self.metrics().cell_height
+    }
+
+    /// Item `i`'s cell, after scrolling, inset by the item margin: the part that highlights
+    /// and is hit.
+    pub fn item_rect(&self, i: usize) -> Rect {
+        let m = self.metrics();
+        let columns = self.columns();
+        let (col, row) = (i % columns, i / columns);
+        let v = self.viewport();
+        rect(
+            v.x + col as f64 * m.cell_width + ITEM_MARGIN,
+            v.y + row as f64 * m.cell_height - self.scroll + ITEM_MARGIN,
+            m.cell_width - 2.0 * ITEM_MARGIN,
+            m.cell_height - 2.0 * ITEM_MARGIN,
+        )
+    }
+
+    /// Item `i`'s icon, centred at the top of its item.
+    pub fn icon_rect(&self, i: usize) -> Rect {
+        let item = self.item_rect(i);
+        let px = self.metrics().icon_pixels as f64;
+        rect(
+            item.x + (item.width - px) / 2.0,
+            item.y + ITEM_BORDER + ICON_TOP,
+            px,
+            px,
+        )
+    }
+
+    /// Item `i`'s label: two lines, centred, `CellWidth - 8` wide.
+    pub fn label_rect(&self, i: usize) -> Rect {
+        let item = self.item_rect(i);
+        let icon = self.icon_rect(i);
+        let width = self.metrics().cell_width - 8.0;
+        rect(
+            item.x + (item.width - width) / 2.0,
+            icon.bottom() + LABEL_GAP,
+            width,
+            LABEL_HEIGHT,
+        )
+    }
+
+    /// Item `i`'s "still on the desktop" badge.
+    pub fn badge_rect(&self, i: usize) -> Rect {
+        let icon = self.icon_rect(i);
+        rect(
+            icon.right() - BADGE_SIZE + BADGE_OVERHANG_X,
+            icon.bottom() - BADGE_SIZE + BADGE_OVERHANG_Y,
+            BADGE_SIZE,
+            BADGE_SIZE,
+        )
+    }
+
+    // ---- hit testing ---------------------------------------------------------------------------
+
+    /// What is at (`x`, `y`). Resize borders come first; a rolled-up nook (peeking or not)
+    /// only resizes left and right, as 0.1.4's `SnapRect`.
+    pub fn hit(&self, x: f64, y: f64) -> Hit {
+        if !(x >= 0.0 && y >= 0.0 && x < self.width && y < self.height) {
+            return Hit::None;
+        }
+        let mut edges = Edges::NONE;
+        if x < RESIZE_BORDER {
+            edges = edges | Edges::LEFT;
+        } else if x >= self.width - RESIZE_BORDER {
+            edges = edges | Edges::RIGHT;
+        }
+        if !self.nook.rolled_up {
+            if y < RESIZE_BORDER {
+                edges = edges | Edges::TOP;
+            } else if y >= self.height - RESIZE_BORDER {
+                edges = edges | Edges::BOTTOM;
+            }
+        }
+        if edges != Edges::NONE {
+            return Hit::Edge(edges);
+        }
+
+        if y < self.title_rect().bottom() {
+            return if contains(self.chevron_rect(), x, y) {
+                Hit::Chevron
+            } else {
+                Hit::Title
+            };
+        }
+        if self.banner_rect().is_some_and(|b| contains(b, x, y)) {
+            let on_button = self.banner_button_rect().is_some_and(|b| contains(b, x, y));
+            return if on_button {
+                Hit::BannerButton
+            } else {
+                Hit::Banner
+            };
+        }
+        match self.item_at(x, y) {
+            Some(i) => Hit::Item(i),
+            None => Hit::Empty,
+        }
+    }
+
+    /// The item at (`x`, `y`), if the point is inside the viewport and on an item.
+    pub fn item_at(&self, x: f64, y: f64) -> Option<usize> {
+        let v = self.viewport();
+        if !contains(v, x, y) {
+            return None;
+        }
+        let m = self.metrics();
+        let col = ((x - v.x) / m.cell_width).floor();
+        let row = ((y - v.y + self.scroll) / m.cell_height).floor();
+        if col < 0.0 || row < 0.0 || col as usize >= self.columns() {
+            return None;
+        }
+        let i = row as usize * self.columns() + col as usize;
+        (i < self.items.len() && contains(self.item_rect(i), x, y)).then_some(i)
+    }
+
+    // ---- scrolling -----------------------------------------------------------------------------
+
+    pub fn scroll(&self) -> f64 {
+        self.scroll
+    }
+
+    pub fn max_scroll(&self) -> f64 {
+        nonneg(self.content_height() - self.viewport().height)
+    }
+
+    /// Scrolls by `dips` (positive is down), within `[0, max_scroll]`.
+    pub fn scroll_by(&mut self, dips: f64) {
+        if dips.is_finite() {
+            self.scroll += dips;
+        }
+        self.clamp_scroll();
+    }
+
+    fn clamp_scroll(&mut self) {
+        self.scroll = nonneg(self.scroll.min(self.max_scroll()));
+    }
+
+    /// Scrolls just enough to show item `i` whole, as WPF's `BringIntoView`.
+    pub fn scroll_into_view(&mut self, i: usize) {
+        if i >= self.items.len() {
+            return;
+        }
+        let (item, v) = (self.item_rect(i), self.viewport());
+        if item.y < v.y {
+            self.scroll -= v.y - item.y;
+        } else if item.bottom() > v.bottom() {
+            self.scroll += (item.bottom() - v.bottom()).min(item.y - v.y);
+        }
+        self.clamp_scroll();
+    }
+
+    // ---- hover ---------------------------------------------------------------------------------
+
+    pub fn hovered(&self) -> Option<usize> {
+        self.hover
+    }
+
+    pub fn set_hover(&mut self, i: Option<usize>) {
+        self.hover = i.filter(|&i| i < self.items.len());
+    }
+
+    /// The pointer moved to (`x`, `y`); true when the hovered item changed.
+    pub fn hover_at(&mut self, x: f64, y: f64) -> bool {
+        let now = match self.hit(x, y) {
+            Hit::Item(i) => Some(i),
+            _ => None,
+        };
+        let changed = now != self.hover;
+        self.hover = now;
+        changed
+    }
+
+    // ---- selection -----------------------------------------------------------------------------
+
+    pub fn is_selected(&self, i: usize) -> bool {
+        self.selected.get(i).copied().unwrap_or(false)
+    }
+
+    pub fn focused(&self) -> Option<usize> {
+        self.focus
+    }
+
+    /// The selected items' paths, in the nook's order.
+    pub fn selected_paths(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .zip(&self.selected)
+            .filter(|(_, s)| **s)
+            .map(|(it, _)| it.info.path.clone())
+            .collect()
+    }
+
+    fn select_only(&mut self, i: usize) {
+        self.selected.iter_mut().for_each(|s| *s = false);
+        self.selected[i] = true;
+    }
+
+    fn select_range(&mut self, from: usize, to: usize, keep: bool) {
+        if !keep {
+            self.selected.iter_mut().for_each(|s| *s = false);
+        }
+        let (a, b) = (from.min(to), from.max(to));
+        for s in &mut self.selected[a..=b] {
+            *s = true;
+        }
+    }
+
+    /// The left button went down on item `i` (or on no item), as a `ListBox` with
+    /// `SelectionMode="Extended"`: a click selects one, Ctrl toggles, Shift selects from the
+    /// anchor. Pressing one of several selected items without a modifier keeps the selection
+    /// (so they can be dragged together) and selects it alone on [`release`](Self::release).
+    /// A press on no item leaves the selection alone, as WPF's `ListBox` does.
+    pub fn click(&mut self, i: Option<usize>, ctrl: bool, shift: bool) {
+        self.deferred = None;
+        let Some(i) = i.filter(|&i| i < self.items.len()) else {
+            return;
+        };
+        let count = self.selected.iter().filter(|s| **s).count();
+        if !ctrl && !shift && self.selected[i] && count > 1 {
+            self.deferred = Some(i);
+            return;
+        }
+        if shift {
+            let anchor = self
+                .anchor
+                .or(self.focus)
+                .unwrap_or(i)
+                .min(self.items.len() - 1);
+            self.anchor = Some(anchor);
+            self.select_range(anchor, i, ctrl);
+        } else if ctrl {
+            self.selected[i] = !self.selected[i];
+            self.anchor = Some(i);
+        } else {
+            self.select_only(i);
+            self.anchor = Some(i);
+        }
+        self.focus = Some(i);
+    }
+
+    /// The left button came up: finishes a deferred select.
+    pub fn release(&mut self) {
+        if let Some(i) = self.deferred.take().filter(|&i| i < self.items.len()) {
+            self.select_only(i);
+            self.focus = Some(i);
+            self.anchor = Some(i);
+        }
+    }
+
+    /// A double-click on item `i` opens it.
+    pub fn double_click(&mut self, i: usize) -> Option<Action> {
+        self.deferred = None;
+        let item = self.items.get(i)?;
+        Some(Action::Open(vec![item.info.path.clone()]))
+    }
+
+    // ---- keyboard ------------------------------------------------------------------------------
+
+    /// A key pressed while the list has the keyboard focus. Arrows move by one item or one
+    /// row and stop at the ends; Shift extends from the anchor, Ctrl moves the focus only.
+    /// Home and End go to the ends. Space selects the focused item (Ctrl+Space toggles it),
+    /// Ctrl+A selects all, Esc clears, Enter opens the selection, Tab leaves the list.
+    pub fn key(&mut self, key: Key, ctrl: bool, shift: bool) -> Option<Action> {
+        let n = self.items.len();
+        let target = |focus: Option<usize>| -> Option<usize> {
+            if n == 0 {
+                return None;
+            }
+            let columns = self.columns();
+            let Some(f) = focus.filter(|&f| f < n) else {
+                return Some(if matches!(key, Key::End) { n - 1 } else { 0 });
+            };
+            Some(match key {
+                Key::Left => f.saturating_sub(1),
+                Key::Right => (f + 1).min(n - 1),
+                Key::Up => f.checked_sub(columns).unwrap_or(f),
+                Key::Down if f + columns < n => f + columns,
+                // Nothing directly below: the last item, if it's on a later row.
+                Key::Down if f / columns < (n - 1) / columns => n - 1,
+                Key::Down => f,
+                Key::Home => 0,
+                Key::End => n - 1,
+                _ => f,
+            })
+        };
+        match key {
+            Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => {
+                let to = target(self.focus)?;
+                if shift {
+                    let anchor = self.anchor.filter(|&a| a < n).unwrap_or(to);
+                    self.anchor = Some(anchor);
+                    self.select_range(anchor, to, ctrl);
+                } else if !ctrl {
+                    self.select_only(to);
+                    self.anchor = Some(to);
+                }
+                self.focus = Some(to);
+                self.scroll_into_view(to);
+                None
+            }
+            Key::Space => {
+                let f = self.focus.filter(|&f| f < n)?;
+                if ctrl {
+                    self.selected[f] = !self.selected[f];
+                } else {
+                    self.select_only(f);
+                }
+                self.anchor = Some(f);
+                None
+            }
+            Key::A => {
+                if ctrl {
+                    self.selected.iter_mut().for_each(|s| *s = true);
+                }
+                None
+            }
+            Key::Escape => {
+                self.selected.iter_mut().for_each(|s| *s = false);
+                None
+            }
+            Key::Enter => {
+                let paths = self.selected_paths();
+                (!paths.is_empty()).then_some(Action::Open(paths))
+            }
+            Key::Tab => Some(Action::TabOut { back: shift }),
+        }
+    }
+
+    // ---- texts ---------------------------------------------------------------------------------
+
+    /// The note across the bottom when some of the nook's shared shortcuts still show on the
+    /// desktop (`NookManager.SyncWindows`). Counts the nook's own items that are marked.
+    pub fn banner(&self) -> Option<String> {
+        let showing = self
+            .items
+            .iter()
+            .filter(|it| it.still_on_desktop && self.nook.items.contains(&it.info.path))
+            .count();
+        match showing {
+            0 => None,
+            1 => Some(
+                "1 shared shortcut is also still on the desktop. Windows needs your OK to hide it."
+                    .to_owned(),
+            ),
+            n => Some(format!(
+                "{n} shared shortcuts are also still on the desktop. Windows needs your OK to hide them."
+            )),
+        }
+    }
+
+    /// The text in the middle of an empty nook.
+    pub fn empty_text(&self) -> Option<&'static str> {
+        if !self.items.is_empty() {
+            return None;
+        }
+        Some(match self.nook.kind {
+            NookKind::Folder => "This folder is empty",
+            NookKind::Group => "Drag desktop items here",
+        })
+    }
+
+    /// Segoe Fluent Icons: a down chevron when rolled up (click to open), else up.
+    pub fn chevron_glyph(&self) -> char {
+        if self.nook.rolled_up {
+            '\u{E70D}'
+        } else {
+            '\u{E70E}'
+        }
+    }
+
+    /// The chevron's tooltip: what clicking it does.
+    pub fn roll_tip(&self) -> &'static str {
+        if self.nook.rolled_up {
+            "Keep open"
+        } else {
+            "Roll up"
+        }
+    }
+}
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// `v`, or 0 when it is negative or not a number.
+fn nonneg(v: f64) -> f64 {
+    if v > 0.0 { v } else { 0.0 }
+}
+
+fn contains(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+// ---- peek ----------------------------------------------------------------------------------------
+
+/// A rolled-up nook opens while the pointer rests on it ("peeks") and closes again once the
+/// pointer has left: 0.1.4's `NookWindow` rules as a state machine. The window owns the
+/// actual timer: after each call it arms one for [`deadline`](Self::deadline) (or none), and
+/// calls [`poll`](Self::poll) when it fires.
+#[derive(Debug, Clone)]
+pub struct Peek {
+    rolled_up: bool,
+    peeking: bool,
+    over: bool,
+    in_size_move: bool,
+    menu_open: bool,
+    deadline: Option<Instant>,
+}
+
+impl Peek {
+    pub fn new(rolled_up: bool) -> Self {
+        Peek {
+            rolled_up,
+            peeking: false,
+            over: false,
+            in_size_move: false,
+            menu_open: false,
+            deadline: None,
+        }
+    }
+
+    /// Open while rolled up.
+    pub fn peeking(&self) -> bool {
+        self.peeking
+    }
+
+    /// When the timer fires, if it runs.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// The height the window should have: the title alone when rolled up and not peeking.
+    pub fn height(&self, open_height: f64) -> f64 {
+        if self.rolled_up && !self.peeking {
+            TITLE_HEIGHT
+        } else {
+            open_height
+        }
+    }
+
+    fn restart(&mut self, now: Instant) {
+        self.deadline = Some(now + PEEK_DELAY);
+    }
+
+    fn stop(&mut self) {
+        self.deadline = None;
+    }
+
+    /// The nook rolled up or down (`AnimateRoll`): any peek is over.
+    pub fn rolled(&mut self, rolled_up: bool) {
+        self.rolled_up = rolled_up;
+        self.peeking = false;
+        self.stop();
+    }
+
+    pub fn enter(&mut self, now: Instant) {
+        self.over = true;
+        if self.rolled_up && !self.peeking {
+            self.restart(now);
+        }
+    }
+
+    pub fn leave(&mut self, now: Instant) {
+        self.over = false;
+        if self.peeking {
+            self.restart(now);
+        } else {
+            self.stop();
+        }
+    }
+
+    /// The title was pressed: that's for dragging or double-clicking, not hovering.
+    pub fn title_pressed(&mut self) {
+        self.stop();
+    }
+
+    pub fn chevron_clicked(&mut self) {
+        self.stop();
+    }
+
+    pub fn enter_size_move(&mut self) {
+        self.in_size_move = true;
+        self.stop();
+    }
+
+    /// A move or resize finished: peek, or stop peeking, now.
+    pub fn exit_size_move(&mut self, now: Instant) {
+        self.in_size_move = false;
+        if self.rolled_up && (self.peeking || self.over) {
+            self.restart(now);
+        }
+    }
+
+    pub fn menu_opened(&mut self) {
+        self.menu_open = true;
+    }
+
+    pub fn menu_closed(&mut self, now: Instant) {
+        self.menu_open = false;
+        if self.peeking && !self.over {
+            self.restart(now);
+        }
+    }
+
+    /// The timer fired (or may have): `Some(true)` opens the peek, `Some(false)` closes it.
+    /// Never while moving or sizing, or while the left button is down.
+    pub fn poll(&mut self, now: Instant, left_button_down: bool) -> Option<bool> {
+        match self.deadline {
+            Some(d) if now >= d => self.stop(),
+            _ => return None,
+        }
+        if !self.rolled_up || self.in_size_move || left_button_down {
+            return None;
+        }
+        if self.over && !self.peeking {
+            self.peeking = true;
+            Some(true)
+        } else if !self.over && self.peeking && !self.menu_open {
+            self.peeking = false;
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+/// The height `elapsed` into a roll from `from` to `to`: 170 ms with a cubic ease-out, ending
+/// exactly at `to`. Less than a pixel apart, it is `to` at once.
+pub fn roll_height(elapsed: Duration, from: f64, to: f64) -> f64 {
+    if (from - to).abs() < 1.0 || elapsed >= ROLL_DURATION {
+        return to;
+    }
+    let t = elapsed.as_secs_f64() / ROLL_DURATION.as_secs_f64();
+    let eased = 1.0 - (1.0 - t).powi(3);
+    from + (to - from) * eased
+}
+
+/// True once a roll started `elapsed` ago has finished.
+pub fn roll_done(elapsed: Duration, from: f64, to: f64) -> bool {
+    (from - to).abs() < 1.0 || elapsed >= ROLL_DURATION
+}
+
+// ---- tints ---------------------------------------------------------------------------------------
+
+/// A straight (not premultiplied) colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Argb {
+    pub a: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// The glass: a translucent base (dark or light, so text stays readable on any wallpaper)
+/// with the nook's colour washed over it (0.1.4's `Tints`).
+pub mod tints {
+    use super::Argb;
+    use crate::model::NookTint;
+
+    /// The "still on the desktop" badge (`#F59E0B`) and the banner behind its note (`#33F59E0B`).
+    pub const BADGE: Argb = Argb {
+        a: 0xFF,
+        r: 0xF5,
+        g: 0x9E,
+        b: 0x0B,
+    };
+    pub const BANNER: Argb = Argb {
+        a: 0x33,
+        r: 0xF5,
+        g: 0x9E,
+        b: 0x0B,
+    };
+
+    /// A tint's own colour.
+    pub fn base(tint: NookTint) -> Argb {
+        let (r, g, b) = match tint {
+            NookTint::Blue => (0x3B, 0x82, 0xF6),
+            NookTint::Green => (0x10, 0xB9, 0x81),
+            NookTint::Amber => (0xF5, 0x9E, 0x0B),
+            NookTint::Rose => (0xF4, 0x3F, 0x5E),
+            NookTint::Violet => (0x8B, 0x5C, 0xF6),
+            NookTint::None => (0x80, 0x80, 0x80),
+        };
+        Argb { a: 0xFF, r, g, b }
+    }
+
+    pub fn body(tint: NookTint, dark: bool) -> Argb {
+        mix(
+            tint,
+            dark,
+            0x9C,
+            if tint == NookTint::None { 0 } else { 0x30 },
+        )
+    }
+
+    pub fn title(tint: NookTint, dark: bool) -> Argb {
+        mix(
+            tint,
+            dark,
+            0x40,
+            if tint == NookTint::None { 0x18 } else { 0x70 },
+        )
+    }
+
+    pub fn edge(dark: bool) -> Argb {
+        if dark {
+            Argb {
+                a: 0x50,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            }
+        } else {
+            Argb {
+                a: 0x30,
+                r: 0x00,
+                g: 0x00,
+                b: 0x00,
+            }
+        }
+    }
+
+    /// The base blended with the wash, as C# did it: integer division for the alpha, and
+    /// colour channels truncated by the `(byte)` cast.
+    fn mix(tint: NookTint, dark: bool, base_alpha: u8, wash_alpha: u8) -> Argb {
+        let b = if dark {
+            Argb {
+                a: 0xFF,
+                r: 0x1C,
+                g: 0x1C,
+                b: 0x1E,
+            }
+        } else {
+            Argb {
+                a: 0xFF,
+                r: 0xF6,
+                g: 0xF6,
+                b: 0xF8,
+            }
+        };
+        let w = base(tint);
+        let t = f64::from(wash_alpha) / 255.0;
+        let channel =
+            |b: u8, w: u8| (f64::from(b) + f64::from(i32::from(w) - i32::from(b)) * t) as u8;
+        Argb {
+            a: (i32::from(base_alpha) + i32::from(wash_alpha) / 3).min(255) as u8,
+            r: channel(b.r, w.r),
+            g: channel(b.g, w.g),
+            b: channel(b.b, w.b),
+        }
+    }
+}

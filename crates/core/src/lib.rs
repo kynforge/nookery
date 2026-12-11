@@ -8,6 +8,7 @@ pub mod paths;
 pub mod placements;
 pub mod snapping;
 pub mod tidy;
+pub mod view;
 
 pub const APP_NAME: &str = "Nookery";
 
