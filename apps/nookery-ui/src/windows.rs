@@ -1138,7 +1138,7 @@ fn font_installed(family: &str) -> bool {
 }
 
 /// The window's HWND, once winit has made it (`None` on the testing backend).
-fn hwnd(window: &slint::Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+pub(crate) fn hwnd(window: &slint::Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     hwnd_of(&window.window_handle())
 }
 

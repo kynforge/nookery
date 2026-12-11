@@ -5,10 +5,10 @@
 // - A frameless 720 × 480 window with its own neon frame and title bar (close always there;
 //   Rust asks DWM for rounded corners). The whole window is the stage: a navy grid, a glass
 //   desk panel with a gradient haze, and three frosted glass nooks with neon edges.
-// - Two colour variants, no pink anywhere: "ice-ember" (cyan and blue neon, ember orange for
-//   the actions) and "ember" (ember neon, cyan only as a thin highlight).
-// - Dark is the hero and the default: Rust sets the dark scheme unless the light variant is
-//   asked for.
+// - "Ice and ember", which Matt picked: cyan and blue neon, ember orange for the actions. No
+//   pink anywhere.
+// - Dark is the hero and the default: Rust sets the dark scheme (a development build's
+//   sandbox can preview light with NOOKERY_THEME=Light).
 // - Motion, all of it a function of time so it can be filmed frame by frame: the grid powers
 //   on and the nooks materialise behind light trails when the window opens; icons stream into
 //   the nooks while installing and fly back out while uninstalling; the check mark lands with
@@ -16,14 +16,12 @@
 //   every screen is a still frame. Nothing reads the clock once a screen has settled, so an
 //   idle window draws nothing; only the installing and putting-back screens loop.
 //
-// No logic yet: Rust sets the screen and its data, and the buttons only call back.
+// No logic here: Rust (`src/setup/screens.rs`) sets the screen and its data, and the buttons
+// only call back.
 
 import { Palette, CheckBox, ScrollView } from "std-widgets.slint";
 import { Theme, Shell, NookeryWindow } from "theme.slint";
 import { FocusRing } from "looks.slint";
-
-// The colour variant.
-export enum SetupLook { ice-ember, ember }
 
 export enum SetupScreen {
     welcome,
@@ -40,6 +38,8 @@ export enum SetupScreen {
     // Run as administrator: refused.
     elevated,
     failed,
+    // Update or Reinstall: the running Nookery didn't close in time.
+    not-closed,
     licence,
     uninstall-confirm,
     putting-back,
@@ -149,78 +149,40 @@ global Palettes {
     out property <color> teal: #2dd4bf;
     out property <color> indigo: #6366f1;
 
-    public pure function pick(look: SetupLook, dark: bool) -> Glow {
-        if look == SetupLook.ice-ember {
-            return {
-                back-top: dark ? #060b1a : #f7f9fd,
-                back-mid: dark ? #0a1531 : #eef3fb,
-                back-bottom: dark ? #070e22 : #f4f7fc,
-                grid: dark ? #22d3ee : #0e7490,
-                haze-from: dark ? #22d3ee : #67e8f9,
-                haze-to: dark ? #3b82f6 : #93c5fd,
-                a-from: #2dd4bf,
-                a-to: #22d3ee,
-                b-from: #22d3ee,
-                b-to: #3b82f6,
-                c-from: #3b82f6,
-                c-to: #6366f1,
-                rule-from: #22d3ee,
-                rule-to: #3b82f6,
-                neon: dark ? 0.75 : 0.45,
-                glass: dark ? #0c1630a6 : #ffffffb3,
-                glass-shine: dark ? #ffffff1f : #ffffffe6,
-                nook-text: dark ? #e6f6ff : #0b1220,
-                icon: dark ? #d8ecff : #33435f,
-                trail: #22d3ee,
-                act-from: self.amber,
-                act-mid: self.orange,
-                act-to: self.red,
-                on-act: #1c0a00,
-                tick: dark ? #fbbf24 : #c2410c,
-                text: dark ? #eef6ff : #0b1220,
-                soft: dark ? #9fb2cf : #475569,
-                link: dark ? #67e8f9 : #0e7490,
-                caution: #f59e0b,
-                error: #ef4444,
-                frame-from: #22d3ee,
-                frame-to: #3b82f6,
-                secondary-edge: dark ? #22d3ee : #0e7490,
-            };
-        }
+    public pure function pick(dark: bool) -> Glow {
         return {
-            back-top: dark ? #080a18 : #fbf8f5,
-            back-mid: dark ? #0c1226 : #f6f1ec,
-            back-bottom: dark ? #090d1d : #faf7f3,
-            grid: dark ? #94a3b8 : #475569,
-            haze-from: dark ? #f97316 : #fdba74,
-            haze-to: dark ? #ef4444 : #fca5a5,
-            a-from: #f59e0b,
-            a-to: #f97316,
-            b-from: #f97316,
-            b-to: #ef4444,
-            c-from: #fb923c,
-            c-to: #f59e0b,
-            // Cyan, only as a thin highlight.
+            back-top: dark ? #060b1a : #f7f9fd,
+            back-mid: dark ? #0a1531 : #eef3fb,
+            back-bottom: dark ? #070e22 : #f4f7fc,
+            grid: dark ? #22d3ee : #0e7490,
+            haze-from: dark ? #22d3ee : #67e8f9,
+            haze-to: dark ? #3b82f6 : #93c5fd,
+            a-from: #2dd4bf,
+            a-to: #22d3ee,
+            b-from: #22d3ee,
+            b-to: #3b82f6,
+            c-from: #3b82f6,
+            c-to: #6366f1,
             rule-from: #22d3ee,
-            rule-to: #38bdf8,
-            neon: dark ? 0.8 : 0.45,
-            glass: dark ? #12142aa6 : #ffffffb3,
-            glass-shine: dark ? #ffffff1a : #ffffffe6,
-            nook-text: dark ? #fff3e6 : #1c1208,
-            icon: dark ? #ffe8d1 : #5b3b22,
-            trail: #f97316,
+            rule-to: #3b82f6,
+            neon: dark ? 0.75 : 0.45,
+            glass: dark ? #0c1630a6 : #ffffffb3,
+            glass-shine: dark ? #ffffff1f : #ffffffe6,
+            nook-text: dark ? #e6f6ff : #0b1220,
+            icon: dark ? #d8ecff : #33435f,
+            trail: #22d3ee,
             act-from: self.amber,
             act-mid: self.orange,
             act-to: self.red,
             on-act: #1c0a00,
             tick: dark ? #fbbf24 : #c2410c,
-            text: dark ? #fff7ef : #1c1208,
-            soft: dark ? #c3b2a3 : #5c4a3d,
-            link: dark ? #fbbf24 : #b45309,
+            text: dark ? #eef6ff : #0b1220,
+            soft: dark ? #9fb2cf : #475569,
+            link: dark ? #67e8f9 : #0e7490,
             caution: #f59e0b,
             error: #ef4444,
-            frame-from: #f59e0b,
-            frame-to: #ef4444,
+            frame-from: #22d3ee,
+            frame-to: #3b82f6,
             secondary-edge: dark ? #22d3ee : #0e7490,
         };
     }
@@ -977,22 +939,15 @@ component TitleBar inherits Rectangle {
         HorizontalLayout {
             padding-left: 16px;
             spacing: 10px;
-            // The mark: three small lit nooks.
-            HorizontalLayout {
+            // The mark: the app icon (B, "Stacked nooks").
+            VerticalLayout {
                 horizontal-stretch: 0;
                 alignment: center;
-                spacing: 2px;
-                for n in 3: VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 5px;
-                        height: 10px;
-                        border-radius: 1.5px;
-                        border-width: 1px;
-                        border-color: n == 0 ? root.g.a-from : n == 1 ? root.g.b-from : root.g.c-from;
-                        drop-shadow-blur: 4px;
-                        drop-shadow-color: n == 0 ? root.g.a-from : n == 1 ? root.g.b-from : root.g.c-from;
-                    }
+                Image {
+                    width: 16px;
+                    height: 16px;
+                    source: @image-url("../../../assets/icon/nookery-b.png");
+                    accessible-role: none;
                 }
             }
             Text {
@@ -1051,7 +1006,6 @@ export component SetupWindow inherits NookeryWindow {
     width: 720px;
     height: 480px;
     no-frame: true;
-    in property <SetupLook> look;
     in property <SetupScreen> screen;
     // This setup's version, and the installed one it updates or meets.
     in property <string> version;
@@ -1079,7 +1033,7 @@ export component SetupWindow inherits NookeryWindow {
     // Close, or Esc: Cancel.
     callback close-clicked();
 
-    property <Glow> g: Palettes.pick(root.look, root.dark);
+    property <Glow> g: Palettes.pick(root.dark);
     // The clocks. Once a screen has settled nothing reads animation-tick(), so an idle
     // window draws nothing.
     property <duration> opened;
@@ -1200,7 +1154,7 @@ export component SetupWindow inherits NookeryWindow {
         if s == SetupScreen.updated {
             return {
                 heading: "Nookery is up to date",
-                body: "Nookery " + root.other-version + " is running. Find it in the tray by the clock.",
+                body: "Nookery " + root.other-version + " is installed. Your nooks are as you left them.",
                 art: SetupArt.ready,
                 tidy: true,
                 primary: "Close",
@@ -1231,6 +1185,16 @@ export component SetupWindow inherits NookeryWindow {
                 art: SetupArt.error,
                 primary: "Close",
                 secondary: "Copy details",
+            };
+        }
+        if s == SetupScreen.not-closed {
+            return {
+                heading: "Nookery is still running",
+                body: "Nookery didn\u{2019}t close. Close it from the tray and try again.",
+                art: SetupArt.caution,
+                tidy: true,
+                primary: "Try again",
+                secondary: "Cancel",
             };
         }
         if s == SetupScreen.licence {

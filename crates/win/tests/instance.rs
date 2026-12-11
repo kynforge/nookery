@@ -179,3 +179,18 @@ fn a_panicking_callback_keeps_the_lock() {
     drop(first);
     assert!(Instance::acquire(&name, || {}, || {}).unwrap().is_some());
 }
+
+#[test]
+fn is_running_sees_a_holder_and_nothing_else() {
+    let name = unique("running");
+    assert!(!instance::is_running(&name));
+    let held = Instance::acquire(&name, || {}, || {}).unwrap().unwrap();
+    assert!(instance::is_running(&name));
+    // Asking doesn't take the lock from the holder or ask it to do anything.
+    assert!(instance::is_running(&name));
+    drop(held);
+    assert!(!instance::is_running(&name));
+    // ... and asking leaves the lock free for the next copy.
+    let again = Instance::acquire(&name, || {}, || {}).unwrap();
+    assert!(again.is_some());
+}

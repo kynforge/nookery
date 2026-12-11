@@ -19,7 +19,6 @@ measure = ["nookery-win/measure"]
 nookery-core = { path = "../../crates/core" }
 nookery-ipc = { path = "../../crates/ipc" }
 nookery-win = { path = "../../crates/win" }
-velopack = "=1.2.158"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

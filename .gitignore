@@ -1,1 +1,3 @@
 target/
+# tools/pack.ps1 writes release builds here; nothing in it is committed.
+dist/

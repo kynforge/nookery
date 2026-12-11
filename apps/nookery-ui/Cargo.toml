@@ -15,10 +15,16 @@ path = "src/lib.rs"
 [features]
 # A release build for measuring only, never shipped: it keeps `--measure-ui`.
 measure = []
+# The setup file (`tools/pack.ps1`): `nookery.exe` from NOOKERY_PAYLOAD (a path) is embedded,
+# so `--setup` can install it. Without it, `--setup` says there's no payload and exits 3
+# (a development build can name the payload at run time instead, with NOOKERY_PAYLOAD).
+setup = []
 
 [dependencies]
 nookery-core = { path = "../../crates/core" }
 nookery-ipc = { path = "../../crates/ipc" }
+# The install itself (setup mode only).
+nookery-win = { path = "../../crates/win" }
 # Software rendering only: femtovg and Skia aren't compiled in, so no GPU device can be made,
 # whatever SLINT_BACKEND says. The three Slint crates are pinned to one version.
 slint = { version = "=1.19.1", default-features = false, features = [
@@ -35,7 +41,12 @@ windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
@@ -62,4 +73,10 @@ windows-sys = { version = "0.101", features = [
 # stub `nookery.exe` that a lone `nookery-ui.exe` starts.
 [[test]]
 name = "windows"
+harness = false
+
+# Its own runner: Slint's components live on one thread, and the test binary doubles as the
+# stub `nookery.exe` that setup installs and starts.
+[[test]]
+name = "setup"
 harness = false

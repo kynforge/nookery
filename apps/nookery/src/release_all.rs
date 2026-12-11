@@ -3,8 +3,7 @@
 //! (`--release-all`) if Nookery won't open.
 //!
 //! The user's own items always come back. Shared shortcuts need the admin prompt; if it's
-//! declined (or, while uninstalling, not answered in time) they stay in their nook, recorded,
-//! rather than hidden with nothing to show them.
+//! declined they stay in their nook, recorded, rather than hidden with nothing to show them.
 //!
 //! A running copy of Nookery is closed first, and the lock held to the end, so no engine
 //! runs beside the release.
@@ -28,35 +27,21 @@ use std::time::{Duration, Instant};
 /// How long a running copy has to close for `--release-all`: long enough for it to finish
 /// what it's doing (an admin prompt it's waiting on, say).
 const CLOSE_WAIT: Duration = Duration::from_secs(15);
-/// The same while uninstalling, where it comes out of the hook's 25 s: at most 8 s, so the
-/// release's own admin prompt (for shared items) keeps most of the time Velopack allows.
-const CLOSE_WAIT_UNINSTALL: Duration = Duration::from_secs(8);
 /// The close request is made again this often while waiting.
 const CLOSE_RETRY: Duration = Duration::from_secs(1);
 
-/// 0 when everything is showing, otherwise 1. With a deadline, an admin prompt still
-/// unanswered then is given up on.
-pub fn run(deadline: Option<Duration>) -> i32 {
-    let deadline = deadline.map(|d| Instant::now() + d);
+/// 0 when everything is showing, otherwise 1.
+pub fn run() -> i32 {
     if places::is_sandbox() {
         log::line("Running in a sandbox (NOOKERY_SANDBOX).");
     }
-    log::line(if deadline.is_some() {
-        "Nookery is being uninstalled: putting everything back on the desktop."
-    } else {
-        "Putting everything back on the desktop (--release-all)."
-    });
+    log::line("Putting everything back on the desktop (--release-all).");
 
     // No 0.1.4 guard here, on purpose: a release only shows items listed in Nookery's own
     // journal, which is safe whether or not 0.1.4 is installed.
     //
     // Held to the end, so no copy starts while items are being shown.
-    let wait = if deadline.is_some() {
-        CLOSE_WAIT_UNINSTALL
-    } else {
-        CLOSE_WAIT
-    };
-    let _lock = match close_running(wait) {
+    let _lock = match close_running(CLOSE_WAIT) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             log::line("Nookery is still running and didn't close, so nothing was changed.");
@@ -71,7 +56,7 @@ pub fn run(deadline: Option<Duration>) -> i32 {
         }
     };
 
-    let done = match release(deadline) {
+    let done = match release() {
         Ok(Released::Everything) => {
             log::line("Everything is back on the desktop.");
             switch_off_start_with_windows();
@@ -135,7 +120,7 @@ enum Released {
     JournalReset,
 }
 
-fn release(deadline: Option<Instant>) -> std::io::Result<Released> {
+fn release() -> std::io::Result<Released> {
     let data = places::data_dir()?;
     let folders = places::desktop_folders()?;
     let layout_path = data.join("layout.json");
@@ -157,7 +142,7 @@ fn release(deadline: Option<Instant>) -> std::io::Result<Released> {
             folders: Box::new(move || folders.clone()),
             save_layout: Box::new(move |l| json_file::save(&layout_path, l)),
             save_journal: Box::new(move |j| json_file::save(&journal_path, j)),
-            run_admin: Box::new(move |hide, show| run_admin_before(deadline, hide, show)),
+            run_admin: Box::new(run_admin),
             keep_tidy: Box::new(|| false),
             clock: Box::new(Instant::now),
             log: Box::new(log::report),
@@ -177,8 +162,8 @@ fn release(deadline: Option<Instant>) -> std::io::Result<Released> {
     })
 }
 
-/// Runs the admin helper, giving up on an unanswered prompt at `deadline` when there is one.
-fn run_admin_before(deadline: Option<Instant>, hide: &[String], show: &[String]) -> bool {
+/// Runs the admin helper and waits for its answer.
+fn run_admin(hide: &[String], show: &[String]) -> bool {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -196,7 +181,7 @@ fn run_admin_before(deadline: Option<Instant>, hide: &[String], show: &[String])
         return false;
     }
     // An unanswered prompt's waiting thread is left behind; the list file goes either way.
-    match elevated::run_until(&exe, hide, show, deadline, log::report) {
+    match elevated::run_until(&exe, hide, show, None, log::report) {
         Outcome::Unanswered => {
             log::line("The admin prompt wasn't answered in time.");
             false

@@ -1,9 +1,11 @@
 // Compiles the .slint files with the Fluent style, and embeds nookery-ui.exe.manifest
 // (Per-Monitor v2 DPI awareness, Common Controls 6, asInvoker) in the `nookery-ui` binary
 // with the MSVC linker, as nookery.exe does. Then compiles nookery-ui.rc (the icon and the
-// exe's details) with embed-resource, which drives the Windows SDK's rc.exe.
+// exe's details) with embed-resource, which drives the Windows SDK's rc.exe. And gathers
+// setup's payload, `nookery.exe`, with the `setup` feature.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    setup_payload();
     // Debug builds keep Slint's element debug info, which the headless tests use to find
     // controls by their accessible names; release builds leave it out.
     let debug = std::env::var("PROFILE").as_deref() == Ok("debug");
@@ -63,4 +65,20 @@ fn write_version_header() {
     );
     let out = std::path::PathBuf::from(var("OUT_DIR")).join("nookery-version.h");
     std::fs::write(out, header).expect("write nookery-version.h");
+}
+
+/// With the `setup` feature, `NOOKERY_PAYLOAD` must name the `nookery.exe` to embed; its
+/// absolute path is passed on as `NOOKERY_PAYLOAD_EXE` for `include_bytes!`.
+fn setup_payload() {
+    println!("cargo:rerun-if-env-changed=NOOKERY_PAYLOAD");
+    if std::env::var_os("CARGO_FEATURE_SETUP").is_none() {
+        return;
+    }
+    let payload = std::env::var_os("NOOKERY_PAYLOAD")
+        .filter(|p| !p.is_empty())
+        .expect("the setup feature needs NOOKERY_PAYLOAD, the path of nookery.exe");
+    let payload = std::path::absolute(&payload).expect("NOOKERY_PAYLOAD is a path");
+    assert!(payload.is_file(), "NOOKERY_PAYLOAD names a file");
+    println!("cargo:rerun-if-changed={}", payload.display());
+    println!("cargo:rustc-env=NOOKERY_PAYLOAD_EXE={}", payload.display());
 }

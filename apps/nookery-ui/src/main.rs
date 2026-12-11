@@ -5,7 +5,7 @@
 use nookery_ipc::{PROTOCOL, ToMain};
 use nookery_ui::link::{HELLO_WAIT, Link, Session};
 use nookery_ui::windows::Windows;
-use nookery_ui::{Args, exit};
+use nookery_ui::{Args, exit, setup};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -66,7 +66,17 @@ fn install_panic_hook() {
 }
 
 fn run() -> i32 {
-    let Ok(args) = Args::parse(std::env::args().skip(1)) else {
+    // The setup modes, picked before anything else: they never run beside the windows.
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    if let Some(setup::Mode::Setup { silent }) = setup::mode(&raw, &exe_name) {
+        return run_setup(silent);
+    }
+
+    let Ok(args) = Args::parse(raw) else {
         return exit::BAD_ARGUMENTS;
     };
     #[cfg(any(debug_assertions, feature = "measure"))]
@@ -159,6 +169,21 @@ fn run() -> i32 {
         link.close(FLUSH_WAIT);
     }
     code
+}
+
+/// Setup, with its window or `--silent`ly.
+fn run_setup(silent: bool) -> i32 {
+    let setup = match setup::Setup::from_env() {
+        Ok(setup) => setup,
+        Err(code) => return code,
+    };
+    if silent {
+        return setup::run_silent(&setup);
+    }
+    if select_renderer().is_err() {
+        return setup::exit::FAILED;
+    }
+    setup::screens::run(setup)
 }
 
 /// Slint's winit backend with its software renderer, chosen in code so `SLINT_BACKEND` can't

@@ -679,3 +679,56 @@ fn a_release_that_leaves_shared_items_keeps_start_with_windows() {
     assert!(hider::is_hidden(&s), "the shared item stays in its nook");
     assert!(run_value(&sb).is_some());
 }
+
+#[test]
+fn nookery_no_longer_links_velopack() {
+    let tree = Command::new(env!("CARGO"))
+        .args(["tree", "-p", "nookery", "-e", "normal", "--prefix", "none"])
+        .args(["--locked", "--offline"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run cargo tree");
+    assert!(tree.status.success(), "cargo tree failed");
+    let tree = String::from_utf8_lossy(&tree.stdout);
+    assert!(tree.lines().any(|l| l.starts_with("nookery-win ")));
+    assert!(!tree.to_ascii_lowercase().contains("velopack"));
+}
+
+#[test]
+fn velopacks_uninstall_argument_is_just_an_unknown_argument() {
+    // The normal start's rules: a development build needs a sandbox, and exits before
+    // touching anything without one, whatever else it was given.
+    let local = tempfile::Builder::new()
+        .prefix("nookery-local-")
+        .tempdir()
+        .unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_nookery"))
+        .arg("--veloapp-uninstall")
+        .env_remove("NOOKERY_SANDBOX")
+        .env("LOCALAPPDATA", local.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(fs::read_dir(local.path()).unwrap().count(), 0);
+
+    // In a sandbox it is an ordinary start: with Nooks 0.1.4 installed and no UI it exits 2,
+    // as a start with no arguments does, rather than running an uninstall hook.
+    let sb = sandbox();
+    let old = sb.path().join("old");
+    fs::create_dir_all(old.join("Clearpane.Nooks").join("current")).unwrap();
+    fs::write(
+        old.join("Clearpane.Nooks")
+            .join("current")
+            .join("Nooks.exe"),
+        b"",
+    )
+    .unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_nookery"))
+        .args(["--veloapp-uninstall", "--background"])
+        .env("NOOKERY_SANDBOX", sb.path())
+        .env("NOOKERY_OLD_NOOKS_ROOT", &old)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+    assert!(!sb.path().join("data").exists());
+}

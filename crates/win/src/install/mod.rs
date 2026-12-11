@@ -16,6 +16,7 @@
 
 pub mod files;
 pub mod motw;
+pub mod old_nooks;
 pub mod registry;
 pub mod shortcut;
 

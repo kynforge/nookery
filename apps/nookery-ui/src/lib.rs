@@ -9,9 +9,12 @@
 //!   never creates a GPU device.
 //! - Started on its own (no `--parent`), it starts `nookery.exe` from its own folder and exits;
 //!   that launch then opens Settings.
+//! - It is also the setup file ([`setup`]): `--setup [--silent]`, or run with no arguments
+//!   under any other name (`Nookery-Setup-<version>.exe`).
 
 pub mod link;
 pub mod present;
+pub mod setup;
 pub mod windows;
 pub mod words;
 

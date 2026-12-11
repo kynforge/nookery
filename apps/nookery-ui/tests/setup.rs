@@ -1,42 +1,62 @@
-//! The installer's screens (`ui/setup.slint`, look C "Night shift"), rendered offscreen with
-//! Slint's software renderer in both colour variants, dark and light, at 100% and 150%.
+//! Setup (`nookery-ui.exe --setup`): its flow, the install it does, and its screens.
 //!
-//! - Always: every screen's words fit below the stage in the fixed 720 × 480 window, so no text
-//!   is clipped. (In a layout, a Text's minimum is its whole line when it doesn't wrap, and its
-//!   longest word and wrapped height when it does, so a layout whose minimum fits clips
-//!   nothing.) With motion off every screen is a still frame, and a settled screen draws
-//!   nothing more.
-//! - With `NOOKERY_SETUP_SHOTS=<folder>`: every render is saved there as a PNG, with a sheet per
-//!   variant (`installer-C2-<variant>.png`: the flow left to right, dark on top, light below)
-//!   and a 20 fps film of the dark flow (`installer-C2-<variant>.gif`). Each film's frame cost
-//!   at 150% goes to stderr. Nothing is written without it. (Run it with `--release`: the GIF
-//!   encoder is slow unoptimised.)
+//! - **The flow**, headless: [`Flow`] on Slint's software renderer offscreen, over a sandbox
+//!   install root (`<temp>\install\programs`, `start-menu`, `registry.json`). Install, Reinstall,
+//!   Update (a running sandbox Nookery is closed and started again), a newer version, run as
+//!   administrator, and a failure injected mid-install.
+//! - **The exe**, run for real with `NOOKERY_SANDBOX` and `NOOKERY_PAYLOAD`: `--setup --silent`
+//!   installs, and the installed `nookery-ui.exe` has no Mark of the Web though the setup file
+//!   had one; with no payload it says so and exits 3; a faked elevated token changes nothing.
+//! - **The screens**: every screen's words fit below the stage in the fixed 720 × 480 window,
+//!   dark and light, at 100% and 150%, so no text is clipped. (In a layout, a Text's minimum
+//!   is its whole line when it doesn't wrap, and its longest word and wrapped height when it
+//!   does, so a layout whose minimum fits clips nothing.) With motion off every screen is a
+//!   still frame, and a settled screen draws nothing more.
+//! - With `NOOKERY_SETUP_SHOTS=<folder>`: every render is saved there as a PNG, with a sheet
+//!   (`installer-final.png`: the flow left to right, dark on top, light below) and a 20 fps film
+//!   of the dark flow (`installer-final.gif`). The film's frame cost at 150% goes to stderr.
+//!   Nothing is written without it. (Run it with `--release`: the GIF encoder is slow
+//!   unoptimised; the flow tests need a debug build's sandbox rules and are skipped there.)
 //!
-//! One test function: Slint's platform is set once per process, and its components live on
-//! one thread.
+//! No test touches the real install places: the install module's counters of real folder
+//! lookups and real `HKCU` opens are checked to be 0 at the end.
+//!
+//! Its own runner (no libtest): Slint's platform is set once per process and its components
+//! live on one thread. Copied into a folder as `nookery.exe`, the binary is the stub Nookery
+//! that setup installs and starts: it appends `start [<arguments>]` to `NOOKERY_STUB_LOG`, and
+//! with `NOOKERY_STUB_HOLD` holds the sandbox's single-instance lock until it's asked to exit.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nookery_ui::ui::{SetupLook, SetupScreen, SetupWindow, Shell};
+use i_slint_backend_testing::{ElementHandle, ElementRoot};
+use nookery_core::release::Version;
+use nookery_ui::setup::screens::{Flow, INSTALLING_AT_LEAST};
+use nookery_ui::setup::{self, OwnedPayload, Setup};
+use nookery_ui::ui::{SetupScreen, SetupWindow, Shell};
+use nookery_win::install::{self, Payload, motw, registry};
+use nookery_win::instance::{self, Instance};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, PhysicalSize, PlatformError, Rgb8Pixel};
+use tempfile::TempDir;
 
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 480.0;
 /// The films' frame time: 20 fps.
 const FRAME_MS: u64 = 50;
-
-const LOOKS: [(SetupLook, &str); 2] = [
-    (SetupLook::IceEmber, "C2-ice-ember"),
-    (SetupLook::Ember, "C2-ember"),
-];
+/// The shots' name.
+const NAME: &str = "final";
 
 /// Every screen, with its file name.
-const SCREENS: [(SetupScreen, &str); 16] = [
+const SCREENS: [(SetupScreen, &str); 17] = [
     (SetupScreen::Welcome, "01-welcome"),
     (SetupScreen::WelcomeOldNooks, "02-welcome-0.1.4"),
     (SetupScreen::Installing, "03-installing"),
@@ -47,12 +67,13 @@ const SCREENS: [(SetupScreen, &str); 16] = [
     (SetupScreen::NewerInstalled, "08-newer-installed"),
     (SetupScreen::Elevated, "09-elevated"),
     (SetupScreen::Failed, "10-failed"),
-    (SetupScreen::Licence, "11-licence"),
-    (SetupScreen::UninstallConfirm, "12-uninstall-confirm"),
-    (SetupScreen::PuttingBack, "13-putting-back"),
-    (SetupScreen::Uninstalled, "14-uninstalled"),
-    (SetupScreen::StillHidden, "15-still-hidden"),
-    (SetupScreen::ReleaseFailed, "16-release-failed"),
+    (SetupScreen::NotClosed, "11-not-closed"),
+    (SetupScreen::Licence, "12-licence"),
+    (SetupScreen::UninstallConfirm, "13-uninstall-confirm"),
+    (SetupScreen::PuttingBack, "14-putting-back"),
+    (SetupScreen::Uninstalled, "15-uninstalled"),
+    (SetupScreen::StillHidden, "16-still-hidden"),
+    (SetupScreen::ReleaseFailed, "17-release-failed"),
 ];
 
 /// The sheet's flow, left to right.
@@ -66,32 +87,181 @@ const SHEET: [SetupScreen; 7] = [
     SetupScreen::Uninstalled,
 ];
 
-/// The film: each screen and how long it shows. `true`: a new window opens (its intro plays).
-const FILM: [(SetupScreen, u64, bool); 6] = [
-    (SetupScreen::Welcome, 3000, true),
-    (SetupScreen::Installing, 2200, false),
-    (SetupScreen::Finished, 2600, false),
+/// The uninstall half of the film: each screen and how long it shows. `true`: a new window
+/// opens (its intro plays). The install half is the real flow.
+const FILM: [(SetupScreen, u64, bool); 3] = [
     (SetupScreen::UninstallConfirm, 2200, true),
     (SetupScreen::PuttingBack, 2600, false),
     (SetupScreen::Uninstalled, 2600, false),
 ];
 
+fn main() {
+    let me = std::env::current_exe().expect("the test's own path");
+    if me
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("nookery.exe"))
+    {
+        stub();
+        return;
+    }
+    slint::platform::set_platform(Box::new(Offscreen)).expect("the first platform");
+
+    let mut tests: Vec<(&str, fn())> = vec![
+        (
+            "setup_mode_comes_from_the_arguments_and_the_name",
+            setup_mode_comes_from_the_arguments_and_the_name,
+        ),
+        (
+            "every_setup_screen_fits_moves_and_settles",
+            every_setup_screen_fits_moves_and_settles,
+        ),
+    ];
+    // The flow and the exe need a debug build's sandbox rules.
+    if cfg!(debug_assertions) {
+        tests.extend([
+            (
+                "install_goes_welcome_installing_finish_and_opens_nookery",
+                install_goes_welcome_installing_finish_and_opens_nookery as fn(),
+            ),
+            (
+                "the_same_version_is_already_installed_and_reinstall_repairs",
+                the_same_version_is_already_installed_and_reinstall_repairs,
+            ),
+            (
+                "an_older_version_updates_closing_and_restarting_nookery",
+                an_older_version_updates_closing_and_restarting_nookery,
+            ),
+            (
+                "a_newer_version_offers_no_install",
+                a_newer_version_offers_no_install,
+            ),
+            (
+                "run_as_administrator_is_refused_and_changes_nothing",
+                run_as_administrator_is_refused_and_changes_nothing,
+            ),
+            (
+                "a_failure_mid_install_shows_codes_only_and_changes_nothing",
+                a_failure_mid_install_shows_codes_only_and_changes_nothing,
+            ),
+            (
+                "the_licence_shows_in_place_with_back",
+                the_licence_shows_in_place_with_back,
+            ),
+            (
+                "with_0_1_4_installed_welcome_says_nookery_will_wait",
+                with_0_1_4_installed_welcome_says_nookery_will_wait,
+            ),
+            (
+                "silent_setup_installs_without_the_mark_of_the_web",
+                silent_setup_installs_without_the_mark_of_the_web,
+            ),
+            (
+                "without_a_payload_setup_says_so_and_exits_3",
+                without_a_payload_setup_says_so_and_exits_3,
+            ),
+            (
+                "a_faked_elevated_silent_setup_changes_nothing",
+                a_faked_elevated_silent_setup_changes_nothing,
+            ),
+        ]);
+    }
+    let filter: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    let mut failed = Vec::new();
+    let mut ran = 0;
+    for (name, test) in tests {
+        if !filter.is_empty() && !filter.iter().any(|f| name.contains(f.as_str())) {
+            continue;
+        }
+        ran += 1;
+        eprint!("test {name} ... ");
+        match catch_unwind(AssertUnwindSafe(test)) {
+            Ok(()) => eprintln!("ok"),
+            Err(_) => {
+                eprintln!("FAILED");
+                failed.push(name);
+            }
+        }
+    }
+    assert_eq!(
+        install::real_folder_lookups(),
+        0,
+        "a real known folder was looked up"
+    );
+    assert_eq!(registry::real_opens(), 0, "a real HKCU key was opened");
+    eprintln!("\n{ran} ran, {} failed", failed.len());
+    if !failed.is_empty() {
+        eprintln!("failed: {failed:#?}");
+        std::process::exit(101);
+    }
+}
+
+// ---- the stub Nookery ----------------------------------------------------------------------
+
+/// Copied as `nookery.exe`: records its start, and with `NOOKERY_STUB_HOLD` holds the
+/// sandbox's lock as a running Nookery does until it's asked to exit (or a minute passes).
+fn stub() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let log = std::env::var_os("NOOKERY_STUB_LOG").map(PathBuf::from);
+    let note = |line: &str| {
+        if let Some(log) = &log {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .expect("the stub's log");
+            writeln!(f, "{line}").expect("write the stub's log");
+        }
+    };
+    note(&format!("start [{}]", args.join(" ")));
+    let Some(sandbox) = std::env::var_os("NOOKERY_SANDBOX") else {
+        return;
+    };
+    if std::env::var_os("NOOKERY_STUB_HOLD").is_none() {
+        return;
+    }
+    let (asked, exit) = std::sync::mpsc::channel();
+    let name = instance::sandbox_name(Path::new(&sandbox));
+    if let Ok(Some(held)) = Instance::acquire(
+        &name,
+        || {},
+        move || {
+            let _ = asked.send(());
+        },
+    ) {
+        let _ = exit.recv_timeout(Duration::from_secs(60));
+        drop(held);
+        note("exit");
+    }
+}
+
+// ---- the offscreen platform ----------------------------------------------------------------
+
 thread_local! {
     /// Slint's clock, in ms: moved on by hand.
     static CLOCK: Cell<u64> = const { Cell::new(0) };
+    /// The window most recently made.
+    static WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
 }
 
-struct Offscreen {
-    window: Rc<MinimalSoftwareWindow>,
-}
+struct Offscreen;
 
 impl Platform for Offscreen {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        Ok(self.window.clone())
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        window.set_size(PhysicalSize::new(WIDTH as u32, HEIGHT as u32));
+        WINDOW.with(|w| *w.borrow_mut() = Some(window.clone()));
+        Ok(window)
     }
     fn duration_since_start(&self) -> Duration {
         Duration::from_millis(CLOCK.with(Cell::get))
     }
+}
+
+fn window() -> Rc<MinimalSoftwareWindow> {
+    WINDOW.with(|w| w.borrow().clone().expect("a window was made"))
 }
 
 /// Moves the clock on in frame steps, running timers, change handlers and animations.
@@ -107,44 +277,6 @@ fn tick(ms: u64) {
         }
     }
 }
-
-/// How long after a screen shows its still is taken: mid-stream for the moving screens, so
-/// the sheet shows the show; settled for the rest.
-fn still_at(screen: SetupScreen) -> u64 {
-    match screen {
-        SetupScreen::Installing | SetupScreen::PuttingBack => 1_100,
-        SetupScreen::Finished | SetupScreen::Uninstalled => 650,
-        _ => 3_000,
-    }
-}
-
-/// The fake data each screen shows.
-fn show(ui: &SetupWindow, screen: SetupScreen) {
-    ui.set_screen(screen);
-    ui.set_version("1.0.0".into());
-    ui.set_other_version(
-        match screen {
-            SetupScreen::Update | SetupScreen::Updated => "1.1.0",
-            SetupScreen::NewerInstalled => "1.2.0",
-            _ => "",
-        }
-        .into(),
-    );
-    ui.set_items(37);
-    ui.set_shared(3);
-    ui.set_code("0x80070005".into());
-    ui.set_progress(0.4);
-    ui.set_step("Copying Nookery\u{2026}".into());
-    ui.set_remove_settings(screen == SetupScreen::Uninstalled);
-    ui.set_licence_text(LICENCE.into());
-}
-
-const LICENCE: &str = "Nookery \u{00A9} 2026 Matt Kynaston.\n\n\
-Third-party notices\n\n\
-Nookery is built with these open-source parts, each under its own licence:\n\n\
-Slint (GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0), windows-sys (MIT OR Apache-2.0), \
-serde (MIT OR Apache-2.0), and the other crates listed in THIRD-PARTY-NOTICES.txt, with \
-their full texts.";
 
 /// A frame, as packed RGB.
 #[derive(Clone, PartialEq)]
@@ -189,15 +321,590 @@ fn set_dark(ui: &SetupWindow, dark: bool) {
         .set_scheme_override(if dark { 2 } else { 1 });
 }
 
-#[test]
+// ---- the flow, headless --------------------------------------------------------------------
+
+/// A throwaway sandbox, with the stub's log in it. Setup's places are `<sandbox>\install\…`.
+struct Sandbox {
+    dir: TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Sandbox {
+        let dir = tempfile::Builder::new()
+            .prefix("nookery-setup-")
+            .tempdir()
+            .expect("a sandbox");
+        // The stubs this process starts (through setup) find their sandbox and log here.
+        // SAFETY: the runner is one thread; setup's work threads read no environment.
+        unsafe {
+            std::env::set_var("NOOKERY_SANDBOX", dir.path());
+            std::env::set_var("NOOKERY_STUB_LOG", dir.path().join("stub.log"));
+            std::env::remove_var("NOOKERY_STUB_HOLD");
+        }
+        Sandbox { dir }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn setup(&self, version: &str) -> Setup {
+        Setup {
+            sandbox: Some(self.path().to_owned()),
+            payload: payload(),
+            version: version.parse().unwrap(),
+            elevated: false,
+            old_nooks: false,
+            instance: instance::sandbox_name(self.path()),
+            fail_rename_at: None,
+        }
+    }
+
+    fn places(&self) -> install::Places {
+        install::places(true, Some(self.path())).unwrap()
+    }
+
+    fn installed_version(&self) -> Option<Version> {
+        install::installed(&self.places()).map(|i| i.version)
+    }
+
+    /// Installs `version` directly, as an earlier setup would have.
+    fn install(&self, version: &str) {
+        let p = payload();
+        install::install(
+            &self.places(),
+            &Payload {
+                nookery: &p.nookery,
+                nookery_ui: &p.nookery_ui,
+                licence: p.licence,
+                notices: p.notices,
+            },
+            &version.parse().unwrap(),
+            &mut |_| {},
+        )
+        .unwrap();
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.places().dir()
+    }
+
+    fn stub_log(&self) -> String {
+        std::fs::read_to_string(self.path().join("stub.log")).unwrap_or_default()
+    }
+
+    /// Waits for the stub's log to hold `starts` starts.
+    fn wait_for_starts(&self, starts: usize) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = self.stub_log();
+            if log.lines().filter(|l| l.starts_with("start")).count() >= starts {
+                return log;
+            }
+            assert!(Instant::now() < deadline, "the stub didn't start: {log:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Every file under the sandbox's install root and data folder, with its bytes and time.
+    fn snapshot(&self) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+        let mut all = BTreeMap::new();
+        for root in ["install", "data"] {
+            walk(&self.path().join(root), &mut all);
+        }
+        all
+    }
+}
+
+fn walk(dir: &Path, all: &mut BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            all.insert(path.clone(), (Vec::new(), std::time::UNIX_EPOCH));
+            walk(&path, all);
+        } else {
+            let modified = entry.metadata().unwrap().modified().unwrap();
+            all.insert(path.clone(), (std::fs::read(&path).unwrap(), modified));
+        }
+    }
+}
+
+/// The stub (this test binary) as `nookery.exe`, a little `nookery-ui.exe`, and the texts.
+fn payload() -> OwnedPayload {
+    OwnedPayload {
+        nookery: std::fs::read(std::env::current_exe().unwrap())
+            .unwrap()
+            .into(),
+        nookery_ui: b"nookery-ui.exe, for the tests".to_vec(),
+        licence: setup::LICENCE,
+        notices: setup::NOTICES,
+    }
+}
+
+/// Setup's window for `setup`, shown offscreen.
+fn open(setup: Setup) -> Flow {
+    let flow = Flow::new(Arc::new(setup), || {}).expect("the setup window");
+    flow.window().show().expect("shown offscreen");
+    tick(10);
+    flow
+}
+
+/// The labels of the controls showing.
+fn labels(flow: &Flow) -> Vec<String> {
+    flow.window()
+        .root_element()
+        .query_descendants()
+        .find_all()
+        .iter()
+        .filter_map(|e| e.accessible_label().map(|l| l.to_string()))
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn click(flow: &Flow, label: &str) {
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(flow.window(), label).collect();
+    assert!(!found.is_empty(), "no {label:?} among {:?}", labels(flow));
+    found[0].invoke_accessible_default_action();
+    tick(10);
+}
+
+/// Ticks (and waits, for the work's thread) until the screen is `screen`.
+fn wait_for(flow: &Flow, screen: SetupScreen) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while flow.screen() != screen {
+        assert!(
+            Instant::now() < deadline,
+            "still at {:?}, waiting for {screen:?}",
+            flow.screen()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        tick(30);
+    }
+}
+
+fn setup_mode_comes_from_the_arguments_and_the_name() {
+    use nookery_ui::setup::Mode;
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let ui = "nookery-ui.exe";
+    let named = "Nookery-Setup-1.0.0-rc.1.exe";
+    assert_eq!(
+        setup::mode(&args(&["--setup"]), ui),
+        Some(Mode::Setup { silent: false })
+    );
+    assert_eq!(
+        setup::mode(&args(&["--setup", "--silent"]), ui),
+        Some(Mode::Setup { silent: true })
+    );
+    assert_eq!(
+        setup::mode(&args(&["--silent", "--setup"]), named),
+        Some(Mode::Setup { silent: true })
+    );
+    // No arguments: setup under any name but nookery-ui.exe, in any case.
+    assert_eq!(setup::mode(&[], named), Some(Mode::Setup { silent: false }));
+    assert_eq!(setup::mode(&[], "Nookery-UI.EXE"), None);
+    // The window modes, and anything else, aren't setup.
+    assert_eq!(setup::mode(&args(&["--parent", "12"]), named), None);
+    assert_eq!(setup::mode(&args(&["--silent"]), named), None);
+    assert_eq!(setup::mode(&args(&["--setup", "--other"]), ui), None);
+}
+
+fn install_goes_welcome_installing_finish_and_opens_nookery() {
+    let sb = Sandbox::new();
+    let flow = open(sb.setup("1.0.0-rc.1"));
+    assert_eq!(flow.screen(), SetupScreen::Welcome);
+    assert_eq!(flow.window().get_page().primary, "Install");
+
+    let started = Instant::now();
+    click(&flow, "Install");
+    assert_eq!(flow.screen(), SetupScreen::Installing);
+    wait_for(&flow, SetupScreen::Finished);
+    assert!(
+        started.elapsed() >= INSTALLING_AT_LEAST,
+        "Installing flashed"
+    );
+    assert_eq!(flow.window().get_step(), "Done");
+
+    let dir = sb.dir();
+    for file in [
+        install::NOOKERY_EXE,
+        install::NOOKERY_UI_EXE,
+        install::LICENCE_FILE,
+        install::NOTICES_FILE,
+    ] {
+        assert!(dir.join(file).is_file(), "{file} installed");
+    }
+    assert!(sb.places().shortcut().is_file(), "the Start shortcut");
+    assert_eq!(sb.installed_version(), Some("1.0.0-rc.1".parse().unwrap()));
+    assert_eq!(sb.stub_log(), "", "nothing started yet");
+
+    click(&flow, "Open Nookery");
+    assert!(flow.is_closed(), "setup closes");
+    assert_eq!(flow.exit_code(), 0);
+    // The installed nookery.exe, with no arguments.
+    assert_eq!(sb.wait_for_starts(1).trim(), "start []");
+}
+
+fn the_same_version_is_already_installed_and_reinstall_repairs() {
+    let sb = Sandbox::new();
+    sb.install("1.0.0-rc.1");
+    let exe = sb.dir().join(install::NOOKERY_EXE);
+    std::fs::remove_file(&exe).unwrap();
+
+    let flow = open(sb.setup("1.0.0-rc.1"));
+    assert_eq!(flow.screen(), SetupScreen::AlreadyInstalled);
+    assert!(
+        flow.window()
+            .get_page()
+            .body
+            .contains("1.0.0-rc.1 is already installed"),
+        "{}",
+        flow.window().get_page().body
+    );
+    click(&flow, "Reinstall");
+    wait_for(&flow, SetupScreen::Finished);
+    assert_eq!(
+        std::fs::read(&exe).unwrap(),
+        std::fs::read(std::env::current_exe().unwrap()).unwrap(),
+        "nookery.exe repaired"
+    );
+    // Nothing was running, so nothing was started.
+    assert_eq!(sb.stub_log(), "");
+}
+
+fn an_older_version_updates_closing_and_restarting_nookery() {
+    let sb = Sandbox::new();
+    sb.install("0.9.0");
+    // The data folder and Start with Windows, which an update leaves alone.
+    let data = sb.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("layout.json"), b"{\"nooks\":[]}").unwrap();
+    let places = sb.places();
+    let run = registry::Value::String(format!(
+        "\"{}\" --background",
+        sb.dir().join(install::NOOKERY_EXE).display()
+    ));
+    places
+        .registry
+        .set(install::RUN_KEY, install::RUN_VALUE, &run)
+        .unwrap();
+    let data_before = std::fs::read(data.join("layout.json")).unwrap();
+    let data_time = std::fs::metadata(data.join("layout.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    // The old version, running.
+    let name = instance::sandbox_name(sb.path());
+    let mut running = Command::new(sb.dir().join(install::NOOKERY_EXE))
+        .env("NOOKERY_STUB_HOLD", "1")
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !instance::is_running(&name) {
+        assert!(Instant::now() < deadline, "the stub never took the lock");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let flow = open(sb.setup("1.0.0-rc.1"));
+    assert_eq!(flow.screen(), SetupScreen::Update);
+    assert_eq!(
+        flow.window().get_page().body,
+        "Update Nookery 0.9.0 to 1.0.0-rc.1."
+    );
+    // The copy started again holds the lock too, so the test can see it running.
+    // SAFETY: one thread.
+    unsafe { std::env::set_var("NOOKERY_STUB_HOLD", "1") };
+    click(&flow, "Update");
+    wait_for(&flow, SetupScreen::Updated);
+    unsafe { std::env::remove_var("NOOKERY_STUB_HOLD") };
+
+    // Closed, swapped, started again.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while running.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the old copy is still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let log = sb.wait_for_starts(2);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>()[..3],
+        ["start []", "exit", "start []"],
+        "{log}"
+    );
+    assert_eq!(sb.installed_version(), Some("1.0.0-rc.1".parse().unwrap()));
+    assert!(
+        flow.window()
+            .get_page()
+            .body
+            .contains("1.0.0-rc.1 is installed"),
+    );
+    // Untouched: the data folder's bytes and time, and the Run value.
+    assert_eq!(
+        std::fs::read(data.join("layout.json")).unwrap(),
+        data_before
+    );
+    assert_eq!(
+        std::fs::metadata(data.join("layout.json"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        data_time
+    );
+    assert_eq!(
+        places
+            .registry
+            .get(install::RUN_KEY, install::RUN_VALUE)
+            .unwrap(),
+        Some(run)
+    );
+
+    click(&flow, "Close");
+    assert!(flow.is_closed());
+    // The copy started again: asked to close, as an update would.
+    let lock = instance::close_running(&name, Duration::from_secs(10))
+        .unwrap()
+        .expect("the restarted stub closes");
+    drop(lock);
+}
+
+fn a_newer_version_offers_no_install() {
+    let sb = Sandbox::new();
+    sb.install("9.0.0");
+    let before = sb.snapshot();
+    let flow = open(sb.setup("1.0.0-rc.1"));
+    assert_eq!(flow.screen(), SetupScreen::NewerInstalled);
+    assert_eq!(
+        flow.window().get_page().body,
+        "A newer Nookery (9.0.0) is already installed."
+    );
+    let page = flow.window().get_page();
+    assert_eq!(page.primary, "Open Nookery");
+    assert_eq!(page.secondary, "");
+    for label in ["Install", "Update", "Reinstall"] {
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(flow.window(), label).count(),
+            0,
+            "no {label}"
+        );
+    }
+    assert!(sb.snapshot() == before, "nothing changed");
+}
+
+fn run_as_administrator_is_refused_and_changes_nothing() {
+    let sb = Sandbox::new();
+    let mut setup = sb.setup("1.0.0-rc.1");
+    setup.elevated = true;
+    let before = sb.snapshot();
+    let flow = open(setup);
+    assert_eq!(flow.screen(), SetupScreen::Elevated);
+    assert_eq!(flow.window().get_page().primary, "Close");
+    assert_eq!(flow.window().get_page().secondary, "");
+    // Enter is Close here.
+    click(&flow, "Close");
+    assert!(flow.is_closed());
+    assert_eq!(flow.exit_code(), 1);
+    assert!(sb.snapshot() == before, "nothing changed");
+    assert!(!sb.path().join("install").exists());
+}
+
+fn a_failure_mid_install_shows_codes_only_and_changes_nothing() {
+    for (installed, fail_at) in [(None, 2), (Some("0.9.0"), 2), (Some("0.9.0"), 4)] {
+        let sb = Sandbox::new();
+        // The two roots are there already, as on any Windows profile.
+        let places = sb.places();
+        std::fs::create_dir_all(&places.programs).unwrap();
+        std::fs::create_dir_all(&places.start_menu).unwrap();
+        if let Some(v) = installed {
+            sb.install(v);
+        }
+        let before = sb.snapshot();
+        let mut setup = sb.setup("1.0.0-rc.1");
+        setup.fail_rename_at = Some(fail_at);
+        let flow = open(setup);
+        click(&flow, flow.window().get_page().primary.as_str());
+        wait_for(&flow, SetupScreen::Failed);
+
+        let page = flow.window().get_page();
+        assert_eq!(page.body, "Nothing was changed.");
+        let code = flow.window().get_code().to_string();
+        assert!(
+            code.split('.').count() == 2 && code.split('.').all(|p| p.parse::<u32>().is_ok()),
+            "a code, not a message: {code:?}"
+        );
+        for text in [&page.heading, &page.body, &page.code] {
+            assert!(
+                !text.contains(['\\', '/', ':']) && !text.contains("rename"),
+                "no path or message: {text:?}"
+            );
+        }
+        assert_eq!(flow.exit_code(), 1);
+        // The sandbox as it was: no .new folder, no .old file, the same bytes and times.
+        let after = sb.snapshot();
+        assert!(
+            after == before,
+            "{installed:?}, rename {fail_at}: changed: {:?}",
+            after
+                .keys()
+                .filter(|k| !before.contains_key(*k))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            sb.installed_version(),
+            installed.map(|v| v.parse().unwrap())
+        );
+        click(&flow, "Close");
+        assert!(flow.is_closed());
+    }
+}
+
+fn the_licence_shows_in_place_with_back() {
+    let sb = Sandbox::new();
+    let flow = open(sb.setup("1.0.0-rc.1"));
+    click(&flow, "Licence and notices");
+    assert_eq!(flow.screen(), SetupScreen::Licence);
+    let text = flow.window().get_licence_text();
+    assert!(
+        text.contains("free software under the MIT licence"),
+        "{text}"
+    );
+    assert!(text.contains("slint "), "the packages are listed");
+    click(&flow, "Back");
+    assert_eq!(flow.screen(), SetupScreen::Welcome);
+}
+
+fn with_0_1_4_installed_welcome_says_nookery_will_wait() {
+    let sb = Sandbox::new();
+    let mut setup = sb.setup("1.0.0-rc.1");
+    setup.old_nooks = true;
+    let flow = open(setup);
+    assert_eq!(flow.screen(), SetupScreen::WelcomeOldNooks);
+    let page = flow.window().get_page();
+    assert_eq!(
+        page.alert,
+        "Clearpane Nooks 0.1.4 is installed. Nookery will wait until you uninstall it."
+    );
+    // It installs as usual: guard mode does the rest, and setup never touches 0.1.4.
+    assert_eq!(page.primary, "Install");
+}
+
+// ---- the exe -------------------------------------------------------------------------------
+
+/// `nookery-ui.exe`, copied as the setup file `Nookery-Setup-<v>.exe` into `<sandbox>\download`.
+fn setup_file(sb: &Sandbox) -> PathBuf {
+    let dir = sb.path().join("download");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("Nookery-Setup-{}.exe", setup::VERSION));
+    std::fs::copy(env!("CARGO_BIN_EXE_nookery-ui"), &file).unwrap();
+    file
+}
+
+fn silent(sb: &Sandbox, exe: &Path, payload: bool, elevated: bool) -> std::process::Output {
+    let mut command = Command::new(exe);
+    command
+        .args(["--setup", "--silent"])
+        .env("NOOKERY_SANDBOX", sb.path())
+        .env_remove("NOOKERY_FAKE_ELEVATED")
+        .env_remove("NOOKERY_PAYLOAD");
+    if payload {
+        command.env("NOOKERY_PAYLOAD", std::env::current_exe().unwrap());
+    }
+    if elevated {
+        command.env("NOOKERY_FAKE_ELEVATED", "1");
+    }
+    command.output().expect("run setup")
+}
+
+fn silent_setup_installs_without_the_mark_of_the_web() {
+    let sb = Sandbox::new();
+    let file = setup_file(&sb);
+    // Downloaded: the setup file carries the Mark of the Web.
+    let mut zone = file.as_os_str().to_owned();
+    zone.push(":Zone.Identifier");
+    std::fs::write(PathBuf::from(zone), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    assert!(motw::has_mark(&file));
+
+    let out = silent(&sb, &file, true, false);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let dir = sb.dir();
+    let ui = dir.join(install::NOOKERY_UI_EXE);
+    assert_eq!(std::fs::read(&ui).unwrap(), std::fs::read(&file).unwrap());
+    assert!(
+        !motw::has_mark(&ui),
+        "the installed nookery-ui.exe has no mark"
+    );
+    assert!(!motw::has_mark(&dir.join(install::NOOKERY_EXE)));
+    assert_eq!(
+        std::fs::read(dir.join(install::NOOKERY_EXE)).unwrap(),
+        std::fs::read(std::env::current_exe().unwrap()).unwrap()
+    );
+    assert!(dir.join(install::LICENCE_FILE).is_file());
+    assert!(dir.join(install::NOTICES_FILE).is_file());
+    assert!(sb.places().shortcut().is_file());
+    assert_eq!(
+        sb.installed_version(),
+        Some(setup::VERSION.parse().unwrap())
+    );
+    // Silent starts nothing.
+    assert_eq!(sb.stub_log(), "");
+}
+
+fn without_a_payload_setup_says_so_and_exits_3() {
+    let sb = Sandbox::new();
+    let file = setup_file(&sb);
+    let out = silent(&sb, &file, false, false);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("This build has no setup payload"));
+    assert!(!sb.path().join("install").exists());
+}
+
+fn a_faked_elevated_silent_setup_changes_nothing() {
+    let sb = Sandbox::new();
+    let file = setup_file(&sb);
+    let out = silent(&sb, &file, true, true);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!sb.path().join("install").exists());
+}
+
+// ---- the screens ---------------------------------------------------------------------------
+
+/// How long after a screen shows its still is taken: mid-stream for the moving screens, so
+/// the sheet shows the show; settled for the rest.
+fn still_at(screen: SetupScreen) -> u64 {
+    match screen {
+        SetupScreen::Installing | SetupScreen::PuttingBack => 1_100,
+        SetupScreen::Finished | SetupScreen::Uninstalled => 650,
+        _ => 3_000,
+    }
+}
+
+/// The fake data each screen shows.
+fn show(ui: &SetupWindow, screen: SetupScreen) {
+    ui.set_screen(screen);
+    ui.set_version("1.0.0".into());
+    ui.set_other_version(
+        match screen {
+            SetupScreen::Update | SetupScreen::Updated => "1.1.0",
+            SetupScreen::NewerInstalled => "1.2.0",
+            _ => "",
+        }
+        .into(),
+    );
+    ui.set_items(37);
+    ui.set_shared(3);
+    ui.set_code("2.32".into());
+    ui.set_progress(0.4);
+    ui.set_step("Copying Nookery\u{2026}".into());
+    ui.set_remove_settings(screen == SetupScreen::Uninstalled);
+    ui.set_licence_text(setup::LICENCE.into());
+}
+
 fn every_setup_screen_fits_moves_and_settles() {
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Offscreen {
-        window: window.clone(),
-    }))
-    .expect("the first platform");
     let ui = SetupWindow::new().expect("the setup window");
     ui.show().expect("shown offscreen");
+    let window = window();
 
     let shots = std::env::var_os("NOOKERY_SETUP_SHOTS").map(PathBuf::from);
     if let Some(dir) = &shots {
@@ -246,104 +953,120 @@ fn every_setup_screen_fits_moves_and_settles() {
 
     let mut misfits = Vec::new();
     let mut checked = 0;
-    for (look, name) in LOOKS {
-        ui.set_look(look);
-        // Two rows for the sheet: dark, then light.
-        let mut rows: Vec<Vec<Frame>> = Vec::new();
-        for dark in [true, false] {
-            set_dark(&ui, dark);
-            let mut row = Vec::new();
-            for scale in [1.0_f32, 1.5] {
-                set_scale(&window, scale);
-                for (screen, file) in SCREENS {
-                    show(&ui, screen);
-                    tick(still_at(screen));
-                    assert_eq!(ui.get_dark(), dark, "{name} {file}: the theme follows");
-                    let (w, h) = (ui.get_need_width(), ui.get_need_height());
-                    if w > WIDTH || h > HEIGHT {
-                        misfits.push(format!(
-                            "{name} {} {file} at {}%: needs {w}x{h}",
-                            if dark { "dark" } else { "light" },
-                            scale * 100.0
-                        ));
-                    }
-                    assert!(
-                        !ui.get_page().heading.is_empty(),
-                        "{name} {file}: every screen has a heading"
-                    );
-                    checked += 1;
-                    let Some(dir) = &shots else { continue };
-                    let frame = render(&window);
-                    let theme = if dark { "dark" } else { "light" };
-                    let percent = (scale * 100.0) as u32;
-                    write_png(
-                        &dir.join(format!("{name}-{theme}-{percent}-{file}.png")),
-                        &frame,
-                    );
-                    if scale == 1.0 && SHEET.contains(&screen) {
-                        row.push((SHEET.iter().position(|s| *s == screen), frame));
-                    }
+    // Two rows for the sheet: dark, then light.
+    let mut rows: Vec<Vec<Frame>> = Vec::new();
+    for dark in [true, false] {
+        set_dark(&ui, dark);
+        let mut row = Vec::new();
+        for scale in [1.0_f32, 1.5] {
+            set_scale(&window, scale);
+            for (screen, file) in SCREENS {
+                show(&ui, screen);
+                tick(still_at(screen));
+                assert_eq!(ui.get_dark(), dark, "{file}: the theme follows");
+                let (w, h) = (ui.get_need_width(), ui.get_need_height());
+                if w > WIDTH || h > HEIGHT {
+                    misfits.push(format!(
+                        "{} {file} at {}%: needs {w}x{h}",
+                        if dark { "dark" } else { "light" },
+                        scale * 100.0
+                    ));
+                }
+                assert!(
+                    !ui.get_page().heading.is_empty(),
+                    "{file}: every screen has a heading"
+                );
+                checked += 1;
+                let Some(dir) = &shots else { continue };
+                let frame = render(&window);
+                let theme = if dark { "dark" } else { "light" };
+                let percent = (scale * 100.0) as u32;
+                write_png(
+                    &dir.join(format!("{NAME}-{theme}-{percent}-{file}.png")),
+                    &frame,
+                );
+                if scale == 1.0 && SHEET.contains(&screen) {
+                    row.push((SHEET.iter().position(|s| *s == screen), frame));
                 }
             }
-            row.sort_by_key(|(i, _)| *i);
-            rows.push(row.into_iter().map(|(_, f)| f).collect());
         }
-        if let Some(dir) = &shots {
-            write_png(
-                &dir.join(format!("installer-{name}.png")),
-                &contact_sheet(&rows),
-            );
-            set_dark(&ui, true);
-            set_scale(&window, 1.5);
-            let cost = film(&ui, &window).1;
-            eprintln!(
-                "{name}: frame cost at 150%, full redraw: {:.1} ms average, {:.1} ms worst",
-                cost.iter().sum::<f64>() / cost.len() as f64,
-                cost.iter().cloned().fold(0.0, f64::max)
-            );
-            set_scale(&window, 1.0);
-            let (frames, _) = film(&ui, &window);
-            // Every tenth frame as a PNG too: GIF viewers differ, and the GIF's 256 colours band.
-            let stills = dir.join(format!("film-{name}"));
-            std::fs::create_dir_all(&stills).expect("the film's folder");
-            for (i, f) in frames.iter().enumerate().step_by(10) {
-                write_png(&stills.join(format!("{i:03}.png")), f);
-            }
-            write_gif(&dir.join(format!("installer-{name}.gif")), &frames);
-        }
+        row.sort_by_key(|(i, _)| *i);
+        rows.push(row.into_iter().map(|(_, f)| f).collect());
     }
-    assert_eq!(checked, LOOKS.len() * 2 * 2 * SCREENS.len());
+    assert_eq!(checked, 2 * 2 * SCREENS.len());
     assert!(misfits.is_empty(), "screens that don't fit: {misfits:#?}");
+    drop(ui);
+
+    let Some(dir) = &shots else { return };
+    write_png(
+        &dir.join(format!("installer-{NAME}.png")),
+        &contact_sheet(&rows),
+    );
+    let cost = film(1.5).1;
+    eprintln!(
+        "frame cost at 150%, full redraw: {:.1} ms average, {:.1} ms worst",
+        cost.iter().sum::<f64>() / cost.len() as f64,
+        cost.iter().cloned().fold(0.0, f64::max)
+    );
+    let (frames, _) = film(1.0);
+    // Every tenth frame as a PNG too: GIF viewers differ, and the GIF's 256 colours band.
+    let stills = dir.join(format!("film-{NAME}"));
+    std::fs::create_dir_all(&stills).expect("the film's folder");
+    for (i, f) in frames.iter().enumerate().step_by(10) {
+        write_png(&stills.join(format!("{i:03}.png")), f);
+    }
+    write_gif(&dir.join(format!("installer-{NAME}.gif")), &frames);
 }
 
-/// The dark flow, frame by frame: the frames, and each one's render time in ms.
-fn film(ui: &SetupWindow, window: &MinimalSoftwareWindow) -> (Vec<Frame>, Vec<f64>) {
+/// The dark flow at `scale`, frame by frame: the frames, and each one's render time in ms.
+/// The install half is the real flow, into a sandbox, with its window opening; the uninstall
+/// half (Task 8's) is the screens with fake data.
+fn film(scale: f32) -> (Vec<Frame>, Vec<f64>) {
     let mut frames = Vec::new();
     let mut cost = Vec::new();
+    let mut shoot = |window: &MinimalSoftwareWindow| {
+        tick(FRAME_MS);
+        let start = Instant::now();
+        frames.push(render(window));
+        cost.push(start.elapsed().as_secs_f64() * 1_000.0);
+    };
+
+    // Release builds have no sandbox rules: the flow is filmed only where it can run.
+    if cfg!(debug_assertions) {
+        let sb = Sandbox::new();
+        let flow = open(sb.setup(setup::VERSION));
+        let window = window();
+        set_dark(flow.window(), true);
+        set_scale(&window, scale);
+        flow.window().invoke_replay_intro();
+        for _ in 0..3_000 / FRAME_MS {
+            shoot(&window);
+        }
+        click(&flow, "Install");
+        // Real time passes for the work's thread; the film's clock moves a frame at a time.
+        let mut on_finish = 0;
+        while on_finish < 2_600 / FRAME_MS {
+            std::thread::sleep(Duration::from_millis(FRAME_MS));
+            shoot(&window);
+            if flow.screen() == SetupScreen::Finished {
+                on_finish += 1;
+            }
+        }
+        drop(flow);
+    }
+
+    let ui = SetupWindow::new().expect("the setup window");
+    ui.show().expect("shown offscreen");
+    let window = window();
+    set_dark(&ui, true);
+    set_scale(&window, scale);
     for (screen, ms, opens) in FILM {
-        show(ui, screen);
+        show(&ui, screen);
         if opens {
             ui.invoke_replay_intro();
         }
-        for f in 0..ms / FRAME_MS {
-            if screen == SetupScreen::Installing {
-                let p = (f * FRAME_MS) as f32 / 1_700.0;
-                ui.set_progress(p.min(1.0));
-                ui.set_step(
-                    if p < 0.45 {
-                        "Copying Nookery\u{2026}"
-                    } else if p < 0.9 {
-                        "Adding it to Start\u{2026}"
-                    } else {
-                        "Done"
-                    }
-                    .into(),
-                );
-            }
-            tick(FRAME_MS);
-            let start = Instant::now();
-            frames.push(render(window));
-            cost.push(start.elapsed().as_secs_f64() * 1_000.0);
+        for _ in 0..ms / FRAME_MS {
+            shoot(&window);
         }
     }
     (frames, cost)

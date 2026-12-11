@@ -21,8 +21,8 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, WAIT_ABANDONED_0, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, INFINITE, ReleaseMutex, SetEvent, WaitForMultipleObjects,
-    WaitForSingleObject,
+    CreateEventW, CreateMutexW, INFINITE, MUTEX_MODIFY_STATE, OpenMutexW, ReleaseMutex,
+    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 /// The running copy's hold on the lock, with its show and exit events watched on a thread.
@@ -131,6 +131,27 @@ pub fn close_running(name: &str, wait: Duration) -> io::Result<Option<InstanceGu
         })),
         WAIT_TIMEOUT => Ok(None),
         _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Whether a copy holds the lock now. Setup asks before an update, to start Nookery again
+/// afterwards only if it was running. A lock its holder abandoned (it crashed) is free.
+pub fn is_running(name: &str) -> bool {
+    let Ok(mutex) = Handle::new(unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+            0,
+            wide(&mutex_name(name)).as_ptr(),
+        )
+    }) else {
+        return false;
+    };
+    match unsafe { WaitForSingleObject(mutex.0, 0) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED_0 => {
+            unsafe { ReleaseMutex(mutex.0) };
+            false
+        }
+        _ => true,
     }
 }
 
