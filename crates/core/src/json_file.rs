@@ -24,7 +24,7 @@ pub fn load<T: DeserializeOwned>(path: &Path, fallback: impl FnOnce() -> T, log:
         Ok(Some(value)) => Ok(value),
         Ok(None) => Ok(fallback()),
         Err(e) => {
-            let _ = std::fs::rename(path, with_suffix(path, ".bad"));
+            retry_io(|| std::fs::rename(path, with_suffix(path, ".bad")))?;
             log(&format!(
                 "{name} was unreadable and has been reset ({category}). The old file is {name}.bad.",
                 name = file_name(path),
@@ -44,6 +44,18 @@ fn read_with_retries(path: &Path) -> io::Result<Vec<u8>> {
         }
         std::thread::sleep(Duration::from_millis(ms));
         result = std::fs::read(path);
+    }
+    result
+}
+
+fn retry_io(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut result = op();
+    for ms in RETRY_DELAYS_MS {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(ms));
+        result = op();
     }
     result
 }

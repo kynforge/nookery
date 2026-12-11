@@ -253,3 +253,21 @@ fn a_null_document_loads_the_fallback() {
     assert!(!path_for("layout.json.bad").exists());
     assert!(!logged.get());
 }
+
+#[test]
+fn an_unreadable_file_that_cannot_be_set_aside_is_an_error_and_stays() {
+    let (_dir, path_for) = sandbox();
+    let path = path_for("layout.json");
+    fs::write(&path, "{ not json").unwrap();
+    let log = std::cell::RefCell::new(Vec::<String>::new());
+
+    // Readable, but not renamable: load reaches the parse step, then cannot set the file aside.
+    let held = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+    let result = json_file::load(&path, Layout::default, &|m| log.borrow_mut().push(m.to_string()));
+    drop(held);
+
+    assert!(result.is_err());
+    assert!(log.borrow().is_empty());
+    assert!(!path_for("layout.json.bad").exists());
+    assert_eq!(fs::read(&path).unwrap(), b"{ not json");
+}
