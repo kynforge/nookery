@@ -210,20 +210,9 @@ pub fn nook_menu(nook: &Nook) -> Vec<Entry<NookCommand>> {
 /// The notice "Delete nook…" shows in the nook (0.1.4's `DeleteNook` question): its first
 /// button deletes, its second cancels.
 pub fn delete_nook_notice(nook: &Nook) -> Notice {
-    let n = nook.items.len();
-    let body = if nook.kind == NookKind::Folder {
-        "The folder itself and everything in it stay exactly where they are.".to_owned()
-    } else if n == 0 {
-        "It's empty.".to_owned()
-    } else {
-        format!(
-            "Its {n} item{} go back on your desktop.",
-            if n == 1 { "" } else { "s" }
-        )
-    };
     Notice {
-        title: format!("Delete \u{201C}{}\u{201D}?", nook.title),
-        body,
+        title: nookery_core::words::delete_title(&nook.title),
+        body: nookery_core::words::delete_body(nook.kind, nook.items.len()),
         buttons: vec!["Delete nook".to_owned(), "Cancel".to_owned()],
         // As 0.1.4's `ConfirmDialog`: the delete button is the accented one, but Enter
         // presses Cancel, so a stray Enter never deletes anything.

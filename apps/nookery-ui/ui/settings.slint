@@ -56,15 +56,18 @@ export global SettingsModel {
     in-out property <bool> start-with-windows;
     in property <bool> hidden-note;
     in property <string> stuck-note;
-    in property <int> default-look;
+    // Set here as soon as a look is picked; the next Status confirms it.
+    in-out property <int> default-look;
     in property <[LookCard]> looks-dark;
     in property <[LookCard]> looks-light;
     in property <string> about;
-    // The nook being renamed inline, by id ("" for none).
+    // The nook being renamed inline, by id ("" for none), and the title typed so far (kept
+    // here, so a row rebuilt by a new Status keeps it).
     in-out property <string> renaming;
+    in-out property <string> rename-draft;
     // General's scroll position, kept across updates.
     in-out property <length> general-scroll;
-    // The confirmation showing: "", "release" or "delete"; and the nook it is about.
+    // The confirmation showing: "", "release", "delete" or "looks"; and the nook it is about.
     in-out property <string> confirm;
     in-out property <string> confirm-id;
     in-out property <string> confirm-title;
@@ -83,6 +86,18 @@ export global SettingsModel {
     callback rename-nook(string, string);
     callback open-data-folder();
     callback open-log-folder();
+    // Esc with nothing else to cancel.
+    callback close-window();
+    // "Use Glass on all 4 nooks?": the look's name and how many nooks there are.
+    pure callback apply-look-title(string, int) -> string;
+}
+
+// A ring around a control that has the keyboard focus.
+component FocusRing inherits Rectangle {
+    in property <length> radius: 4px;
+    border-radius: root.radius;
+    border-width: 2px;
+    border-color: Palette.foreground;
 }
 
 component NavItem inherits Rectangle {
@@ -99,6 +114,16 @@ component NavItem inherits Rectangle {
     accessible-label: root.text;
     accessible-action-default => {
         root.clicked();
+    }
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
     }
     if root.selected: Rectangle {
         x: 0;
@@ -129,6 +154,7 @@ component NavItem inherits Rectangle {
             color: Palette.foreground;
         }
     }
+    if keys.has-focus: FocusRing { }
     touch := TouchArea {
         clicked => {
             root.clicked();
@@ -167,63 +193,99 @@ component SwitchCard inherits Card {
     }
 }
 
+// A nook's swatch, title and detail.
+component RowLabel inherits HorizontalLayout {
+    in property <NookRow> nook;
+    spacing: 8px;
+    VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 12px;
+            height: 12px;
+            border-radius: 3px;
+            background: root.nook.plain ? transparent : @linear-gradient(135deg, root.nook.swatch-from 0%, root.nook.swatch-to 100%);
+            border-width: root.nook.plain ? 1px : 0px;
+            border-color: Palette.border;
+        }
+    }
+    HorizontalLayout {
+        horizontal-stretch: 1;
+        spacing: 8px;
+        Text {
+            text: root.nook.title;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+            color: Palette.foreground;
+            horizontal-stretch: 0;
+        }
+        Text {
+            text: root.nook.detail;
+            vertical-alignment: center;
+            overflow: elide;
+            color: Palette.foreground.transparentize(0.3);
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// A nook's Settings, Rename and Delete.
+component RowButtons inherits HorizontalLayout {
+    in property <NookRow> nook;
+    spacing: 8px;
+    alignment: start;
+    Button {
+        text: "Settings";
+        accessible-label: "Settings for " + root.nook.title;
+        clicked => {
+            SettingsModel.page = root.nook.id;
+        }
+    }
+    Button {
+        text: "Rename";
+        accessible-label: "Rename " + root.nook.title;
+        clicked => {
+            SettingsModel.rename-draft = root.nook.title;
+            SettingsModel.renaming = root.nook.id;
+        }
+    }
+    Button {
+        text: "Delete";
+        accessible-label: "Delete " + root.nook.title;
+        clicked => {
+            SettingsModel.confirm-id = root.nook.id;
+            SettingsModel.confirm-title = root.nook.delete-title;
+            SettingsModel.confirm-body = root.nook.delete-body;
+            SettingsModel.confirm = "delete";
+        }
+    }
+}
+
+// A nook's row in "Your nooks". A narrow window puts the buttons under the title, so the
+// title keeps its room.
 component NookListRow inherits VerticalLayout {
     in property <NookRow> nook;
+    in property <bool> narrow;
     spacing: 4px;
-    if SettingsModel.renaming != root.nook.id: HorizontalLayout {
+    if SettingsModel.renaming != root.nook.id && !root.narrow: HorizontalLayout {
         spacing: 8px;
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 12px;
-                height: 12px;
-                border-radius: 3px;
-                background: root.nook.plain ? transparent : @linear-gradient(135deg, root.nook.swatch-from 0%, root.nook.swatch-to 100%);
-                border-width: root.nook.plain ? 1px : 0px;
-                border-color: Palette.border;
-            }
+        RowLabel {
+            nook: root.nook;
+            horizontal-stretch: 1;
+        }
+        RowButtons {
+            nook: root.nook;
+        }
+    }
+    if SettingsModel.renaming != root.nook.id && root.narrow: VerticalLayout {
+        spacing: 4px;
+        RowLabel {
+            nook: root.nook;
         }
         HorizontalLayout {
-            horizontal-stretch: 1;
-            spacing: 8px;
-            Text {
-                text: root.nook.title;
-                font-weight: 600;
-                vertical-alignment: center;
-                overflow: elide;
-                color: Palette.foreground;
-                horizontal-stretch: 0;
-            }
-            Text {
-                text: root.nook.detail;
-                vertical-alignment: center;
-                overflow: elide;
-                color: Palette.foreground.transparentize(0.3);
-                horizontal-stretch: 1;
-            }
-        }
-        Button {
-            text: "Settings";
-            accessible-label: "Settings for " + root.nook.title;
-            clicked => {
-                SettingsModel.page = root.nook.id;
-            }
-        }
-        Button {
-            text: "Rename";
-            accessible-label: "Rename " + root.nook.title;
-            clicked => {
-                SettingsModel.renaming = root.nook.id;
-            }
-        }
-        Button {
-            text: "Delete";
-            accessible-label: "Delete " + root.nook.title;
-            clicked => {
-                SettingsModel.confirm-id = root.nook.id;
-                SettingsModel.confirm-title = root.nook.delete-title;
-                SettingsModel.confirm-body = root.nook.delete-body;
-                SettingsModel.confirm = "delete";
+            padding-left: 20px;
+            RowButtons {
+                nook: root.nook;
             }
         }
     }
@@ -232,10 +294,12 @@ component NookListRow inherits VerticalLayout {
         edit := LineEdit {
             accessible-label: "New title for " + root.nook.title;
             horizontal-stretch: 1;
+            text <=> SettingsModel.rename-draft;
             init => {
-                self.text = root.nook.title;
                 self.focus();
-                self.select-all();
+                if self.text == root.nook.title {
+                    self.select-all();
+                }
             }
             accepted(text) => {
                 SettingsModel.renaming = "";
@@ -271,15 +335,17 @@ component NookListRow inherits VerticalLayout {
 component LookPreview inherits Rectangle {
     in property <LookCard> card;
     in property <bool> selected;
+    // The looks group has the keyboard focus, and this is its choice.
+    in property <bool> focused;
     callback clicked();
-    min-width: 88px;
+    min-width: 84px;
     horizontal-stretch: 1;
     height: 132px;
     border-radius: 8px;
     border-width: root.selected ? 2px : 1px;
     border-color: root.selected ? Palette.accent-background : Palette.border;
     background: touch.has-hover ? Palette.control-background : transparent;
-    accessible-role: button;
+    accessible-role: radio-button;
     accessible-label: root.card.name + " look";
     accessible-checkable: true;
     accessible-checked: root.selected;
@@ -356,6 +422,9 @@ component LookPreview inherits Rectangle {
         text: root.card.name;
         color: Palette.foreground;
     }
+    if root.focused: FocusRing {
+        radius: 8px;
+    }
     touch := TouchArea {
         clicked => {
             root.clicked();
@@ -363,18 +432,72 @@ component LookPreview inherits Rectangle {
     }
 }
 
-component LookRow inherits HorizontalLayout {
-    spacing: 8px;
-    for card in (Shell.dark ? SettingsModel.looks-dark : SettingsModel.looks-light): LookPreview {
-        card: card;
-        selected: card.look == SettingsModel.default-look;
-        clicked => {
-            SettingsModel.set-default-look(card.look);
+// The four looks, as one stop for Tab: the arrow keys move the choice.
+component LookRow inherits FocusScope {
+    in property <[LookCard]> cards;
+    focus-on-click: false;
+    accessible-role: radio-group;
+    accessible-label: "Look for new nooks";
+    function choose(look: int) {
+        SettingsModel.default-look = look;
+        SettingsModel.set-default-look(look);
+    }
+    key-pressed(event) => {
+        if event.text == Key.RightArrow || event.text == Key.DownArrow {
+            if SettingsModel.default-look < root.cards.length - 1 {
+                root.choose(SettingsModel.default-look + 1);
+            }
+            return accept;
+        }
+        if event.text == Key.LeftArrow || event.text == Key.UpArrow {
+            if SettingsModel.default-look > 0 {
+                root.choose(SettingsModel.default-look - 1);
+            }
+            return accept;
+        }
+        // Space and Enter pick the look in focus, which the arrows already picked.
+        if event.text == " " || event.text == Key.Return {
+            return accept;
+        }
+        reject
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        for card in root.cards: LookPreview {
+            card: card;
+            selected: card.look == SettingsModel.default-look;
+            focused: root.has-focus && self.selected;
+            clicked => {
+                root.choose(card.look);
+            }
         }
     }
 }
 
+component NewNookButton inherits Button {
+    text: "New nook";
+    clicked => {
+        SettingsModel.new-nook();
+    }
+}
+
+component NewFolderViewButton inherits Button {
+    text: "New folder view…";
+    clicked => {
+        SettingsModel.new-folder-view();
+    }
+}
+
+component TidyButton inherits Button {
+    text: "Tidy my desktop…";
+    clicked => {
+        SettingsModel.tidy();
+    }
+}
+
 component GeneralPage inherits ScrollView {
+    in property <bool> narrow;
+    in property <[LookCard]> looks;
     content-y <=> SettingsModel.general-scroll;
     VerticalLayout {
         width: root.visible-width;
@@ -404,28 +527,28 @@ component GeneralPage inherits ScrollView {
             }
             for row in SettingsModel.nooks: NookListRow {
                 nook: row;
+                narrow: root.narrow;
             }
-            HorizontalLayout {
+            if !root.narrow: HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
                 padding-top: 6px;
-                Button {
-                    text: "New nook";
-                    clicked => {
-                        SettingsModel.new-nook();
-                    }
+                NewNookButton { }
+                NewFolderViewButton { }
+                TidyButton { }
+            }
+            if root.narrow: VerticalLayout {
+                spacing: 8px;
+                padding-top: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    NewNookButton { }
+                    NewFolderViewButton { }
                 }
-                Button {
-                    text: "New folder view…";
-                    clicked => {
-                        SettingsModel.new-folder-view();
-                    }
-                }
-                Button {
-                    text: "Tidy my desktop…";
-                    clicked => {
-                        SettingsModel.tidy();
-                    }
+                HorizontalLayout {
+                    alignment: start;
+                    TidyButton { }
                 }
             }
         }
@@ -464,13 +587,16 @@ component GeneralPage inherits ScrollView {
             SecondaryText {
                 text: "New nooks, and the ones Tidy makes, start with this look. Each nook can change its own on its page.";
             }
-            LookRow { }
+            LookRow {
+                cards: root.looks;
+            }
             HorizontalLayout {
                 alignment: start;
                 Button {
                     text: "Use this look on every nook";
+                    enabled: SettingsModel.nooks.length > 0;
                     clicked => {
-                        SettingsModel.apply-look-to-all();
+                        SettingsModel.confirm = "looks";
                     }
                 }
             }
@@ -573,7 +699,7 @@ component AboutPage inherits ScrollView {
                 }
             }
             CaptionText {
-                text: "Third-party notices: the licences of the open-source parts Nookery is built from come with its installer.";
+                text: "The licences of the parts Nookery is built from will be listed here.";
             }
         }
         Card {
@@ -587,13 +713,18 @@ component AboutPage inherits ScrollView {
     }
 }
 
-// The confirmation over the page: a dimmed backdrop and a small card.
+// The confirmation over the page: a dimmed backdrop and a small card that acts as a dialog.
+// Cancel has the focus when it opens (so a stray Enter never says yes), Esc cancels, and Tab
+// stays on its two buttons. (Slint 1.19 has no dialog role: it is a named group.)
 component Confirm inherits Rectangle {
     in property <string> title;
     in property <string> body;
     in property <string> yes;
     callback answered(bool);
     background: #00000080;
+    init => {
+        cancel.focus();
+    }
     TouchArea { }
     Rectangle {
         width: min(420px, parent.width - 48px);
@@ -606,34 +737,54 @@ component Confirm inherits Rectangle {
         drop-shadow-color: #00000060;
         accessible-role: groupbox;
         accessible-label: root.title;
-        layout := VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
-            Text {
-                text: root.title;
-                font-size: 18px;
-                font-weight: 600;
-                wrap: word-wrap;
-                color: Palette.foreground;
-            }
-            SecondaryText {
-                text: root.body;
-            }
-            HorizontalLayout {
-                alignment: end;
-                spacing: 8px;
-                padding-top: 8px;
-                Button {
-                    text: root.yes;
-                    primary: true;
-                    clicked => {
-                        root.answered(true);
-                    }
+        accessible-description: root.body;
+        FocusScope {
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.answered(false);
+                    return accept;
                 }
-                Button {
-                    text: "Cancel";
-                    clicked => {
-                        root.answered(false);
+                if event.text == Key.Tab || event.text == Key.Backtab {
+                    if cancel.has-focus {
+                        ok.focus();
+                    } else {
+                        cancel.focus();
+                    }
+                    return accept;
+                }
+                reject
+            }
+            layout := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: root.title;
+                    font-size: 18px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    color: Palette.foreground;
+                }
+                SecondaryText {
+                    text: root.body;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    padding-top: 8px;
+                    ok := Button {
+                        text: root.yes;
+                        primary: true;
+                        clicked => {
+                            root.answered(true);
+                        }
+                    }
+                    cancel := Button {
+                        text: "Cancel";
+                        clicked => {
+                            root.answered(false);
+                        }
                     }
                 }
             }
@@ -645,89 +796,142 @@ export component SettingsWindow inherits NookeryWindow {
     window-title: "Nookery settings";
     natural-width: 720px;
     natural-height: 760px;
-    min-width: 560px;
+    // Wide enough for the four looks side by side; below `narrow` a nook's buttons go under
+    // its title.
+    min-width: 660px;
     min-height: 480px;
+    forward-focus: keys;
 
-    HorizontalLayout {
-        Rectangle {
-            width: 200px;
-            background: Palette.alternate-background;
-            ScrollView {
-                VerticalLayout {
-                    padding: 8px;
-                    spacing: 2px;
-                    alignment: start;
-                    NavItem {
-                        text: "General";
-                        selected: SettingsModel.page == "general";
-                        clicked => {
-                            SettingsModel.page = "general";
+    property <bool> narrow: root.width < 700px;
+    property <[LookCard]> looks: Shell.dark ? SettingsModel.looks-dark : SettingsModel.looks-light;
+    // A confirmation or rename that ends takes its focused control with it: the keys come back
+    // here, so Esc still works.
+    property <string> confirm: SettingsModel.confirm;
+    property <string> renaming: SettingsModel.renaming;
+    changed confirm => {
+        if self.confirm == "" {
+            keys.focus();
+        }
+    }
+    changed renaming => {
+        if self.renaming == "" {
+            keys.focus();
+        }
+    }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        // Esc cancels what is open, or else closes the window.
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if SettingsModel.confirm != "" {
+                    SettingsModel.confirm = "";
+                } else if SettingsModel.renaming != "" {
+                    SettingsModel.renaming = "";
+                } else {
+                    SettingsModel.close-window();
+                }
+                return accept;
+            }
+            reject
+        }
+
+        HorizontalLayout {
+            Rectangle {
+                width: 200px;
+                background: Palette.alternate-background;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 2px;
+                        alignment: start;
+                        NavItem {
+                            text: "General";
+                            selected: SettingsModel.page == "general";
+                            clicked => {
+                                SettingsModel.page = "general";
+                            }
                         }
-                    }
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        Text {
-                            text: "Nooks";
-                            height: 30px;
-                            vertical-alignment: bottom;
-                            font-size: Theme.caption-size;
-                            font-weight: 600;
-                            color: Palette.foreground.transparentize(0.3);
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            Text {
+                                text: "Nooks";
+                                height: 30px;
+                                vertical-alignment: bottom;
+                                font-size: Theme.caption-size;
+                                font-weight: 600;
+                                color: Palette.foreground.transparentize(0.3);
+                            }
                         }
-                    }
-                    for row in SettingsModel.nooks: NavItem {
-                        text: row.title;
-                        has-swatch: true;
-                        swatch: @linear-gradient(135deg, row.swatch-from 0%, row.swatch-to 100%);
-                        plain: row.plain;
-                        selected: SettingsModel.page == row.id;
-                        clicked => {
-                            SettingsModel.page = row.id;
+                        for row in SettingsModel.nooks: NavItem {
+                            text: row.title;
+                            has-swatch: true;
+                            swatch: @linear-gradient(135deg, row.swatch-from 0%, row.swatch-to 100%);
+                            plain: row.plain;
+                            selected: SettingsModel.page == row.id;
+                            clicked => {
+                                SettingsModel.page = row.id;
+                            }
                         }
-                    }
-                    Rectangle {
-                        height: 8px;
-                    }
-                    NavItem {
-                        text: "About";
-                        selected: SettingsModel.page == "about";
-                        clicked => {
-                            SettingsModel.page = "about";
+                        Rectangle {
+                            height: 8px;
+                        }
+                        NavItem {
+                            text: "About";
+                            selected: SettingsModel.page == "about";
+                            clicked => {
+                                SettingsModel.page = "about";
+                            }
                         }
                     }
                 }
             }
-        }
-        Rectangle {
-            horizontal-stretch: 1;
-            if SettingsModel.page == "general": GeneralPage { }
-            if SettingsModel.page == "about": AboutPage { }
-            for row in SettingsModel.nooks: NookPage {
-                visible: SettingsModel.page == row.id;
-                nook: row;
+            Rectangle {
+                horizontal-stretch: 1;
+                if SettingsModel.page == "general": GeneralPage {
+                    narrow: root.narrow;
+                    looks: root.looks;
+                }
+                if SettingsModel.page == "about": AboutPage { }
+                for row in SettingsModel.nooks: NookPage {
+                    visible: SettingsModel.page == row.id;
+                    nook: row;
+                }
             }
         }
-    }
 
-    if SettingsModel.confirm == "release": Confirm {
-        title: "Put everything back?";
-        body: "Every nook is removed and everything in them goes back on your desktop, just as it was. Folder views are removed too; their folders aren't touched.";
-        yes: "Put it all back";
-        answered(yes) => {
-            SettingsModel.confirm = "";
-            if yes {
-                SettingsModel.release-everything();
+        if SettingsModel.confirm == "release": Confirm {
+            title: "Put everything back?";
+            body: "Every nook is removed and everything in them goes back on your desktop, just as it was. Folder views are removed too; their folders aren't touched.";
+            yes: "Put it all back";
+            answered(yes) => {
+                SettingsModel.confirm = "";
+                if yes {
+                    SettingsModel.release-everything();
+                }
             }
         }
-    }
-    if SettingsModel.confirm == "delete": Confirm {
-        title: SettingsModel.confirm-title;
-        body: SettingsModel.confirm-body;
-        yes: "Delete nook";
-        answered(yes) => {
-            SettingsModel.confirm = "";
-            if yes {
-                SettingsModel.delete-nook(SettingsModel.confirm-id);
+        if SettingsModel.confirm == "delete": Confirm {
+            title: SettingsModel.confirm-title;
+            body: SettingsModel.confirm-body;
+            yes: "Delete nook";
+            answered(yes) => {
+                SettingsModel.confirm = "";
+                if yes {
+                    SettingsModel.delete-nook(SettingsModel.confirm-id);
+                }
+            }
+        }
+        if SettingsModel.confirm == "looks": Confirm {
+            title: SettingsModel.apply-look-title(root.looks[SettingsModel.default-look].name, SettingsModel.nooks.length);
+            body: "Each nook's own look is replaced.";
+            yes: "Use " + root.looks[SettingsModel.default-look].name;
+            answered(yes) => {
+                SettingsModel.confirm = "";
+                if yes {
+                    SettingsModel.apply-look-to-all();
+                }
             }
         }
     }

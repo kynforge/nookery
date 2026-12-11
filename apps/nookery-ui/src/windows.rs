@@ -10,7 +10,8 @@ use crate::ui::{self, SettingsModel, SettingsWindow, Shell, Theme, TidyWindow, W
 use nookery_ipc::WindowRequest;
 use nookery_ipc::{Command, NookChange, SettingChange, Status};
 use slint::{
-    CloseRequestResponse, ComponentHandle, ModelRc, PhysicalPosition, PlatformError, VecModel,
+    CloseRequestResponse, ComponentHandle, ModelRc, PhysicalPosition, PhysicalSize, PlatformError,
+    VecModel,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -116,6 +117,8 @@ pub struct Windows {
     slots: RefCell<[Option<Slot>; 3]>,
     open: Cell<[bool; 3]>,
     made: Cell<[u32; 3]>,
+    /// Each kind has been shown once: later opens keep the size the user left it at.
+    shown: Cell<[bool; 3]>,
     on_empty: Box<dyn Fn()>,
     /// Sends a command to the main process.
     send: Box<dyn Fn(Command)>,
@@ -142,6 +145,7 @@ impl Windows {
             slots: RefCell::new([None, None, None]),
             open: Cell::new([false; 3]),
             made: Cell::new([0; 3]),
+            shown: Cell::new([false; 3]),
             on_empty: Box::new(on_empty),
             send: Box::new(send),
             status: RefCell::new(None),
@@ -225,6 +229,7 @@ impl Windows {
         self.show_pending_page(w, &rows);
         if gone(&m.get_renaming()) {
             m.set_renaming("".into());
+            m.set_rename_draft("".into());
         }
         if m.get_confirm() == "delete" && gone(&m.get_confirm_id()) {
             m.set_confirm("".into());
@@ -269,17 +274,24 @@ impl Windows {
                 s(Command::SetSetting(SettingChange::DefaultLook(look)));
             }
         });
+        // The look Settings shows as chosen: it may be ahead of the main process's.
         let s = send.clone();
-        let me = self.me.clone();
+        let model = w.as_weak();
         m.on_apply_look_to_all(move || {
-            let look = me.upgrade().and_then(|w| {
-                w.status
-                    .borrow()
-                    .as_ref()
-                    .map(|st| st.settings.default_look)
+            let look = model.upgrade().and_then(|w| {
+                present::look_from_index(w.global::<SettingsModel>().get_default_look())
             });
             if let Some(look) = look {
                 s(Command::ApplyLookToAll(look));
+            }
+        });
+        m.on_apply_look_title(|look, nooks| {
+            crate::words::apply_look_title(&look, usize::try_from(nooks).unwrap_or(0)).into()
+        });
+        let me = self.me.clone();
+        m.on_close_window(move || {
+            if let Some(windows) = me.upgrade() {
+                windows.close(Kind::Settings);
             }
         });
         let s = send.clone();
@@ -331,9 +343,13 @@ impl Windows {
             made[i] += 1;
             self.made.set(made);
         }
+        let first = self.made.get()[i] == 1 && !self.shown.get()[i];
         let slots = self.slots.borrow();
         let slot = slots[i].as_ref().expect("made above");
-        place_under_pointer(slot.window(), slot.natural_size());
+        place_under_pointer(slot.window(), slot.natural_size(), first);
+        let mut shown = self.shown.get();
+        shown[i] = true;
+        self.shown.set(shown);
         slot.show()?;
         let mut open = self.open.get();
         open[i] = true;
@@ -398,6 +414,17 @@ impl Windows {
             CloseRequestResponse::HideWindow
         });
         Ok(slot)
+    }
+
+    /// Closes the window of `kind`, as its close button would.
+    pub fn close(&self, kind: Kind) {
+        if !self.is_open(kind) {
+            return;
+        }
+        if let Some(slot) = &self.slots.borrow()[kind.index()] {
+            let _ = slot.hide();
+        }
+        self.closed(kind);
     }
 
     /// The user closed a window.
@@ -522,9 +549,35 @@ fn hwnd_of(handle: &slint::WindowHandle) -> Option<windows_sys::Win32::Foundatio
     }
 }
 
+/// Where a window goes and how big it is, in physical pixels: `natural` (logical pixels) at
+/// `scale`, made smaller where the monitor's work area (left, top, right, bottom) can't hold
+/// it with its frame, and centred on that work area.
+pub fn placement(
+    natural: (f32, f32),
+    scale: f32,
+    (left, top, right, bottom): (i32, i32, i32, i32),
+) -> (PhysicalPosition, PhysicalSize) {
+    // The title bar and borders around the client area, and a little air.
+    const FRAME: (f32, f32) = (16.0, 40.0);
+    const AIR: f32 = 16.0;
+    let fit = |natural: f32, frame: f32, room: i32| {
+        let most = room as f32 - (frame + AIR) * scale;
+        (natural * scale).min(most).max(1.0).round() as u32
+    };
+    let (work_w, work_h) = (right - left, bottom - top);
+    let w = fit(natural.0, FRAME.0, work_w);
+    let h = fit(natural.1, FRAME.1, work_h);
+    let outer_w = w as i32 + (FRAME.0 * scale) as i32;
+    let outer_h = h as i32 + (FRAME.1 * scale) as i32;
+    let x = left + ((work_w - outer_w) / 2).max(0);
+    let y = top + ((work_h - outer_h) / 2).max(0);
+    (PhysicalPosition::new(x, y), PhysicalSize::new(w, h))
+}
+
 /// Places the window, before it is shown, centred on the work area of the monitor under the
-/// pointer.
-fn place_under_pointer(window: &slint::Window, (width, height): (f32, f32)) {
+/// pointer. The first time it also gets its natural size (made to fit a small or scaled-up
+/// screen), so it never opens at whatever size its content would like.
+fn place_under_pointer(window: &slint::Window, natural: (f32, f32), first: bool) {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -534,7 +587,7 @@ fn place_under_pointer(window: &slint::Window, (width, height): (f32, f32)) {
 
     let mut pointer = POINT { x: 0, y: 0 };
     // SAFETY: plain Win32 calls with valid out pointers.
-    unsafe {
+    let (scale, work) = unsafe {
         if GetCursorPos(&mut pointer) == 0 {
             return;
         }
@@ -548,13 +601,20 @@ fn place_under_pointer(window: &slint::Window, (width, height): (f32, f32)) {
         if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0 {
             dpi_x = 96;
         }
-        let scale = dpi_x as f32 / 96.0;
-        let work = info.rcWork;
-        let (w, h) = ((width * scale) as i32, (height * scale) as i32);
-        let x = work.left + ((work.right - work.left - w) / 2).max(0);
-        let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
-        window.set_position(PhysicalPosition::new(x, y));
+        let w = info.rcWork;
+        (dpi_x as f32 / 96.0, (w.left, w.top, w.right, w.bottom))
+    };
+    let natural = if first {
+        natural
+    } else {
+        let size = window.size().to_logical(window.scale_factor());
+        (size.width, size.height)
+    };
+    let (position, size) = placement(natural, scale, work);
+    if first {
+        window.set_size(size);
     }
+    window.set_position(position);
 }
 
 /// Darkens the title bar when the Fluent style is dark (winit does it too, through an

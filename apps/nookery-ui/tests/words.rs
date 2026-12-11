@@ -111,31 +111,18 @@ fn the_stuck_note() {
 }
 
 #[test]
-fn the_delete_confirmation() {
-    assert_eq!(words::delete_title("Work"), "Delete \u{201C}Work\u{201D}?");
-    assert_eq!(words::delete_body(&nook("A", 0)), "It's empty.");
+fn the_use_this_look_everywhere_question() {
     assert_eq!(
-        words::delete_body(&nook("A", 1)),
-        "Its 1 item go back on your desktop."
+        words::apply_look_title("Glass", 4),
+        "Use Glass on all 4 nooks?"
     );
-    assert_eq!(
-        words::delete_body(&nook("A", 4)),
-        "Its 4 items go back on your desktop."
-    );
-    let folder = NookSummary {
-        kind: NookKind::Folder,
-        ..nook("A", 9)
-    };
-    assert_eq!(
-        words::delete_body(&folder),
-        "The folder itself and everything in it stay exactly where they are."
-    );
+    assert_eq!(words::apply_look_title("Neon", 1), "Use Neon on your nook?");
 }
 
 #[test]
 fn the_about_line() {
     assert_eq!(
         words::about("0.2.0"),
-        "Version 0.2.0. Free and open source. Everything stays on this PC."
+        "Version 0.2.0. Free. Everything stays on this PC."
     );
 }

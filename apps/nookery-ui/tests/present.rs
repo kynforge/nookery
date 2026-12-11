@@ -58,10 +58,7 @@ fn the_switches_and_notes() {
     assert!(!g.hidden_note);
     assert_eq!(g.stuck_note, "");
     assert_eq!(g.default_look, Look::Neon);
-    assert_eq!(
-        g.about,
-        "Version 1.0.0. Free and open source. Everything stays on this PC."
-    );
+    assert_eq!(g.about, "Version 1.0.0. Free. Everything stays on this PC.");
 
     s.start_with_windows = Some(true);
     s.shows_hidden_files = true;

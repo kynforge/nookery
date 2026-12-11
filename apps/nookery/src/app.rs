@@ -1028,7 +1028,10 @@ impl App {
                     } else {
                         Outcome::Refused("the settings window hasn't said hello".to_owned())
                     };
-                    // Any status the command changed goes first.
+                    // A status always goes first: what the command changed, or, if it was
+                    // refused or changed nothing, the status as it stands, so a switch the
+                    // window moved ahead of time goes back.
+                    self.status_waiting = true;
                     self.tell_status();
                     self.ui.send(nookery_ipc::ToUi::Outcome { seq, outcome });
                 }

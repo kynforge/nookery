@@ -12,6 +12,7 @@ pub mod placements;
 pub mod snapping;
 pub mod tidy;
 pub mod view;
+pub mod words;
 
 pub const APP_NAME: &str = "Nookery";
 

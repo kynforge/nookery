@@ -171,6 +171,10 @@ mod tests {
                 unknown_ids_empty_titles_and_big_numbers_are_refused_or_clamped,
             ),
             (
+                "a_refused_command_still_gets_a_status_before_its_outcome",
+                a_refused_command_still_gets_a_status_before_its_outcome,
+            ),
+            (
                 "the_ship_plans_commands_are_refused_and_start_with_windows_is_hidden",
                 the_ship_plans_commands_are_refused_and_start_with_windows_is_hidden,
             ),
@@ -720,6 +724,34 @@ mod tests {
             .contains("\"Transparency\": 50")),
             "saved"
         );
+        sb.release_all(app);
+    }
+
+    /// The window moves a switch before it asks: a refusal must still bring a `Status`, so
+    /// the switch goes back.
+    fn a_refused_command_still_gets_a_status_before_its_outcome() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+        let before = received(&sb, pid).len();
+
+        send(
+            &sb,
+            pid,
+            7,
+            Command::SetNook {
+                id: "group".into(),
+                change: NookChange::Title("   ".into()),
+            },
+        );
+
+        assert!(outcome(&sb, pid, 7)["Refused"].is_string());
+        let after: Vec<Value> = received(&sb, pid).split_off(before);
+        let status_at = after.iter().position(|m| m["type"] == "Status");
+        let outcome_at = after.iter().position(|m| m["type"] == "Outcome");
+        assert!(status_at.is_some() && status_at < outcome_at, "{after:?}");
+        assert_eq!(after[status_at.unwrap()]["Nooks"][0]["Title"], "group");
         sb.release_all(app);
     }
 

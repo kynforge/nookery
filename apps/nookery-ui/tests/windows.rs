@@ -105,6 +105,22 @@ fn main() {
         ("settings_pages", settings_pages),
         ("settings_looks_for_new_nooks", settings_looks_for_new_nooks),
         (
+            "settings_keys_reach_the_pages_and_the_looks",
+            settings_keys_reach_the_pages_and_the_looks,
+        ),
+        (
+            "settings_confirmations_act_as_dialogs_and_esc_closes",
+            settings_confirmations_act_as_dialogs_and_esc_closes,
+        ),
+        (
+            "settings_a_narrow_window_puts_the_buttons_under_the_title",
+            settings_a_narrow_window_puts_the_buttons_under_the_title,
+        ),
+        (
+            "settings_placement_fits_the_screen",
+            settings_placement_fits_the_screen,
+        ),
+        (
             "settings_start_with_windows_shows_only_when_known",
             settings_start_with_windows_shows_only_when_known,
         ),
@@ -752,6 +768,19 @@ fn settings_a_new_status_keeps_scroll_and_rename() {
     );
     assert_eq!(model.get_general_scroll(), -120.0);
 
+    // A nook added ahead of it rebuilds the rows: the half-typed title stays.
+    let mut more = two_nooks();
+    more.nooks.insert(0, summary("cc03", "New", 0));
+    windows.show_status(more);
+    assert_eq!(model.get_nooks().row_count(), 3);
+    assert_eq!(model.get_renaming(), "bb02");
+    assert_eq!(
+        find(&w, "New title for Games")
+            .accessible_value()
+            .as_deref(),
+        Some("Half typ")
+    );
+
     // The nook being renamed goes: so does its rename.
     let mut gone = two_nooks();
     gone.nooks.pop();
@@ -822,16 +851,126 @@ fn settings_looks_for_new_nooks() {
     assert_eq!(find(&w, "Glass look").accessible_checked(), Some(true));
     assert_eq!(find(&w, "Neon look").accessible_checked(), Some(false));
     click(&w, "Neon look");
+    assert_eq!(find(&w, "Neon look").accessible_checked(), Some(true));
+
+    // "Use this look on every nook" asks first, naming the look shown as chosen.
     click(&w, "Use this look on every nook");
+    assert!(exists(&w, "Use Neon on all 2 nooks?"));
+    click(&w, "Cancel");
+    click(&w, "Use this look on every nook");
+    click(&w, "Use Neon");
     assert_eq!(
         *sent.borrow(),
         [
             Command::SetSetting(SettingChange::DefaultLook(Look::Neon)),
-            // The look in force: the main process hasn't answered the first yet.
-            Command::ApplyLookToAll(Look::Glass),
+            Command::ApplyLookToAll(Look::Neon),
         ]
     );
     windows.close_all();
+}
+
+/// Tab until `key` does something: the looks are one stop, and the arrows move the choice.
+fn settings_keys_reach_the_pages_and_the_looks() {
+    let (windows, w, sent) = settings_with(two_nooks());
+    let model = w.global::<SettingsModel>();
+    // General, then the first nook: Space opens its page.
+    press(&w, Key::Tab);
+    press(&w, Key::Tab);
+    press(&w, Key::Space);
+    assert_eq!(model.get_page(), "aa01");
+    press(&w, Key::Return);
+    assert_eq!(model.get_page(), "aa01");
+    // Back to General with Shift+Tab, Enter.
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    press(&w, Key::Tab);
+    w.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+    press(&w, Key::Return);
+    assert_eq!(model.get_page(), "general");
+
+    let mut tabs = 0;
+    while model.get_default_look() == 1 {
+        tabs += 1;
+        assert!(tabs < 60, "the looks are reachable with Tab");
+        press(&w, Key::Tab);
+        press(&w, Key::RightArrow);
+    }
+    assert_eq!(model.get_default_look(), 2);
+    press(&w, Key::RightArrow);
+    press(&w, Key::RightArrow);
+    press(&w, Key::LeftArrow);
+    assert_eq!(model.get_default_look(), 2, "it stops at Minimal");
+    let looks: Vec<Command> = sent.borrow().clone();
+    assert_eq!(
+        looks,
+        [
+            Command::SetSetting(SettingChange::DefaultLook(Look::Neon)),
+            Command::SetSetting(SettingChange::DefaultLook(Look::Minimal)),
+            Command::SetSetting(SettingChange::DefaultLook(Look::Neon)),
+        ]
+    );
+    windows.close_all();
+}
+
+fn settings_confirmations_act_as_dialogs_and_esc_closes() {
+    let (windows, w, sent) = settings_with(two_nooks());
+    let model = w.global::<SettingsModel>();
+
+    // Cancel has the focus: Enter says no.
+    click(&w, "Delete Work");
+    press(&w, Key::Return);
+    assert_eq!(model.get_confirm(), "");
+    assert!(sent.borrow().is_empty());
+
+    // Esc says no, and the window stays.
+    click(&w, "Delete Work");
+    press(&w, Key::Escape);
+    assert_eq!(model.get_confirm(), "");
+    assert!(windows.is_open(Kind::Settings));
+
+    // Tab stays on the two buttons.
+    click(&w, "Delete Work");
+    for _ in 0..3 {
+        press(&w, Key::Tab);
+    }
+    press(&w, Key::Return);
+    assert_eq!(
+        *sent.borrow(),
+        [Command::DeleteNookNow { id: "aa01".into() }]
+    );
+
+    // With nothing to cancel, Esc closes the window.
+    press(&w, Key::Escape);
+    assert!(!windows.is_open(Kind::Settings));
+    windows.close_all();
+}
+
+fn settings_a_narrow_window_puts_the_buttons_under_the_title() {
+    let (windows, w, _sent) = settings_with(two_nooks());
+    let wide = find(&w, "Settings for Work").absolute_position();
+    w.window().set_size(slint::LogicalSize::new(660.0, 3000.0));
+    let narrow = find(&w, "Settings for Work").absolute_position();
+    assert!(wide.x > 500.0, "{wide:?}");
+    assert!(narrow.x < 300.0, "{narrow:?}");
+    assert!(narrow.y > wide.y, "{narrow:?} {wide:?}");
+    windows.close_all();
+}
+
+fn settings_placement_fits_the_screen() {
+    // 1080p at 150%: 760 DIP of client is more than the work area holds.
+    let (at, size) = nookery_ui::windows::placement((720.0, 760.0), 1.5, (0, 0, 1920, 1032));
+    assert_eq!((size.width, size.height), (1080, 948));
+    assert_eq!((at.x, at.y), (408, 12));
+    // Room to spare: the natural size, centred.
+    let (at, size) = nookery_ui::windows::placement((720.0, 760.0), 1.0, (0, 0, 1920, 1040));
+    assert_eq!((size.width, size.height), (720, 760));
+    assert_eq!((at.x, at.y), (592, 120));
+    // A second monitor to the left.
+    let (at, _) = nookery_ui::windows::placement((720.0, 760.0), 1.0, (-1920, 0, 0, 1040));
+    assert_eq!(at.x, -1920 + 592);
 }
 
 fn settings_start_with_windows_shows_only_when_known() {

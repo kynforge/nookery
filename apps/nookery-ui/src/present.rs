@@ -48,8 +48,8 @@ pub fn nook_rows(s: &Status) -> Vec<Row> {
             title: n.title.clone(),
             detail: words::nook_detail(n),
             swatch: swatch(&n.colour),
-            delete_title: words::delete_title(&n.title),
-            delete_body: words::delete_body(n),
+            delete_title: nookery_core::words::delete_title(&n.title),
+            delete_body: nookery_core::words::delete_body(n.kind, n.items),
         })
         .collect()
 }

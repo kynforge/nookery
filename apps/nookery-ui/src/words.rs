@@ -55,27 +55,16 @@ pub fn stuck_note(stuck: usize) -> Option<String> {
     }
 }
 
-/// The "Delete …?" confirmation's title: the in-nook notice's (`menus::delete_nook_notice`).
-pub fn delete_title(title: &str) -> String {
-    format!("Delete \u{201C}{title}\u{201D}?")
-}
-
-/// The "Delete …?" confirmation's words: the in-nook notice's.
-pub fn delete_body(n: &NookSummary) -> String {
-    if n.kind == NookKind::Folder {
-        "The folder itself and everything in it stay exactly where they are.".into()
-    } else if n.items == 0 {
-        "It's empty.".into()
+/// The question "Use this look on every nook" asks first.
+pub fn apply_look_title(look: &str, nooks: usize) -> String {
+    if nooks == 1 {
+        format!("Use {look} on your nook?")
     } else {
-        format!(
-            "Its {} item{} go back on your desktop.",
-            n.items,
-            plural(n.items)
-        )
+        format!("Use {look} on all {nooks} nooks?")
     }
 }
 
 /// The About page's line.
 pub fn about(version: &str) -> String {
-    format!("Version {version}. Free and open source. Everything stays on this PC.")
+    format!("Version {version}. Free. Everything stays on this PC.")
 }
