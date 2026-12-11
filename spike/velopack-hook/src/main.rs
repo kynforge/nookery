@@ -1,4 +1,4 @@
-use std::{fs::OpenOptions, io::Write, time::{SystemTime, UNIX_EPOCH}};
+use std::{fs::OpenOptions, io::Write, sync::mpsc, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use velopack::VelopackApp;
 use windows_sys::Win32::{
     Foundation::{GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT, ERROR_CANCELLED, CloseHandle},
@@ -36,8 +36,8 @@ fn utc_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-fn hook(_version: semver::Version) {
-    log(&format!("hook ran {}", utc_now()));
+/// Runs `cmd.exe /c exit 0` elevated and returns the outcome text. Blocks on the UAC prompt.
+fn elevate() -> String {
     let verb = wide("runas");
     let file = wide("cmd.exe");
     let params = wide("/c exit 0");
@@ -48,18 +48,33 @@ fn hook(_version: semver::Version) {
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ptr();
     info.nShow = SW_HIDE;
-    let outcome = if unsafe { ShellExecuteExW(&mut info) } == 0 {
-        if unsafe { GetLastError() } == ERROR_CANCELLED { "declined" } else { "failed" }
-    } else {
-        let r = unsafe { WaitForSingleObject(info.hProcess, 25_000) };
-        unsafe { CloseHandle(info.hProcess) };
-        match r {
-            WAIT_OBJECT_0 => "accepted",
-            WAIT_TIMEOUT => "timed out",
-            _ => "failed",
-        }
-    };
-    log(outcome);
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let e = unsafe { GetLastError() };
+        return if e == ERROR_CANCELLED { "declined".into() } else { format!("failed error={e}") };
+    }
+    let r = unsafe { WaitForSingleObject(info.hProcess, 25_000) };
+    let e = unsafe { GetLastError() };
+    unsafe { CloseHandle(info.hProcess) };
+    match r {
+        WAIT_OBJECT_0 => "accepted".into(),
+        WAIT_TIMEOUT => "timed out".into(),
+        _ => format!("failed wait={r} error={e}"),
+    }
+}
+
+fn hook(_version: semver::Version) {
+    let start = Instant::now();
+    log(&format!("hook ran {}", utc_now()));
+    // The 25 s budget runs from the hook's start and covers the UAC prompt.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(elevate());
+    });
+    let budget = Duration::from_secs(25);
+    let outcome = rx
+        .recv_timeout(budget.saturating_sub(start.elapsed()))
+        .unwrap_or_else(|_| "timed out".into());
+    log(&format!("{outcome} after {} ms", start.elapsed().as_millis()));
 }
 
 fn main() {
