@@ -7,6 +7,10 @@
 
 import { Palette, Button, Switch, LineEdit, ScrollView, AboutSlint } from "std-widgets.slint";
 import { Theme, Shell, NookeryWindow, Card, SectionTitle, SecondaryText, CaptionText, ToggleRow } from "theme.slint";
+import { LookCard, LookRow, FocusRing, ColourSwatch } from "looks.slint";
+import { NookDetail, NookPage } from "nook_page.slint";
+
+export { LookCard, ColourSwatch, NookDetail }
 
 // One nook, as its row and its page show it.
 export struct NookRow {
@@ -22,27 +26,6 @@ export struct NookRow {
     // The "Delete …?" confirmation's words.
     delete-title: string,
     delete-body: string,
-}
-
-// A look's preview, as a small nook.
-export struct LookCard {
-    look: int,
-    name: string,
-    radius: length,
-    // Each paint is two stops, top-left to bottom-right (the edge's may run top to bottom).
-    body-from: color,
-    body-to: color,
-    title-from: color,
-    title-to: color,
-    has-title: bool,
-    rule-from: color,
-    rule-to: color,
-    rule-thickness: length,
-    edge-from: color,
-    edge-to: color,
-    edge-vertical: bool,
-    edge-width: length,
-    text: color,
 }
 
 export global SettingsModel {
@@ -88,16 +71,26 @@ export global SettingsModel {
     callback open-log-folder();
     // Esc with nothing else to cancel.
     callback close-window();
+
+    // The nooks' pages (one shows at a time), and what every page offers.
+    in property <[NookDetail]> nook-pages;
+    in property <[ColourSwatch]> swatch-tints;
+    in property <[ColourSwatch]> swatch-gradients;
+    in property <[string]> icon-sizes;
+    in property <[string]> collects-names;
+    // A nook's changes, by its id. `save-title` answers with the title to show.
+    callback save-title(string, string) -> string;
+    callback set-nook-look(string, int);
+    callback set-nook-colour(string, int);
+    callback nook-transparency-moved(string, int);
+    callback nook-transparency-released(string, int);
+    callback set-nook-icon-size(string, int);
+    callback set-nook-sort(string, int);
+    callback set-nook-collects(string, int);
+    callback set-nook-rolled-up(string, bool);
+    callback open-nook-folder(string);
     // "Use Glass on all 4 nooks?": the look's name and how many nooks there are.
     pure callback apply-look-title(string, int) -> string;
-}
-
-// A ring around a control that has the keyboard focus.
-component FocusRing inherits Rectangle {
-    in property <length> radius: 4px;
-    border-radius: root.radius;
-    border-width: 2px;
-    border-color: Palette.foreground;
 }
 
 component NavItem inherits Rectangle {
@@ -112,6 +105,8 @@ component NavItem inherits Rectangle {
     background: root.selected ? Palette.control-background : (touch.has-hover ? Palette.control-background.transparentize(0.5) : transparent);
     accessible-role: button;
     accessible-label: root.text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
     accessible-action-default => {
         root.clicked();
     }
@@ -331,149 +326,6 @@ component NookListRow inherits VerticalLayout {
     }
 }
 
-// A look's preview: a small nook with a title and three icon blanks.
-component LookPreview inherits Rectangle {
-    in property <LookCard> card;
-    in property <bool> selected;
-    // The looks group has the keyboard focus, and this is its choice.
-    in property <bool> focused;
-    callback clicked();
-    min-width: 84px;
-    horizontal-stretch: 1;
-    height: 132px;
-    border-radius: 8px;
-    border-width: root.selected ? 2px : 1px;
-    border-color: root.selected ? Palette.accent-background : Palette.border;
-    background: touch.has-hover ? Palette.control-background : transparent;
-    accessible-role: radio-button;
-    accessible-label: root.card.name + " look";
-    accessible-checkable: true;
-    accessible-checked: root.selected;
-    accessible-action-default => {
-        root.clicked();
-    }
-    // A strip of wallpaper behind the preview, so the glass has something to show through.
-    Rectangle {
-        x: 10px;
-        y: 10px;
-        width: parent.width - 20px;
-        height: 84px;
-        border-radius: 6px;
-        clip: true;
-        background: @linear-gradient(135deg, #3b6fb6 0%, #c0587e 100%);
-        Rectangle {
-            x: 8px;
-            y: 8px;
-            width: parent.width - 16px;
-            height: parent.height - 16px;
-            border-radius: root.card.radius;
-            background: @linear-gradient(135deg, root.card.body-from 0%, root.card.body-to 100%);
-            border-width: root.card.edge-width;
-            border-color: root.card.edge-vertical ? @linear-gradient(180deg, root.card.edge-from 0%, root.card.edge-to 100%) : @linear-gradient(135deg, root.card.edge-from 0%, root.card.edge-to 100%);
-            clip: true;
-            Rectangle {
-                y: 0;
-                height: 18px;
-                background: root.card.has-title ? @linear-gradient(135deg, root.card.title-from 0%, root.card.title-to 100%) : transparent;
-            }
-            Text {
-                x: 8px;
-                y: 2px;
-                text: root.card.name;
-                font-size: 10px;
-                font-weight: 600;
-                color: root.card.text;
-            }
-            Rectangle {
-                x: 6px;
-                y: 18px;
-                width: parent.width - 12px;
-                height: root.card.rule-thickness;
-                background: @linear-gradient(135deg, root.card.rule-from 0%, root.card.rule-to 100%);
-            }
-            HorizontalLayout {
-                y: 26px;
-                height: 22px;
-                padding-left: 8px;
-                spacing: 6px;
-                alignment: start;
-                Rectangle {
-                    width: 14px;
-                    border-radius: 4px;
-                    background: root.card.text.transparentize(0.75);
-                }
-                Rectangle {
-                    width: 14px;
-                    border-radius: 4px;
-                    background: root.card.text.transparentize(0.75);
-                }
-                Rectangle {
-                    width: 14px;
-                    border-radius: 4px;
-                    background: root.card.text.transparentize(0.75);
-                }
-            }
-        }
-    }
-    Text {
-        y: 100px;
-        width: parent.width;
-        horizontal-alignment: center;
-        text: root.card.name;
-        color: Palette.foreground;
-    }
-    if root.focused: FocusRing {
-        radius: 8px;
-    }
-    touch := TouchArea {
-        clicked => {
-            root.clicked();
-        }
-    }
-}
-
-// The four looks, as one stop for Tab: the arrow keys move the choice.
-component LookRow inherits FocusScope {
-    in property <[LookCard]> cards;
-    focus-on-click: false;
-    accessible-role: radio-group;
-    accessible-label: "Look for new nooks";
-    function choose(look: int) {
-        SettingsModel.default-look = look;
-        SettingsModel.set-default-look(look);
-    }
-    key-pressed(event) => {
-        if event.text == Key.RightArrow || event.text == Key.DownArrow {
-            if SettingsModel.default-look < root.cards.length - 1 {
-                root.choose(SettingsModel.default-look + 1);
-            }
-            return accept;
-        }
-        if event.text == Key.LeftArrow || event.text == Key.UpArrow {
-            if SettingsModel.default-look > 0 {
-                root.choose(SettingsModel.default-look - 1);
-            }
-            return accept;
-        }
-        // Space and Enter pick the look in focus, which the arrows already picked.
-        if event.text == " " || event.text == Key.Return {
-            return accept;
-        }
-        reject
-    }
-    HorizontalLayout {
-        spacing: 8px;
-        for card in root.cards: LookPreview {
-            card: card;
-            selected: card.look == SettingsModel.default-look;
-            focused: root.has-focus && self.selected;
-            clicked => {
-                root.choose(card.look);
-            }
-        }
-    }
-}
-
 component NewNookButton inherits Button {
     text: "New nook";
     clicked => {
@@ -589,6 +441,12 @@ component GeneralPage inherits ScrollView {
             }
             LookRow {
                 cards: root.looks;
+                current: SettingsModel.default-look;
+                label: "Look for new nooks";
+                chose(look) => {
+                    SettingsModel.default-look = look;
+                    SettingsModel.set-default-look(look);
+                }
             }
             HorizontalLayout {
                 alignment: start;
@@ -625,42 +483,6 @@ component GeneralPage inherits ScrollView {
                     }
                 }
             }
-        }
-    }
-}
-
-component NookPage inherits ScrollView {
-    in property <NookRow> nook;
-    VerticalLayout {
-        width: root.visible-width;
-        padding: 24px;
-        padding-right: 28px;
-        spacing: 10px;
-        alignment: start;
-        HorizontalLayout {
-            spacing: 10px;
-            alignment: start;
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 18px;
-                    height: 18px;
-                    border-radius: 4px;
-                    background: root.nook.plain ? transparent : @linear-gradient(135deg, root.nook.swatch-from 0%, root.nook.swatch-to 100%);
-                    border-width: root.nook.plain ? 1px : 0px;
-                    border-color: Palette.border;
-                }
-            }
-            Text {
-                text: root.nook.title;
-                font-size: 22px;
-                font-weight: 600;
-                overflow: elide;
-                color: Palette.foreground;
-            }
-        }
-        SecondaryText {
-            text: root.nook.detail;
         }
     }
 }
@@ -894,9 +716,51 @@ export component SettingsWindow inherits NookeryWindow {
                     looks: root.looks;
                 }
                 if SettingsModel.page == "about": AboutPage { }
-                for row in SettingsModel.nooks: NookPage {
-                    visible: SettingsModel.page == row.id;
-                    nook: row;
+                for d in SettingsModel.nook-pages: Rectangle {
+                    if d.id == SettingsModel.page: NookPage {
+                        nook: d;
+                        dark: Shell.dark;
+                        tints: SettingsModel.swatch-tints;
+                        gradients: SettingsModel.swatch-gradients;
+                        icon-sizes: SettingsModel.icon-sizes;
+                        collects-names: SettingsModel.collects-names;
+                        save-title(text) => {
+                            SettingsModel.save-title(d.id, text)
+                        }
+                        chose-look(i) => {
+                            SettingsModel.set-nook-look(d.id, i);
+                        }
+                        chose-colour(i) => {
+                            SettingsModel.set-nook-colour(d.id, i);
+                        }
+                        transparency-moved(t) => {
+                            SettingsModel.nook-transparency-moved(d.id, t);
+                        }
+                        transparency-released(t) => {
+                            SettingsModel.nook-transparency-released(d.id, t);
+                        }
+                        chose-icon-size(i) => {
+                            SettingsModel.set-nook-icon-size(d.id, i);
+                        }
+                        chose-sort(i) => {
+                            SettingsModel.set-nook-sort(d.id, i);
+                        }
+                        chose-collects(i) => {
+                            SettingsModel.set-nook-collects(d.id, i);
+                        }
+                        set-rolled-up(on) => {
+                            SettingsModel.set-nook-rolled-up(d.id, on);
+                        }
+                        open-folder => {
+                            SettingsModel.open-nook-folder(d.id);
+                        }
+                        delete => {
+                            SettingsModel.confirm-id = d.id;
+                            SettingsModel.confirm-title = d.delete-title;
+                            SettingsModel.confirm-body = d.delete-body;
+                            SettingsModel.confirm = "delete";
+                        }
+                    }
                 }
             }
         }

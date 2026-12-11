@@ -8,11 +8,12 @@
 //! `nookery-ui.exe` starts (it writes `started` beside itself and exits).
 
 use i_slint_backend_testing::{ElementHandle, ElementRoot};
+use nookery_core::model::{Gradient, NookKind, NookTint};
 use nookery_core::model::{Look, Settings};
 use nookery_ipc::{
     Command, PROTOCOL, Status, ToMain, ToUi, WindowRequest, read_frame, write_frame,
 };
-use nookery_ipc::{NookChange, NookSummary, SettingChange};
+use nookery_ipc::{NookChange, NookColour, NookSummary, SettingChange};
 use nookery_ui::link::{Session, gives_focus};
 use nookery_ui::ui::{SettingsModel, SettingsWindow};
 use nookery_ui::windows::{Kind, Windows};
@@ -120,6 +121,24 @@ fn main() {
             "settings_placement_fits_the_screen",
             settings_placement_fits_the_screen,
         ),
+        (
+            "nook_page_opens_from_nook_settings_and_highlights_its_nook",
+            nook_page_opens_from_nook_settings_and_highlights_its_nook,
+        ),
+        (
+            "nook_page_looks_and_colours_send_set_nook",
+            nook_page_looks_and_colours_send_set_nook,
+        ),
+        (
+            "nook_page_slider_sends_at_most_every_33_ms",
+            nook_page_slider_sends_at_most_every_33_ms,
+        ),
+        (
+            "nook_page_slider_keys_and_words",
+            nook_page_slider_keys_and_words,
+        ),
+        ("nook_page_of_a_folder_view", nook_page_of_a_folder_view),
+        ("nook_page_title_and_buttons", nook_page_title_and_buttons),
         (
             "settings_start_with_windows_shows_only_when_known",
             settings_start_with_windows_shows_only_when_known,
@@ -956,6 +975,206 @@ fn settings_a_narrow_window_puts_the_buttons_under_the_title() {
     assert!(wide.x > 500.0, "{wide:?}");
     assert!(narrow.x < 300.0, "{narrow:?}");
     assert!(narrow.y > wide.y, "{narrow:?} {wide:?}");
+    windows.close_all();
+}
+
+/// Settings open on nook `id`'s page, as "Nook settings…" opens it.
+fn nook_page_with(status: Status, id: &str) -> (Rc<Windows>, Session, SettingsWindow, Sent) {
+    let (windows, sent) = recording_windows();
+    let session = Session::new(windows.clone(), None, Some(Kind::Settings), Some(id.into()));
+    session.on_message(hello());
+    session.on_message(ToUi::Status(status));
+    let w = windows.settings().unwrap();
+    w.window().set_size(slint::LogicalSize::new(900.0, 3000.0));
+    (windows, session, w, sent)
+}
+
+fn set_nook(id: &str, change: NookChange) -> Command {
+    Command::SetNook {
+        id: id.into(),
+        change,
+    }
+}
+
+fn nook_page_opens_from_nook_settings_and_highlights_its_nook() {
+    let (windows, session, w, _sent) = nook_page_with(two_nooks(), "bb02");
+    let model = w.global::<SettingsModel>();
+    assert_eq!(model.get_page(), "bb02");
+    assert_eq!(find(&w, "Games").accessible_item_selected(), Some(true));
+    assert_eq!(find(&w, "General").accessible_item_selected(), Some(false));
+    assert_eq!(
+        find(&w, "Title").accessible_value().as_deref(),
+        Some("Games")
+    );
+    // The nook goes (deleted elsewhere): General.
+    let mut gone = two_nooks();
+    gone.nooks.pop();
+    session.on_message(ToUi::Status(gone));
+    assert_eq!(model.get_page(), "general");
+    windows.close_all();
+
+    // An unknown id opens General.
+    let (windows, _session, w, _sent) = nook_page_with(two_nooks(), "ffff");
+    assert_eq!(w.global::<SettingsModel>().get_page(), "general");
+    windows.close_all();
+}
+
+fn nook_page_looks_and_colours_send_set_nook() {
+    let (windows, _session, w, sent) = nook_page_with(two_nooks(), "aa01");
+    assert_eq!(find(&w, "Fluent look").accessible_checked(), Some(true));
+    click(&w, "Neon look");
+    assert_eq!(find(&w, "Neon look").accessible_checked(), Some(true));
+    assert_eq!(find(&w, "None").accessible_checked(), Some(true));
+    click(&w, "Aurora");
+    assert_eq!(find(&w, "Aurora").accessible_checked(), Some(true));
+    click(&w, "Blue");
+    assert_eq!(
+        *sent.borrow(),
+        [
+            set_nook("aa01", NookChange::Look(Look::Neon)),
+            set_nook(
+                "aa01",
+                NookChange::Colour(NookColour::Gradient(Gradient::Aurora))
+            ),
+            set_nook(
+                "aa01",
+                NookChange::Colour(NookColour::Solid(NookTint::Blue))
+            ),
+        ]
+    );
+    // A Status that refuses it puts the page back.
+    windows.show_status(two_nooks());
+    let mut confirmed = two_nooks();
+    confirmed.nooks[0].look = Look::Glass;
+    windows.show_status(confirmed);
+    assert_eq!(find(&w, "Glass look").accessible_checked(), Some(true));
+    windows.close_all();
+}
+
+fn transparencies(sent: &Sent) -> Vec<u8> {
+    sent.borrow()
+        .iter()
+        .filter_map(|c| match c {
+            Command::SetNook {
+                change: NookChange::Transparency(t),
+                ..
+            } => Some(*t),
+            _ => None,
+        })
+        .collect()
+}
+
+fn nook_page_slider_sends_at_most_every_33_ms() {
+    let (windows, _session, w, sent) = nook_page_with(two_nooks(), "aa01");
+    let model = w.global::<SettingsModel>();
+    // Dragged from 0 to 90 in 18 steps within 100 ms.
+    for step in 1..=18 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+        model.invoke_nook_transparency_moved("aa01".into(), step * 5);
+    }
+    model.invoke_nook_transparency_released("aa01".into(), 90);
+    let during = transparencies(&sent);
+    assert!(during.len() <= 3, "{during:?}");
+    assert_eq!(during.last(), Some(&90));
+    // Still: no more, and the timer has stopped.
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    assert_eq!(transparencies(&sent), during);
+
+    // Let go before the timer fires: the value goes at once.
+    model.invoke_nook_transparency_moved("aa01".into(), 40);
+    model.invoke_nook_transparency_released("aa01".into(), 35);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+    assert_eq!(transparencies(&sent)[during.len()..], [35]);
+    windows.close_all();
+}
+
+fn nook_page_slider_keys_and_words() {
+    let mut status = two_nooks();
+    status.nooks[0].transparency = 45;
+    let (windows, _session, w, sent) = nook_page_with(status, "aa01");
+    let slider = find(&w, "Transparency");
+    assert_eq!(
+        slider.accessible_value().as_deref(),
+        Some("45% see-through")
+    );
+    slider.invoke_accessible_increment_action();
+    assert_eq!(transparencies(&sent), [50]);
+    assert_eq!(
+        find(&w, "Transparency").accessible_value().as_deref(),
+        Some("50% see-through")
+    );
+    windows.close_all();
+}
+
+fn folder_status() -> Status {
+    let mut s = two_nooks();
+    s.nooks.push(NookSummary {
+        kind: NookKind::Folder,
+        folder: Some(r"C:\Sandbox\Projects".into()),
+        ..summary("cc03", "Projects", 8)
+    });
+    s
+}
+
+fn nook_page_of_a_folder_view() {
+    let (windows, _session, w, sent) = nook_page_with(folder_status(), "cc03");
+    assert!(!exists(&w, "Keep tidy"));
+    assert!(exists(&w, r"C:\Sandbox\Projects"));
+    let page = w
+        .global::<SettingsModel>()
+        .get_nook_pages()
+        .row_data(2)
+        .unwrap();
+    let sorts: Vec<String> = page.sorts.iter().map(|s| s.to_string()).collect();
+    assert_eq!(sorts, ["Name", "Type", "Date modified"]);
+    click(&w, "Open folder");
+    assert_eq!(
+        *sent.borrow(),
+        [Command::OpenNookFolder { id: "cc03".into() }]
+    );
+    windows.close_all();
+
+    let (windows, _session, w, _sent) = nook_page_with(folder_status(), "aa01");
+    assert!(exists(&w, "Keep tidy"));
+    let page = w
+        .global::<SettingsModel>()
+        .get_nook_pages()
+        .row_data(0)
+        .unwrap();
+    assert_eq!(page.sorts.row_data(0).as_deref(), Some("My own order"));
+    windows.close_all();
+}
+
+fn nook_page_title_and_buttons() {
+    let (windows, _session, w, sent) = nook_page_with(two_nooks(), "aa01");
+    let model = w.global::<SettingsModel>();
+    find(&w, "Title").mock_single_click(slint::platform::PointerEventButton::Left);
+    find(&w, "Title").set_accessible_value("  Office ");
+    press(&w, Key::Return);
+    assert_eq!(
+        *sent.borrow(),
+        [set_nook("aa01", NookChange::Title("Office".into()))]
+    );
+    // An empty title puts the old one back.
+    find(&w, "Title").set_accessible_value("   ");
+    press(&w, Key::Return);
+    assert_eq!(
+        find(&w, "Title").accessible_value().as_deref(),
+        Some("Work")
+    );
+    assert_eq!(sent.borrow().len(), 1);
+
+    click(&w, "Roll up");
+    click(&w, "Delete nook…");
+    assert_eq!(model.get_confirm(), "delete");
+    click(&w, "Delete nook");
+    assert_eq!(
+        sent.borrow()[1..],
+        [
+            set_nook("aa01", NookChange::RolledUp(true)),
+            Command::DeleteNookNow { id: "aa01".into() },
+        ]
+    );
     windows.close_all();
 }
 

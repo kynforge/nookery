@@ -95,3 +95,93 @@ fn look_indexes_round_trip() {
     assert_eq!(present::look_from_index(9), None);
     assert_eq!(present::look_from_index(-1), None);
 }
+
+#[test]
+fn a_nooks_look_cards_are_the_renderers_style_in_its_colour() {
+    use nookery_core::appearance::style_for;
+    for dark in [true, false] {
+        for (colour, tint, gradient) in [
+            (NookColour::Solid(NookTint::Rose), NookTint::Rose, None),
+            (
+                NookColour::Gradient(Gradient::Aurora),
+                NookTint::None,
+                Some(Gradient::Aurora),
+            ),
+        ] {
+            let cards = present::looks_in(colour, 35, dark);
+            assert_eq!(cards.len(), Look::ALL.len());
+            for (card, look) in cards.iter().zip(Look::ALL) {
+                let s = style_for(look, tint, gradient, 35, dark);
+                assert_eq!(card.look, look);
+                assert_eq!(card.body, s.body, "{look:?} {colour:?} dark={dark}");
+                assert_eq!(card.title, s.title);
+                assert_eq!(card.edge, s.edge);
+                assert_eq!(card.edge_width, s.edge_width);
+                assert_eq!(card.radius, s.radius);
+                assert_eq!(card.text, s.text);
+                assert_eq!(card.rule, s.title_rule.map(|r| (r.fill, r.thickness)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_nooks_page() {
+    use nookery_core::model::{Category, IconSize, NookKind, SortOrder};
+    let group = NookSummary {
+        collects: Some(Category::Documents),
+        icon_size: IconSize::Large,
+        sort: SortOrder::Type,
+        transparency: 45,
+        ..nook("g", NookColour::Gradient(Gradient::Ember))
+    };
+    let p = present::nook_page(&group);
+    assert!(p.group);
+    assert_eq!(p.folder, "");
+    assert_eq!(present::collects()[p.collects].1, "New documents");
+    assert_eq!(present::ICON_SIZES[p.icon_size].1, "Large");
+    assert_eq!(present::sorts(true)[p.sort].1, "Type");
+    assert_eq!(p.transparency, 45);
+    assert_eq!(
+        present::colour_from_index(present::colour_index(p.colour)),
+        Some(NookColour::Gradient(Gradient::Ember))
+    );
+
+    let folder = NookSummary {
+        kind: NookKind::Folder,
+        folder: Some(r"C:\Sandbox\Projects".into()),
+        sort: SortOrder::Manual,
+        ..nook("f", NookColour::default())
+    };
+    let p = present::nook_page(&folder);
+    assert!(!p.group);
+    assert_eq!(p.folder, r"C:\Sandbox\Projects");
+    let labels: Vec<&str> = present::sorts(false).iter().map(|(_, l)| *l).collect();
+    assert_eq!(labels, ["Name", "Type", "Date modified"]);
+    assert_eq!(
+        labels[p.sort], "Name",
+        "a folder view's own order is by name"
+    );
+
+    let names: Vec<&str> = present::colours()
+        .into_iter()
+        .map(present::colour_name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "None",
+            "Blue",
+            "Green",
+            "Amber",
+            "Rose",
+            "Violet",
+            "Aurora",
+            "Cyber",
+            "Ember",
+            "Deep space",
+            "Matrix"
+        ]
+    );
+    assert_eq!(present::transparency_words(45), "45% see-through");
+}

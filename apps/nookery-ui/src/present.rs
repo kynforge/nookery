@@ -2,10 +2,10 @@
 //! `.slint` models by `windows.rs`.
 
 use crate::words;
-use nookery_core::appearance::{Fill, Stroke, gradient_vivid, look_name, style_for};
-use nookery_core::model::{Look, NookTint};
+use nookery_core::appearance::{Fill, Stroke, gradient_name, gradient_vivid, look_name, style_for};
+use nookery_core::model::{Category, Gradient, IconSize, Look, NookKind, NookTint, SortOrder};
 use nookery_core::view::{Argb, tints};
-use nookery_ipc::{NookColour, Status};
+use nookery_ipc::{NookColour, NookSummary, Status};
 
 /// A nook's colour as a swatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,12 +96,22 @@ pub struct LookCard {
     pub text: Argb,
 }
 
-/// The four looks' previews, in order, for the dark or light theme.
+/// The four looks' previews, in order, for the dark or light theme: nooks with no colour
+/// (General's "Look for new nooks").
 pub fn look_cards(dark: bool) -> Vec<LookCard> {
+    looks_in(NookColour::default(), 0, dark)
+}
+
+/// The four looks' previews in a nook's colour and transparency (its page's "Look").
+pub fn looks_in(colour: NookColour, transparency: u8, dark: bool) -> Vec<LookCard> {
+    let (tint, gradient) = match colour {
+        NookColour::Solid(t) => (t, None),
+        NookColour::Gradient(g) => (NookTint::None, Some(g)),
+    };
     Look::ALL
         .into_iter()
         .map(|look| {
-            let s = style_for(look, NookTint::None, None, 0, dark);
+            let s = style_for(look, tint, gradient, transparency, dark);
             LookCard {
                 look,
                 name: look_name(look),
@@ -115,6 +125,159 @@ pub fn look_cards(dark: bool) -> Vec<LookCard> {
             }
         })
         .collect()
+}
+
+// ---- a nook's page -----------------------------------------------------------------------------
+
+/// The colours a nook can take, in the page's order: None and the five tints, then the five
+/// gradients. A swatch's index is its place here.
+pub fn colours() -> Vec<NookColour> {
+    NookTint::ALL
+        .into_iter()
+        .map(NookColour::Solid)
+        .chain(Gradient::ALL.into_iter().map(NookColour::Gradient))
+        .collect()
+}
+
+/// A colour's name, as the nook's menu says it.
+pub fn colour_name(c: NookColour) -> &'static str {
+    match c {
+        NookColour::Solid(t) => match t {
+            NookTint::None => "None",
+            NookTint::Blue => "Blue",
+            NookTint::Green => "Green",
+            NookTint::Amber => "Amber",
+            NookTint::Rose => "Rose",
+            NookTint::Violet => "Violet",
+        },
+        NookColour::Gradient(g) => gradient_name(g),
+    }
+}
+
+pub fn colour_index(c: NookColour) -> i32 {
+    colours().iter().position(|x| *x == c).unwrap_or(0) as i32
+}
+
+pub fn colour_from_index(i: i32) -> Option<NookColour> {
+    usize::try_from(i)
+        .ok()
+        .and_then(|i| colours().get(i).copied())
+}
+
+pub const ICON_SIZES: [(IconSize, &str); 3] = [
+    (IconSize::Small, "Small"),
+    (IconSize::Medium, "Medium"),
+    (IconSize::Large, "Large"),
+];
+
+/// "Sort by"'s choices: "My own order" only for a group nook (a folder view has no order of
+/// its own).
+pub fn sorts(group: bool) -> Vec<(SortOrder, &'static str)> {
+    let mut v = Vec::new();
+    if group {
+        v.push((SortOrder::Manual, "My own order"));
+    }
+    v.extend([
+        (SortOrder::Name, "Name"),
+        (SortOrder::Type, "Type"),
+        (SortOrder::DateModified, "Date modified"),
+    ]);
+    v
+}
+
+/// "Keep tidy"'s choices, with the menu's words: Off, then "New documents" and the rest, in
+/// 0.1.4's order.
+pub fn collects() -> Vec<(Option<Category>, String)> {
+    const CATEGORIES: [Category; 7] = [
+        Category::Apps,
+        Category::Folders,
+        Category::Documents,
+        Category::Pictures,
+        Category::Media,
+        Category::Installers,
+        Category::Other,
+    ];
+    std::iter::once((None, "Off".to_owned()))
+        .chain(CATEGORIES.into_iter().map(|c| {
+            (
+                Some(c),
+                format!("New {}", nookery_core::tidy::title(c).to_lowercase()),
+            )
+        }))
+        .collect()
+}
+
+/// What a nook's page shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NookPage {
+    pub id: String,
+    pub title: String,
+    pub group: bool,
+    /// A folder view's folder ("" for a group nook).
+    pub folder: String,
+    pub look: Look,
+    pub colour: NookColour,
+    pub transparency: u8,
+    /// Index into [`ICON_SIZES`].
+    pub icon_size: usize,
+    /// Index into [`sorts`] for this nook.
+    pub sort: usize,
+    /// Index into [`collects`].
+    pub collects: usize,
+    pub rolled_up: bool,
+    pub delete_title: String,
+    pub delete_body: String,
+}
+
+pub fn nook_page(n: &NookSummary) -> NookPage {
+    let group = n.kind == NookKind::Group;
+    // A folder view saved with "My own order" sorts by name, as its menu shows.
+    let sort = if !group && n.sort == SortOrder::Manual {
+        SortOrder::Name
+    } else {
+        n.sort
+    };
+    NookPage {
+        id: n.id.clone(),
+        title: n.title.clone(),
+        group,
+        folder: if group {
+            String::new()
+        } else {
+            n.folder.clone().unwrap_or_default()
+        },
+        look: n.look,
+        colour: n.colour,
+        transparency: n.transparency,
+        icon_size: ICON_SIZES
+            .iter()
+            .position(|(s, _)| *s == n.icon_size)
+            .unwrap_or(1),
+        sort: sorts(group)
+            .iter()
+            .position(|(s, _)| *s == sort)
+            .unwrap_or(0),
+        collects: if group {
+            collects()
+                .iter()
+                .position(|(c, _)| *c == n.collects)
+                .unwrap_or(0)
+        } else {
+            0
+        },
+        rolled_up: n.rolled_up,
+        delete_title: nookery_core::words::delete_title(&n.title),
+        delete_body: nookery_core::words::delete_body(n.kind, n.items),
+    }
+}
+
+pub fn nook_pages(s: &Status) -> Vec<NookPage> {
+    s.nooks.iter().map(nook_page).collect()
+}
+
+/// The transparency slider's value as words: "45% see-through".
+pub fn transparency_words(percent: u8) -> String {
+    format!("{percent}% see-through")
 }
 
 /// A look's index in the `.slint` files (its place in `Look::ALL`).
@@ -215,6 +378,88 @@ impl From<&LookCard> for ui::LookCard {
             text: color(c.text),
         }
     }
+}
+
+fn strings<'a>(items: impl IntoIterator<Item = &'a str>) -> slint::ModelRc<slint::SharedString> {
+    let v: Vec<slint::SharedString> = items.into_iter().map(Into::into).collect();
+    slint::ModelRc::new(VecModel::from(v))
+}
+
+fn cards(v: &[LookCard]) -> slint::ModelRc<ui::LookCard> {
+    let v: Vec<ui::LookCard> = v.iter().map(ui::LookCard::from).collect();
+    slint::ModelRc::new(VecModel::from(v))
+}
+
+/// The colours' swatches for the page, with their names.
+pub fn colour_swatches() -> Vec<ui::ColourSwatch> {
+    colours()
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let sw = swatch(&c);
+            let (from, to) = swatch_stops(sw);
+            ui::ColourSwatch {
+                index: i as i32,
+                name: colour_name(c).into(),
+                from: color(from),
+                to: color(to),
+                plain: sw == Swatch::Plain,
+            }
+        })
+        .collect()
+}
+
+impl From<&NookPage> for ui::NookDetail {
+    fn from(p: &NookPage) -> ui::NookDetail {
+        ui::NookDetail {
+            id: p.id.as_str().into(),
+            title: p.title.as_str().into(),
+            group: p.group,
+            folder: p.folder.as_str().into(),
+            look: look_index(p.look),
+            colour: colour_index(p.colour),
+            transparency: i32::from(p.transparency),
+            icon_size: p.icon_size as i32,
+            sorts: strings(sorts(p.group).into_iter().map(|(_, l)| l)),
+            sort: p.sort as i32,
+            collects: p.collects as i32,
+            rolled_up: p.rolled_up,
+            delete_title: p.delete_title.as_str().into(),
+            delete_body: p.delete_body.as_str().into(),
+            looks_dark: cards(&looks_in(p.colour, p.transparency, true)),
+            looks_light: cards(&looks_in(p.colour, p.transparency, false)),
+        }
+    }
+}
+
+/// The page's fixed choices: icon sizes and Keep tidy's.
+pub fn icon_size_names() -> slint::ModelRc<slint::SharedString> {
+    strings(ICON_SIZES.iter().map(|(_, l)| *l))
+}
+
+pub fn collects_names() -> slint::ModelRc<slint::SharedString> {
+    let names = collects();
+    strings(names.iter().map(|(_, l)| l.as_str()))
+}
+
+/// Brings `model` to `pages`, replacing only the pages that changed (`last` is what the model
+/// holds), so the page on show keeps its controls and their state.
+pub fn sync_pages(
+    model: &VecModel<ui::NookDetail>,
+    last: &mut Vec<NookPage>,
+    pages: Vec<NookPage>,
+) {
+    let same_ids = last.len() == pages.len() && last.iter().zip(&pages).all(|(a, b)| a.id == b.id);
+    if !same_ids {
+        model.set_vec(pages.iter().map(ui::NookDetail::from).collect::<Vec<_>>());
+    } else {
+        for (i, (old, new)) in last.iter().zip(&pages).enumerate() {
+            if old != new {
+                model.set_row_data(i, ui::NookDetail::from(new));
+            }
+        }
+    }
+    *last = pages;
 }
 
 /// Brings `model` to `rows`. With the same nooks in the same order, only the rows that

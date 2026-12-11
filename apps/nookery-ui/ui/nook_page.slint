@@ -1,0 +1,305 @@
+// A nook's own page in Settings: its title, look, colour, transparency, icons, Keep tidy (or
+// its folder), and roll up and delete. Every control asks for its change at once, and the
+// nook on the desktop redraws: the desktop is the true preview. There is no Apply.
+//
+// The page shows what `nook` says. A choice changes `nook` at once (windows.rs), and the next
+// Status then wins, so a refused change goes back.
+
+import { Palette, Button, LineEdit, Slider, ComboBox, ScrollView } from "std-widgets.slint";
+import { Card, SectionTitle, SecondaryText, CaptionText } from "theme.slint";
+import { LookCard, LookRow, ColourSwatch, ColourRow } from "looks.slint";
+
+// A nook, as its page shows it.
+export struct NookDetail {
+    id: string,
+    title: string,
+    // A group nook (else a folder view).
+    group: bool,
+    // A folder view's folder.
+    folder: string,
+    look: int,
+    // Index into the page's colours: None and the tints, then the gradients.
+    colour: int,
+    // Percent, 0 to 90 in steps of 5.
+    transparency: int,
+    icon-size: int,
+    // "Sort by"'s choices for this nook, and the current one.
+    sorts: [string],
+    sort: int,
+    // Index into Keep tidy's choices (0 is Off).
+    collects: int,
+    rolled-up: bool,
+    delete-title: string,
+    delete-body: string,
+    // The four looks in this nook's colour.
+    looks-dark: [LookCard],
+    looks-light: [LookCard],
+}
+
+component Labelled inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 12px;
+    Text {
+        text: root.label;
+        width: 96px;
+        vertical-alignment: center;
+        color: Palette.foreground;
+    }
+    @children
+}
+
+export component NookPage inherits ScrollView {
+    in property <NookDetail> nook;
+    in property <bool> dark;
+    in property <[ColourSwatch]> tints;
+    in property <[ColourSwatch]> gradients;
+    in property <[string]> icon-sizes;
+    in property <[string]> collects-names;
+
+    // The title typed, saved: the text to show back (the old title for an empty one).
+    callback save-title(string) -> string;
+    callback chose-look(int);
+    callback chose-colour(int);
+    // The slider moved (sent at most ~30 times a second) or was let go (sent at once).
+    callback transparency-moved(int);
+    callback transparency-released(int);
+    callback chose-icon-size(int);
+    callback chose-sort(int);
+    callback chose-collects(int);
+    callback set-rolled-up(bool);
+    callback open-folder();
+    callback delete();
+
+    property <bool> dragging;
+
+    // A new Status: the controls follow it, except one the user is busy with.
+    property <string> saved-title: root.nook.title;
+    property <int> saved-transparency: root.nook.transparency;
+    property <int> saved-icon-size: root.nook.icon-size;
+    property <int> saved-sort: root.nook.sort;
+    changed saved-title => {
+        if !title.has-focus {
+            title.text = self.saved-title;
+        }
+    }
+    changed saved-transparency => {
+        if !self.dragging {
+            slider.value = self.saved-transparency;
+        }
+    }
+    changed saved-icon-size => {
+        icon-size.current-index = self.saved-icon-size;
+    }
+    changed saved-sort => {
+        sort.current-index = self.saved-sort;
+    }
+
+    property <int> shown-transparency: Math.round(slider.value / 5) * 5;
+    function save() {
+        title.text = root.save-title(title.text);
+    }
+    function nudge(by: int) {
+        slider.value = Math.clamp(root.shown-transparency + by, 0, 90);
+        root.transparency-released(root.shown-transparency);
+    }
+
+    VerticalLayout {
+        width: root.visible-width;
+        padding: 24px;
+        padding-right: 28px;
+        spacing: 10px;
+        alignment: start;
+
+        Card {
+            title := LineEdit {
+                accessible-label: "Title";
+                text: root.nook.title;
+                font-size: 18px;
+                accepted => {
+                    root.save();
+                }
+                changed has-focus => {
+                    if !self.has-focus {
+                        root.save();
+                    }
+                }
+            }
+            SecondaryText {
+                text: root.nook.group ? "A nook on your desktop." : "A folder view on your desktop: it shows a folder's files where they are.";
+            }
+        }
+
+        Card {
+            SectionTitle {
+                text: "Look";
+            }
+            LookRow {
+                cards: root.dark ? root.nook.looks-dark : root.nook.looks-light;
+                current: root.nook.look;
+                label: "Look";
+                chose(look) => {
+                    root.chose-look(look);
+                }
+            }
+            CaptionText {
+                text: "The blur can't be shown here: the nook on your desktop shows the real thing.";
+            }
+        }
+
+        Card {
+            SectionTitle {
+                text: "Colour";
+            }
+            ColourRow {
+                tints: root.tints;
+                gradients: root.gradients;
+                current: root.nook.colour;
+                chose(colour) => {
+                    root.chose-colour(colour);
+                }
+            }
+        }
+
+        Card {
+            SectionTitle {
+                text: "Transparency";
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                FocusScope {
+                    horizontal-stretch: 1;
+                    focus-on-click: false;
+                    focus-on-tab-navigation: false;
+                    // Page Up and Page Down move four steps (the slider takes the arrows,
+                    // Home and End).
+                    key-pressed(event) => {
+                        if event.text == Key.PageUp {
+                            root.nudge(20);
+                            return accept;
+                        }
+                        if event.text == Key.PageDown {
+                            root.nudge(-20);
+                            return accept;
+                        }
+                        reject
+                    }
+                    HorizontalLayout {
+                        slider := Slider {
+                            minimum: 0;
+                            maximum: 90;
+                            step: 5;
+                            value: root.nook.transparency;
+                            accessible-label: "Transparency";
+                            accessible-value: root.shown-transparency + "% see-through";
+                            changed(value) => {
+                                root.dragging = true;
+                                root.transparency-moved(Math.round(value / 5) * 5);
+                            }
+                            released(value) => {
+                                root.dragging = false;
+                                root.transparency-released(Math.round(value / 5) * 5);
+                            }
+                        }
+                    }
+                }
+                Text {
+                    text: root.shown-transparency + "%";
+                    width: 40px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    color: Palette.foreground;
+                    accessible-role: none;
+                }
+            }
+        }
+
+        Card {
+            SectionTitle {
+                text: "Icons";
+            }
+            Labelled {
+                label: "Icon size";
+                icon-size := ComboBox {
+                    accessible-label: "Icon size";
+                    model: root.icon-sizes;
+                    current-index: root.nook.icon-size;
+                    selected => {
+                        root.chose-icon-size(self.current-index);
+                    }
+                }
+            }
+            Labelled {
+                label: "Sort by";
+                sort := ComboBox {
+                    accessible-label: "Sort by";
+                    model: root.nook.sorts;
+                    current-index: root.nook.sort;
+                    selected => {
+                        root.chose-sort(self.current-index);
+                    }
+                }
+            }
+        }
+
+        if root.nook.group: Card {
+            property <int> saved-collects: root.nook.collects;
+            changed saved-collects => {
+                collects.current-index = self.saved-collects;
+            }
+            SectionTitle {
+                text: "Keep tidy";
+            }
+            SecondaryText {
+                text: "New files of this kind that land on your desktop go straight into this nook.";
+            }
+            Labelled {
+                label: "Collects";
+                collects := ComboBox {
+                    accessible-label: "Keep tidy";
+                    model: root.collects-names;
+                    current-index: root.nook.collects;
+                    selected => {
+                        root.chose-collects(self.current-index);
+                    }
+                }
+            }
+        }
+        if !root.nook.group: Card {
+            SectionTitle {
+                text: "Folder";
+            }
+            Text {
+                text: root.nook.folder;
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+            HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: "Open folder";
+                    clicked => {
+                        root.open-folder();
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            padding-top: 4px;
+            Button {
+                text: root.nook.rolled-up ? "Keep open" : "Roll up";
+                clicked => {
+                    root.set-rolled-up(!root.nook.rolled-up);
+                }
+            }
+            Button {
+                text: "Delete nook…";
+                clicked => {
+                    root.delete();
+                }
+            }
+        }
+    }
+}

@@ -10,8 +10,8 @@ use crate::ui::{self, SettingsModel, SettingsWindow, Shell, Theme, TidyWindow, W
 use nookery_ipc::WindowRequest;
 use nookery_ipc::{Command, NookChange, SettingChange, Status};
 use slint::{
-    CloseRequestResponse, ComponentHandle, ModelRc, PhysicalPosition, PhysicalSize, PlatformError,
-    VecModel,
+    CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, PhysicalSize,
+    PlatformError, VecModel,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -126,6 +126,11 @@ pub struct Windows {
     status: RefCell<Option<Status>>,
     /// Settings' list of nooks, replaced in place on each `Status`.
     nook_rows: Rc<VecModel<ui::NookRow>>,
+    /// The nooks' pages, and what the model holds of them.
+    nook_pages: Rc<VecModel<ui::NookDetail>>,
+    last_pages: RefCell<Vec<present::NookPage>>,
+    /// The transparency slider's changes, at most ~30 a second.
+    slider: Rc<Throttle>,
     /// A page asked for that Settings can't show yet (it isn't made, or the nook isn't in a
     /// `Status` yet): shown as soon as it can be.
     pending_page: RefCell<Option<String>>,
@@ -150,6 +155,9 @@ impl Windows {
             send: Box::new(send),
             status: RefCell::new(None),
             nook_rows: Rc::new(VecModel::default()),
+            nook_pages: Rc::new(VecModel::default()),
+            last_pages: RefCell::new(Vec::new()),
+            slider: Rc::new(Throttle::default()),
             pending_page: RefCell::new(None),
             me: me.clone(),
         })
@@ -211,6 +219,11 @@ impl Windows {
         };
         let rows = present::nook_rows(status);
         present::sync_rows(&self.nook_rows, &rows);
+        present::sync_pages(
+            &self.nook_pages,
+            &mut self.last_pages.borrow_mut(),
+            present::nook_pages(status),
+        );
         let g = present::general(status);
         let m = w.global::<SettingsModel>();
         m.set_summary(g.summary.into());
@@ -240,6 +253,13 @@ impl Windows {
     fn setup_settings(&self, w: &SettingsWindow) {
         let m = w.global::<SettingsModel>();
         m.set_nooks(ModelRc::from(self.nook_rows.clone()));
+        m.set_nook_pages(ModelRc::from(self.nook_pages.clone()));
+        let swatches = present::colour_swatches();
+        let (tints, gradients) = swatches.split_at(nookery_core::model::NookTint::ALL.len());
+        m.set_swatch_tints(ModelRc::new(VecModel::from(tints.to_vec())));
+        m.set_swatch_gradients(ModelRc::new(VecModel::from(gradients.to_vec())));
+        m.set_icon_sizes(present::icon_size_names());
+        m.set_collects_names(present::collects_names());
         let cards = |dark| {
             let cards: Vec<ui::LookCard> = present::look_cards(dark)
                 .iter()
@@ -319,12 +339,161 @@ impl Windows {
                 change: NookChange::Title(title.into()),
             });
         });
+        self.setup_nook_pages(&m, send.clone());
         let s = send.clone();
         m.on_open_data_folder(move || s(Command::OpenDataFolder));
         m.on_open_log_folder(move || send(Command::OpenLogFolder));
 
         self.fill_settings(w);
         self.show_pending_page(w, &self.rows());
+    }
+
+    /// A nook page's controls: each sends its `SetNook` at once, but the slider's go through
+    /// the throttle.
+    fn setup_nook_pages(&self, m: &SettingsModel<'_>, send: impl Fn(Command) + Clone + 'static) {
+        let me = self.me.clone();
+        let set = move |id: slint::SharedString, change: NookChange| {
+            if let Some(w) = me.upgrade() {
+                w.show_ahead(&id, &change);
+            }
+            send(Command::SetNook {
+                id: id.into(),
+                change,
+            })
+        };
+        let me = self.me.clone();
+        let s = set.clone();
+        m.on_save_title(move |id, text| {
+            let typed = text.trim();
+            let current = me
+                .upgrade()
+                .and_then(|w| {
+                    w.last_pages
+                        .borrow()
+                        .iter()
+                        .find(|p| p.id == id.as_str())
+                        .map(|p| p.title.clone())
+                })
+                .unwrap_or_default();
+            // An empty title puts the old one back.
+            if typed.is_empty() {
+                return current.into();
+            }
+            if typed != current {
+                s(id, NookChange::Title(typed.into()));
+            }
+            typed.into()
+        });
+        let s = set.clone();
+        m.on_set_nook_look(move |id, i| {
+            if let Some(look) = present::look_from_index(i) {
+                s(id, NookChange::Look(look));
+            }
+        });
+        let s = set.clone();
+        m.on_set_nook_colour(move |id, i| {
+            if let Some(colour) = present::colour_from_index(i) {
+                s(id, NookChange::Colour(colour));
+            }
+        });
+        let s = set.clone();
+        let slider = self.slider.clone();
+        m.on_nook_transparency_moved(move |id, t| {
+            let s = s.clone();
+            slider.moved(id.into(), percent(t), move |id, t| {
+                s(id.into(), NookChange::Transparency(t))
+            });
+        });
+        let s = set.clone();
+        let slider = self.slider.clone();
+        m.on_nook_transparency_released(move |id, t| {
+            let s = s.clone();
+            slider.released(id.into(), percent(t), move |id, t| {
+                s(id.into(), NookChange::Transparency(t))
+            });
+        });
+        let s = set.clone();
+        m.on_set_nook_icon_size(move |id, i| {
+            if let Some((size, _)) = usize::try_from(i)
+                .ok()
+                .and_then(|i| present::ICON_SIZES.get(i))
+            {
+                s(id, NookChange::IconSize(*size));
+            }
+        });
+        let s = set.clone();
+        let me = self.me.clone();
+        m.on_set_nook_sort(move |id, i| {
+            let group = me.upgrade().and_then(|w| {
+                w.last_pages
+                    .borrow()
+                    .iter()
+                    .find(|p| p.id == id.as_str())
+                    .map(|p| p.group)
+            });
+            let sort = group.and_then(|g| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| present::sorts(g).get(i).map(|(s, _)| *s))
+            });
+            if let Some(sort) = sort {
+                s(id, NookChange::Sort(sort));
+            }
+        });
+        let s = set.clone();
+        m.on_set_nook_collects(move |id, i| {
+            if let Some((c, _)) = usize::try_from(i)
+                .ok()
+                .and_then(|i| present::collects().into_iter().nth(i))
+            {
+                s(id, NookChange::Collects(c));
+            }
+        });
+        let s = set.clone();
+        m.on_set_nook_rolled_up(move |id, on| s(id, NookChange::RolledUp(on)));
+        let me = self.me.clone();
+        m.on_open_nook_folder(move |id| {
+            if let Some(w) = me.upgrade() {
+                w.send(Command::OpenNookFolder { id: id.into() });
+            }
+        });
+    }
+
+    /// Shows a nook's change on its page before the main process confirms it. The next
+    /// `Status` replaces it, so a change that was refused goes back.
+    fn show_ahead(&self, id: &str, change: &NookChange) {
+        let mut last = self.last_pages.borrow_mut();
+        let Some(i) = last.iter().position(|p| p.id == id) else {
+            return;
+        };
+        let page = &mut last[i];
+        match change {
+            NookChange::Look(look) => page.look = *look,
+            NookChange::Colour(colour) => page.colour = *colour,
+            NookChange::IconSize(size) => {
+                page.icon_size = present::ICON_SIZES
+                    .iter()
+                    .position(|(s, _)| s == size)
+                    .unwrap_or(page.icon_size)
+            }
+            NookChange::Sort(sort) => {
+                page.sort = present::sorts(page.group)
+                    .iter()
+                    .position(|(s, _)| s == sort)
+                    .unwrap_or(page.sort)
+            }
+            NookChange::Collects(c) => {
+                page.collects = present::collects()
+                    .iter()
+                    .position(|(x, _)| x == c)
+                    .unwrap_or(page.collects)
+            }
+            NookChange::RolledUp(on) => page.rolled_up = *on,
+            // The title box and the slider show their own values already.
+            _ => return,
+        }
+        self.nook_pages
+            .set_row_data(i, ui::NookDetail::from(&*page));
     }
 
     /// Opens a window of `kind`, or brings the open one forward.
@@ -472,6 +641,62 @@ impl Windows {
         self.slots.borrow()[kind.index()]
             .as_ref()
             .map(|s| f(s.window()))
+    }
+}
+
+/// A slider's percent, as the main process takes it (it clamps and rounds again).
+fn percent(t: i32) -> u8 {
+    u8::try_from(t.clamp(0, 90)).unwrap_or(0)
+}
+
+/// How often a dragged slider tells the main process: ~30 times a second, so the nook on the
+/// desktop redraws smoothly and the main process isn't flooded.
+pub const SLIDER_EVERY: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// Passes on the newest of a slider's values at most every [`SLIDER_EVERY`], and the value it
+/// is let go at at once. Its timer runs only while the slider moves.
+#[derive(Default)]
+pub struct Throttle {
+    pending: RefCell<Option<(String, u8)>>,
+    sent: RefCell<Option<(String, u8)>>,
+    timer: slint::Timer,
+}
+
+impl Throttle {
+    /// The slider moved to `value`: sent within [`SLIDER_EVERY`], unless a newer one comes.
+    pub fn moved(self: &Rc<Self>, id: String, value: u8, send: impl Fn(&str, u8) + 'static) {
+        *self.pending.borrow_mut() = Some((id, value));
+        if self.timer.running() {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        self.timer
+            .start(slint::TimerMode::Repeated, SLIDER_EVERY, move || {
+                let Some(me) = me.upgrade() else {
+                    return;
+                };
+                match me.pending.borrow_mut().take() {
+                    Some(newest) => {
+                        if me.sent.borrow().as_ref() != Some(&newest) {
+                            send(&newest.0, newest.1);
+                            *me.sent.borrow_mut() = Some(newest);
+                        }
+                    }
+                    // Still: the timer stops until the slider moves again.
+                    None => me.timer.stop(),
+                }
+            });
+    }
+
+    /// The slider was let go at `value` (or moved by a key): sent now, if it isn't what was
+    /// sent last.
+    pub fn released(&self, id: String, value: u8, send: impl Fn(&str, u8)) {
+        self.timer.stop();
+        self.pending.borrow_mut().take();
+        let last = self.sent.borrow_mut().take();
+        if last.as_ref() != Some(&(id.clone(), value)) {
+            send(&id, value);
+        }
     }
 }
 
