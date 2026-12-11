@@ -1,10 +1,8 @@
 mod common;
 
-use nookery_core::items::{
-    ItemMetrics, MIN_PLACEMENT_HEIGHT, MIN_PLACEMENT_WIDTH, display_name, elevated_allowed,
-    rename_target,
-};
+use nookery_core::items::{ItemMetrics, display_name, elevated_allowed, rename_target};
 use nookery_core::model::IconSize;
+use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
 
 fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|x| x.to_string()).collect()
@@ -65,7 +63,7 @@ fn a_nook_is_sized_to_fit_its_items_up_to_four_columns_and_rows() {
         m.size_for(3).0,
         ItemMetrics::PADDING * 2.0 + 3.0 * m.cell_width
     );
-    assert!(w1 >= MIN_PLACEMENT_WIDTH && h1 >= MIN_PLACEMENT_HEIGHT);
+    assert!(w1 >= MIN_WIDTH && h1 >= MIN_HEIGHT);
     assert_eq!(w9, ItemMetrics::PADDING * 2.0 + 4.0 * m.cell_width);
     assert_eq!(
         h9,

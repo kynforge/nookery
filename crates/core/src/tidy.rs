@@ -1,10 +1,11 @@
 //! "Tidy my desktop": loose items go into one nook per category, laid out neatly from the
 //! top-left.
 
-use crate::items::{ItemMetrics, MIN_PLACEMENT_HEIGHT, MIN_PLACEMENT_WIDTH, path_extension};
+use crate::items::{ItemMetrics, path_extension};
 use crate::model::{
     Category, Display, IconSize, Layout, Nook, NookKind, NookTint, Placement, Rect,
 };
+use crate::placements::clamp_into;
 use std::cmp::Ordering;
 
 /// A loose item on the desktop.
@@ -174,25 +175,6 @@ pub fn tidy(
     result
 }
 
-/// Shrinks a box to fit the area (never below the minimum size), then slides it inside
-/// (0.1.4's `Placements.ClampInto`; the placements module owns it once it is ported).
-fn clamp_into(b: Rect, area: &Rect) -> Rect {
-    let w = b
-        .width
-        .clamp(MIN_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH.max(area.width));
-    let h = b
-        .height
-        .clamp(MIN_PLACEMENT_HEIGHT, MIN_PLACEMENT_HEIGHT.max(area.height));
-    let x = b.x.clamp(area.x, area.x.max(area.right() - w));
-    let y = b.y.clamp(area.y, area.y.max(area.bottom() - h));
-    Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    }
-}
-
 /// Walks down the current column (then on to the next) until the box fits without touching
 /// anything.
 fn find_spot(
@@ -216,7 +198,7 @@ fn find_spot(
                 y: *y,
                 ..wanted
             },
-            area,
+            *area,
         );
         let padded = Rect {
             x: candidate.x - SPACING / 2.0,
@@ -239,5 +221,5 @@ fn find_spot(
         *column_width = column_width.max(candidate.width);
         return candidate;
     }
-    clamp_into(wanted, area) // a crowded screen: overlap rather than fail
+    clamp_into(wanted, *area) // a crowded screen: overlap rather than fail
 }

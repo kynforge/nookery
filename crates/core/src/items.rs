@@ -7,13 +7,6 @@ use std::cmp::Ordering;
 use std::path::Path;
 use std::time::SystemTime;
 
-/// A nook never shrinks below this width (0.1.4's `Placements.MinWidth`; the placements
-/// module owns it once it is ported).
-pub const MIN_PLACEMENT_WIDTH: f64 = 180.0;
-/// An open nook always shows its title and at least one row of the smallest icons
-/// (0.1.4's `Placements.MinHeight`).
-pub const MIN_PLACEMENT_HEIGHT: f64 = ItemMetrics::TITLE_HEIGHT + ItemMetrics::PADDING * 2.0 + 74.0;
-
 const ALWAYS_HIDDEN: [&str; 5] = [".lnk", ".url", ".appref-ms", ".website", ".pif"];
 
 fn is_sep(c: char) -> bool {
@@ -183,7 +176,8 @@ impl ItemMetrics {
         let columns = count.clamp(1, Self::MAX_COLUMNS);
         let rows = count.div_ceil(Self::MAX_COLUMNS).clamp(1, Self::MAX_ROWS);
         (
-            MIN_PLACEMENT_WIDTH.max(Self::PADDING * 2.0 + columns as f64 * self.cell_width),
+            crate::placements::MIN_WIDTH
+                .max(Self::PADDING * 2.0 + columns as f64 * self.cell_width),
             Self::TITLE_HEIGHT + Self::PADDING * 2.0 + rows as f64 * self.cell_height,
         )
     }
