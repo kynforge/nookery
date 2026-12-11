@@ -1,0 +1,189 @@
+//! The admin helper's side of a `--set-hidden` run, called directly. `run` raises a UAC
+//! prompt, so it has no test here. Works only in throwaway folders.
+
+// One-item lists are written `&[x.clone()]`, as in hiding.rs.
+#![allow(clippy::cloned_ref_to_slice_refs)]
+
+mod common;
+
+use common::{HIDDEN, Sandbox};
+use nookery_win::elevated::{self, VERB};
+use nookery_win::hider;
+use std::fs;
+use std::path::Path;
+
+fn list_in(sb: &Sandbox) -> String {
+    Path::new(&sb.root())
+        .join("list.txt")
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn handle(sb: &Sandbox, list: &str) -> i32 {
+    elevated::handle(&[VERB.to_owned(), list.to_owned()], &sb.folders())
+}
+
+#[test]
+fn the_admin_helper_changes_only_files_directly_on_a_desktop() {
+    let sb = Sandbox::new();
+    let on_desktop = sb.new_file("Game.lnk", "shared");
+    let sub = sb.new_folder("sub", "shared");
+    let nested = sb.new_file("deep.lnk", &sub);
+    let outside = sb.new_file("outside.txt", "");
+    let list = list_in(&sb);
+    elevated::write_request(
+        Path::new(&list),
+        &[on_desktop.clone(), nested.clone(), outside.clone()],
+        &[],
+    )
+    .unwrap();
+
+    let code = handle(&sb, &list);
+
+    assert_eq!(code, 3); // it did what it was allowed to, and says it refused the rest
+    assert!(hider::is_hidden(&on_desktop));
+    assert!(!hider::is_hidden(&nested));
+    assert!(!hider::is_hidden(&outside));
+}
+
+#[test]
+fn the_admin_helper_reports_success_when_everything_asked_for_was_on_a_desktop() {
+    let sb = Sandbox::new();
+    let list = list_in(&sb);
+    let shared = sb.new_file("Game.lnk", "shared");
+    let user = sb.new_file("notes.txt", "user");
+    elevated::write_request(Path::new(&list), &[shared, user], &[]).unwrap();
+
+    assert_eq!(handle(&sb, &list), 0);
+}
+
+#[test]
+fn the_admin_helper_refuses_malformed_requests() {
+    let sb = Sandbox::new();
+    let folders = sb.folders();
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let missing = Path::new(&sb.root()).join("missing.txt");
+
+    assert_eq!(elevated::handle(&args(&[VERB, "on", "x"]), &folders), 2); // the old form
+    assert_eq!(elevated::handle(&args(&[VERB]), &folders), 2);
+    assert_eq!(
+        elevated::handle(&args(&[VERB, missing.to_str().unwrap()]), &folders),
+        2
+    );
+}
+
+#[test]
+fn the_admin_helper_hides_and_shows_in_one_run() {
+    let sb = Sandbox::new();
+    let to_hide = sb.new_file("New game.lnk", "shared");
+    let to_show = sb.new_file("Old game.lnk", "shared");
+    sb.set_attributes(&to_show, HIDDEN);
+    let list = list_in(&sb);
+    elevated::write_request(Path::new(&list), &[to_hide.clone()], &[to_show.clone()]).unwrap();
+
+    assert_eq!(handle(&sb, &list), 0);
+    assert!(hider::is_hidden(&to_hide));
+    assert!(!hider::is_hidden(&to_show));
+}
+
+#[test]
+fn the_admin_helper_refuses_lines_it_does_not_understand() {
+    let sb = Sandbox::new();
+    let shortcut = sb.new_file("Game.lnk", "shared");
+    let list = list_in(&sb);
+    fs::write(&list, format!("delete\t{shortcut}\r\nhide\t{shortcut}\r\n")).unwrap();
+
+    assert_eq!(handle(&sb, &list), 3);
+    assert!(Path::new(&shortcut).exists());
+    assert!(hider::is_hidden(&shortcut));
+}
+
+/// Not in 0.1.4: the helper runs as administrator, so a folder link on a desktop is left
+/// alone, and so is everything it points to.
+#[test]
+fn the_admin_helper_leaves_a_folder_link_on_a_desktop_alone() {
+    let sb = Sandbox::new();
+    let target = sb.new_folder("Target", "elsewhere");
+    let link = format!(r"{}\Projects link", sb.shared());
+    sb.junction(&link, &target);
+    let list = list_in(&sb);
+    elevated::write_request(Path::new(&list), &[link.clone()], &[]).unwrap();
+
+    assert_eq!(handle(&sb, &list), 3);
+    assert!(!hider::is_hidden(&link));
+    assert!(!hider::is_hidden(&target));
+    fs::remove_dir(&link).unwrap(); // the link itself, never its target
+}
+
+/// Not in 0.1.4: a desktop folder reached through a link could be pointed anywhere by an
+/// app without admin rights, so the helper changes nothing reached that way.
+#[test]
+fn the_admin_helper_changes_nothing_reached_through_a_link() {
+    let sb = Sandbox::new();
+    let real = sb.new_folder("Real desktop", "elsewhere");
+    let file = sb.new_file("Game.lnk", &real);
+    let linked = format!(r"{}\Linked desktop", sb.root());
+    sb.junction(&linked, &real);
+    let through_link = format!(r"{linked}\Game.lnk");
+    let folders = nookery_win::desktop_folders::DesktopFolders::new(sb.user(), linked.clone());
+    let list = list_in(&sb);
+    elevated::write_request(Path::new(&list), &[through_link.clone()], &[]).unwrap();
+
+    let code = elevated::handle(&[VERB.to_owned(), list.clone()], &folders);
+
+    assert_eq!(code, 3);
+    assert!(!hider::is_hidden(&file));
+    fs::remove_dir(&linked).unwrap();
+}
+
+#[test]
+fn a_request_is_written_as_tab_separated_lines_without_a_bom() {
+    let sb = Sandbox::new();
+    let list = list_in(&sb);
+    let a = format!(r"{}\a.txt", sb.user());
+    let b = format!(r"{}\b.txt", sb.shared());
+
+    elevated::write_request(Path::new(&list), &[a.clone()], &[b.clone()]).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&list).unwrap(),
+        format!("hide\t{a}\r\nshow\t{b}\r\n")
+    );
+}
+
+#[test]
+fn a_path_holding_a_line_break_is_never_written_into_a_request() {
+    let sb = Sandbox::new();
+    let list = list_in(&sb);
+    let sneaky = format!("{}\\a.txt\r\nshow\tC:\\Windows\\x", sb.user());
+
+    assert!(elevated::write_request(Path::new(&list), &[sneaky], &[]).is_err());
+    assert!(!Path::new(&list).exists());
+}
+
+#[test]
+fn the_admin_helper_hides_a_folder_and_reads_a_list_written_with_a_bom() {
+    let sb = Sandbox::new();
+    let folder = sb.new_folder("Games", "shared");
+    let list = list_in(&sb);
+    fs::write(&list, format!("\u{feff}hide\t{folder}\n")).unwrap();
+
+    assert_eq!(handle(&sb, &list), 0);
+    assert!(hider::is_hidden(&folder));
+    assert!(Path::new(&folder).is_dir());
+}
+
+/// Not in 0.1.4: a hard link is another name for a file that could be anywhere on the drive.
+#[test]
+fn the_admin_helper_leaves_a_hard_link_alone() {
+    let sb = Sandbox::new();
+    let original = sb.new_file("original.txt", "elsewhere");
+    let link = format!(r"{}\linked.txt", sb.shared());
+    fs::hard_link(&original, &link).unwrap();
+    let list = list_in(&sb);
+    elevated::write_request(Path::new(&list), &[link.clone()], &[]).unwrap();
+
+    assert_eq!(handle(&sb, &list), 3);
+    assert!(!hider::is_hidden(&original));
+}

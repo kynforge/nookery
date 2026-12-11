@@ -43,33 +43,42 @@ pub fn is_hidden(path: &str) -> bool {
 
 pub fn set_hidden(paths: &[String], hidden: bool) -> HideResult {
     let mut result = HideResult::default();
-    let mut folders = PathSet::new();
+    let mut changed = Vec::new();
     for path in paths {
         match flip(path, hidden) {
             Ok(is_directory) => {
-                let event = if is_directory {
-                    SHCNE_UPDATEDIR
-                } else {
-                    SHCNE_UPDATEITEM
-                };
-                notify(event, path);
-                if let Some(folder) = Path::new(path).parent().and_then(Path::to_str)
-                    && !folder.is_empty()
-                {
-                    folders.insert(folder.into());
-                }
+                changed.push((path.as_str(), is_directory));
                 result.done.push(path.clone());
             }
             Err(ERROR_ACCESS_DENIED) => result.need_admin.push(path.clone()),
             Err(code) => result.failed.push((path.clone(), code)),
         }
     }
-    // Each folder is refreshed once at the end, not once per item, so hiding hundreds of items
-    // doesn't redraw the desktop hundreds of times.
+    announce(&changed);
+    result
+}
+
+/// Tells Explorer these items (each with whether it is a folder) changed, then refreshes each
+/// of their folders once at the end, not once per item, so hiding hundreds of items doesn't
+/// redraw the desktop hundreds of times.
+pub(crate) fn announce(changed: &[(&str, bool)]) {
+    let mut folders = PathSet::new();
+    for &(path, is_directory) in changed {
+        let event = if is_directory {
+            SHCNE_UPDATEDIR
+        } else {
+            SHCNE_UPDATEITEM
+        };
+        notify(event, path);
+        if let Some(folder) = Path::new(path).parent().and_then(Path::to_str)
+            && !folder.is_empty()
+        {
+            folders.insert(folder.into());
+        }
+    }
     for folder in &folders {
         notify(SHCNE_UPDATEDIR, folder.as_str());
     }
-    result
 }
 
 /// The item's own attributes (a link's, not its target's), or the Win32 error code.

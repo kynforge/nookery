@@ -12,7 +12,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_PublicDesktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_Desktop, FOLDERID_Profile, FOLDERID_PublicDesktop, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath,
 };
 use windows_sys::core::{GUID, PWSTR};
 
@@ -37,6 +38,19 @@ impl DesktopFolders {
             known_folder(&FOLDERID_Desktop)?,
             known_folder(&FOLDERID_PublicDesktop)?,
         ))
+    }
+
+    /// As `current`, for the admin helper. Where the user Desktop folder lives is stored
+    /// where any app the user runs can change it, so it is kept only when it lies inside the
+    /// user's profile folder, which only an administrator can move. Otherwise it is left
+    /// empty, and nothing in it is changed with admin rights.
+    pub fn current_for_admin() -> io::Result<Self> {
+        let mut folders = Self::current()?;
+        let profile = known_folder(&FOLDERID_Profile)?;
+        if !is_inside(&folders.user, &profile) {
+            folders.user = String::new();
+        }
+        Ok(folders)
     }
 
     pub fn same_as(&self, other: &DesktopFolders) -> bool {
@@ -104,6 +118,21 @@ fn parent_is(path: &str, folder: &str) -> bool {
         })
 }
 
+/// Whether `path` lies strictly inside `folder`, comparing whole parts and ignoring case. A
+/// path with empty, `.` or `..` parts is never inside.
+fn is_inside(path: &str, folder: &str) -> bool {
+    let parts = |p: &str| -> Vec<String> {
+        separators(trim_ending_separator(p))
+            .split('\\')
+            .map(str::to_owned)
+            .collect()
+    };
+    let (path, folder) = (parts(path), parts(folder));
+    path.len() > folder.len()
+        && !path.iter().any(|p| p.is_empty() || p == "." || p == "..")
+        && path.iter().zip(&folder).all(|(a, b)| same(a, b))
+}
+
 fn separators(path: &str) -> String {
     path.replace('/', r"\")
 }
@@ -147,6 +176,18 @@ mod tests {
         assert!(!f.is_on_desktop(r"C:\Users\m\Desktop"));
         assert!(!f.is_on_desktop(r"C:\"));
         assert!(!f.is_on_desktop(""));
+    }
+
+    #[test]
+    fn a_folder_is_inside_another_only_by_whole_parts() {
+        let profile = r"C:\Users\m";
+        assert!(super::is_inside(r"C:\Users\m\Desktop", profile));
+        assert!(super::is_inside(r"c:\users\M\OneDrive\Desktop\", profile));
+        assert!(!super::is_inside(r"C:\Users\m", profile));
+        assert!(!super::is_inside(r"C:\Users\mallory\Desktop", profile));
+        assert!(!super::is_inside(r"C:\Users\m\..\x\Desktop", profile));
+        assert!(!super::is_inside(r"C:\Windows\System32", profile));
+        assert!(!super::is_inside("", profile));
     }
 
     #[test]
