@@ -93,12 +93,12 @@ const OLD_NOOKS_FOLDER: &str = "Clearpane.Nooks";
 /// never reads or writes inside. A development build looks under `NOOKERY_OLD_NOOKS_ROOT`
 /// instead of `%LOCALAPPDATA%`, for tests, and sees nothing without it.
 pub fn old_nooks_installed() -> bool {
-    old_nooks_guard(
-        dev_rules(),
-        std::env::var_os("NOOKERY_OLD_NOOKS_ROOT"),
-        std::env::var_os("LOCALAPPDATA"),
-    )
-    .is_some()
+    // The test variable's name stays out of shipped builds.
+    #[cfg(any(debug_assertions, feature = "measure"))]
+    let test_root = std::env::var_os("NOOKERY_OLD_NOOKS_ROOT");
+    #[cfg(not(any(debug_assertions, feature = "measure")))]
+    let test_root = None;
+    old_nooks_guard(dev_rules(), test_root, std::env::var_os("LOCALAPPDATA")).is_some()
 }
 
 /// What the normal start exits with when Nooks 0.1.4 is installed.

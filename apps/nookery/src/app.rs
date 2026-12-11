@@ -392,6 +392,12 @@ pub fn run(instance: Instance, signals: Arc<Signals>) -> i32 {
     let _ = SIGNALS.set(signals.clone());
     #[cfg(debug_assertions)]
     install_console_handler();
+    // Development builds in a sandbox: tests run while the user works elsewhere, so an
+    // editor Windows won't bring forward stays (`NOOKERY_TEST_FOCUS=lenient`).
+    #[cfg(debug_assertions)]
+    if sandbox && std::env::var("NOOKERY_TEST_FOCUS").is_ok_and(|v| v == "lenient") {
+        nook_window::set_focus_for_tests(nook_window::FocusForTests::Lenient);
+    }
 
     let hwnd = match create_hidden_window() {
         Ok(hwnd) => hwnd,
@@ -1815,6 +1821,15 @@ impl App {
     ) {
         claim.extend(arrived);
         if claim.is_empty() || self.closed {
+            return;
+        }
+        if self.engine.layout().find(id).is_none() {
+            // The nook went while the files were on their way: they stay where they landed.
+            log::line("A drop arrived after its nook was deleted; its items stay on the desktop.");
+            self.notify(
+                "That nook is gone",
+                "Its nook was deleted before the drop finished, so the items stay on your desktop.",
+            );
             return;
         }
         self.change(|l| l.add_items(id, &claim, index), true);

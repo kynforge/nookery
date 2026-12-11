@@ -299,7 +299,32 @@ impl Editor {
 
 /// See [`Editor::focus`]: true for a hidden editor, which has nothing to focus.
 pub(super) fn focus(popup: HWND, edit: HWND) -> bool {
+    #[cfg(debug_assertions)]
+    let mode = FOCUS_FOR_TESTS.with(std::cell::Cell::get);
+    #[cfg(debug_assertions)]
+    if mode == FocusForTests::Refuse {
+        return false;
+    }
     if unsafe { IsWindowVisible(popup) } == 0 {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    if mode == FocusForTests::Lenient {
+        unsafe {
+            SetWindowPos(
+                popup,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            SetForegroundWindow(popup);
+            // Refused or not (the user is busy elsewhere), the editor stays and holds the
+            // focus within this thread.
+            SetFocus(edit);
+        }
         return true;
     }
     unsafe {
@@ -316,6 +341,26 @@ pub(super) fn focus(popup: HWND, edit: HWND) -> bool {
         SetFocus(edit);
         GetForegroundWindow() == popup
     }
+}
+
+/// How [`focus`] treats Windows' answer, for tests (development builds only).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusForTests {
+    /// As in use: an editor Windows won't bring forward goes, unsaved.
+    Real,
+    /// An editor Windows won't bring forward stays, its edit control focused within the
+    /// thread: for sandbox runs while the user works in another app.
+    Lenient,
+    /// Windows refuses every time, even for a hidden editor.
+    Refuse,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    pub(super) static FOCUS_FOR_TESTS: std::cell::Cell<FocusForTests> =
+        const { std::cell::Cell::new(FocusForTests::Real) };
 }
 
 fn data_of<'a>(popup: HWND) -> Option<&'a mut Data> {

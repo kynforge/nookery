@@ -53,7 +53,16 @@ mod editor;
 mod frames;
 mod tip;
 
+#[cfg(debug_assertions)]
+pub use editor::FocusForTests;
 use editor::{Editor, Target, WM_NOOK_EDIT};
+
+/// How rename editors on this thread treat a refused focus (development builds only).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_focus_for_tests(mode: FocusForTests) {
+    editor::FOCUS_FOR_TESTS.with(|m| m.set(mode));
+}
 
 pub use frames::{FrameClock, frame_clock, run_message_loop, wait_for_frame};
 

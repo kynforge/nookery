@@ -1908,3 +1908,25 @@ fn the_editor_limits_its_text_takes_ctrl_keys_and_drops_line_breaks_from_a_name(
     pump(Duration::from_millis(50));
     assert_eq!(renames(&f), [renamed_item("Plans")]);
 }
+
+#[test]
+fn an_editor_windows_wont_bring_forward_closes_unsaved() {
+    let mut f = window();
+    nook_window::set_focus_for_tests(nook_window::FocusForTests::Refuse);
+    f.window.start_item_rename(&path(1));
+    assert!(f.window.probe().editor.is_none(), "from the app");
+    f.window.start_title_rename();
+    assert!(f.window.probe().editor.is_none());
+    f.send(WM_KEYDOWN, VK_HOME, 0);
+    f.send(WM_KEYDOWN, VK_F2, 0);
+    assert!(f.window.probe().editor.is_none(), "from F2");
+    pump(Duration::from_millis(50));
+    assert_eq!(renames(&f), []);
+
+    nook_window::set_focus_for_tests(nook_window::FocusForTests::Real);
+    f.window.start_title_rename();
+    assert!(
+        f.window.probe().editor.is_some(),
+        "a hidden nook's editor stays"
+    );
+}
