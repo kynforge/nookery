@@ -7,8 +7,10 @@
 //! from `CreateDCRenderTarget`. Every rectangle comes from [`NookView`], so what is drawn is
 //! what is hit. Drawing is in DIPs; the target carries the monitor's DPI.
 
-use nookery_core::model::Rect;
+use nookery_core::appearance::{self, Fill, NookStyle, Stroke, TitleFont};
+use nookery_core::model::{Look, NookTint, Rect};
 use nookery_core::view::{Argb, NookView, tints};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::marker::PhantomData;
@@ -17,15 +19,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Foundation::Numerics::Vector2;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
-    ID2D1Factory, ID2D1SolidColorBrush,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Brush,
+    ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -58,22 +62,9 @@ pub struct IconPixels {
 /// (the item then shows its label only).
 pub type IconSource<'a> = &'a dyn Fn(&str, u32) -> Option<Arc<IconPixels>>;
 
-// ---- theme colours ---------------------------------------------------------------------------
-//
-// From WPF's Fluent theme (dotnet/wpf,
-// src/Microsoft.DotNet.Wpf/src/Themes/PresentationFramework.Fluent/Resources/Theme/Light.xaml
-// and Dark.xaml), which 0.1.4 ran:
-//
-//                                 Light        Dark
-//   TextFillColorPrimary          #E4000000    #FFFFFFFF
-//   SubtleFillColorSecondary      #09000000    #0FFFFFFF   (hover)
-//   SubtleFillColorTertiary       #06000000    #0AFFFFFF   (selected)
-//   ControlStrokeColorSecondary   #29000000    #18FFFFFF   (selected border)
-//   ControlFillColorDefault       #B3FFFFFF    #0FFFFFFF   (button)
-//   ControlStrokeColorDefault     #0F000000    #12FFFFFF   (button border)
-//   ControlStrongFillColorDefault #72000000    #8BFFFFFF   (scrollbar thumb)
-//   FocusStrokeColorOuter         #E4000000    #FFFFFFFF   (focus ring, 2 px)
-//   FocusStrokeColorInner         #B3FFFFFF    #B3000000   (focus ring, 1 px)
+// Colours, radii and lines come from `nookery_core::appearance`: a nook's look, colour,
+// transparency and theme give its `NookStyle`. Fluent there is WPF's Fluent theme, which
+// 0.1.4 ran.
 
 const fn argb(v: u32) -> Argb {
     Argb {
@@ -84,57 +75,24 @@ const fn argb(v: u32) -> Argb {
     }
 }
 
-struct Theme {
-    text: Argb,
-    hover: Argb,
-    selected: Argb,
-    selected_border: Argb,
-    button: Argb,
-    button_border: Argb,
-    thumb: Argb,
-    focus_outer: Argb,
-    focus_inner: Argb,
-}
-
-const LIGHT: Theme = Theme {
-    text: argb(0xE400_0000),
-    hover: argb(0x0900_0000),
-    selected: argb(0x0600_0000),
-    selected_border: argb(0x2900_0000),
-    button: argb(0xB3FF_FFFF),
-    button_border: argb(0x0F00_0000),
-    thumb: argb(0x7200_0000),
-    focus_outer: argb(0xE400_0000),
-    focus_inner: argb(0xB3FF_FFFF),
-};
-
-const DARK: Theme = Theme {
-    text: argb(0xFFFF_FFFF),
-    hover: argb(0x0FFF_FFFF),
-    selected: argb(0x0AFF_FFFF),
-    selected_border: argb(0x18FF_FFFF),
-    button: argb(0x0FFF_FFFF),
-    button_border: argb(0x12FF_FFFF),
-    thumb: argb(0x8BFF_FFFF),
-    focus_outer: argb(0xFFFF_FFFF),
-    focus_inner: argb(0xB300_0000),
-};
-
 const BLACK: Argb = argb(0xFF00_0000);
 
 // ---- the template's own numbers ----------------------------------------------------------------
 
-/// The frame's corners (`CornerRadius="8"`) and the item highlight's (`CornerRadius="6"`).
-const FRAME_RADIUS: f32 = 8.0;
-const ITEM_RADIUS: f32 = 6.0;
 const BUTTON_RADIUS: f32 = 4.0;
 const FOLDER_GLYPH: &str = "\u{E8B7}";
 const FOLDER_GLYPH_SIZE: f32 = 13.0;
 const FOLDER_GLYPH_OPACITY: f32 = 0.75;
 const CHEVRON_SIZE: f32 = 10.0;
-const CHEVRON_OPACITY: f32 = 0.6;
 const EMPTY_OPACITY: f32 = 0.6;
+/// A text halo (`NookStyle::text_halo`): the text drawn first in the halo's colour, a DIP
+/// each way, each copy at this opacity, so the copies build a soft rim where they overlap.
+/// Four extra text draws, no blur effect (the software target has none worth its cost).
+const HALO_OFFSETS: [(f32, f32); 4] = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)];
+const HALO_OPACITY: f32 = 0.5;
 const TITLE_SIZE: f32 = 13.0;
+const MONO_TITLE_SIZE: f32 = 12.5;
+const SMALL_TITLE_SIZE: f32 = 12.0;
 const LABEL_SIZE: f32 = 12.0;
 const LABEL_LINE: f32 = nookery_core::view::LABEL_LINE_HEIGHT as f32;
 const BANNER_SIZE: f32 = 11.5;
@@ -224,6 +182,8 @@ pub struct Renderer {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     title: IDWriteTextFormat,
+    title_mono: IDWriteTextFormat,
+    title_small: IDWriteTextFormat,
     label: IDWriteTextFormat,
     banner: IDWriteTextFormat,
     button: IDWriteTextFormat,
@@ -262,6 +222,12 @@ impl Renderer {
             };
             let ui = HSTRING::from("Segoe UI");
             let icons = HSTRING::from(icon_font);
+            // Neon's title: Cascadia Mono, which Windows 11 ships with Terminal; else Segoe UI.
+            let mono = if has_family(&dwrite, "Cascadia Mono") {
+                HSTRING::from("Cascadia Mono")
+            } else {
+                ui.clone()
+            };
             let make = |spec: FormatSpec| -> io::Result<IDWriteTextFormat> {
                 let f = dwrite
                     .CreateTextFormat(
@@ -307,6 +273,16 @@ impl Renderer {
                 align: DWRITE_TEXT_ALIGNMENT_LEADING,
                 ellipsis: true,
                 ..spec(&ui, TITLE_SIZE, DWRITE_FONT_WEIGHT_SEMI_BOLD)
+            })?;
+            let title_mono = make(FormatSpec {
+                align: DWRITE_TEXT_ALIGNMENT_LEADING,
+                ellipsis: true,
+                ..spec(&mono, MONO_TITLE_SIZE, DWRITE_FONT_WEIGHT_SEMI_BOLD)
+            })?;
+            let title_small = make(FormatSpec {
+                align: DWRITE_TEXT_ALIGNMENT_LEADING,
+                ellipsis: true,
+                ..spec(&ui, SMALL_TITLE_SIZE, DWRITE_FONT_WEIGHT_SEMI_BOLD)
             })?;
             // Labels: centred, wrapped (a word too long for a line is broken, as Explorer
             // does), two lines of 16 (`LineHeight="16"`, `MaxHeight="32"`), ellipsis.
@@ -360,6 +336,8 @@ impl Renderer {
                 factory,
                 dwrite,
                 title,
+                title_mono,
+                title_small,
                 label,
                 banner,
                 button,
@@ -419,9 +397,20 @@ impl Renderer {
         };
         icons.bind(s.id);
         let mut used: HashSet<(String, u32)> = HashSet::new();
+        let style = appearance::style(view.nook(), view.dark());
         let result = unsafe {
             target.BeginDraw();
-            let drawn = self.draw_nook(s, &target, &brush, view, icons, icon_source, &mut used);
+            let paint = Paint {
+                target: &target,
+                solid: &brush,
+                gradients: &s.gradients,
+                failed: RefCell::new(None),
+            };
+            let drawn = self.draw_nook(s, &paint, &style, view, icons, icon_source, &mut used);
+            let drawn = match paint.failed.into_inner() {
+                Some(e) => drawn.and(Err(e)),
+                None => drawn,
+            };
             let ended = target.EndDraw(None, None).map_err(io_err);
             // The DIB is read straight from memory: make sure GDI has finished with it.
             GdiFlush();
@@ -429,6 +418,11 @@ impl Renderer {
         };
         // Keep the bitmaps of the icons on show; the rest are made again if they come back.
         icons.bitmaps.retain(|k, _| used.contains(k));
+        // And the gradients this draw used.
+        s.gradients.borrow_mut().retain(|g| g.used);
+        for g in s.gradients.borrow_mut().iter_mut() {
+            g.used = false;
+        }
         result
     }
 
@@ -436,19 +430,18 @@ impl Renderer {
     unsafe fn draw_nook(
         &self,
         s: &Surface,
-        t: &ID2D1DCRenderTarget,
-        brush: &ID2D1SolidColorBrush,
+        p: &Paint,
+        style: &NookStyle,
         view: &NookView,
         icons: &mut Icons,
         icon_source: IconSource,
         used: &mut HashSet<(String, u32)>,
     ) -> io::Result<()> {
-        let theme = if view.dark() { &DARK } else { &LIGHT };
+        let t = p.target;
         let nook = view.nook();
-        let paint = |c: Argb, opacity: f32| unsafe {
-            brush.SetColor(&color(c));
-            brush.SetOpacity(opacity);
-        };
+        // The banner's and notices' words keep Fluent's colour in every look.
+        let fluent_text =
+            appearance::style_for(Look::Fluent, NookTint::None, None, 0, view.dark()).text;
         let (w, h) = (view.width() as f32, view.height() as f32);
         let mut failed = Ok(());
         unsafe {
@@ -460,51 +453,80 @@ impl Renderer {
             let whole = ltrb(0.0, 0.0, w, h);
             t.PushAxisAlignedClip(&whole, D2D1_ANTIALIAS_MODE_ALIASED);
 
-            // The glass inside the 1 DIP edge, and its rounded inner shape for clipping strips.
-            let inner = rounded(inset(whole, 1.0), FRAME_RADIUS - 1.0);
-            // TODO(appearance): a nook's transparency, gradient theme or "look" (see `Nook`
-            // in the model) would change these two fills.
-            paint(tints::body(nook.tint, view.dark()), 1.0);
-            t.FillRoundedRectangle(&inner, brush);
+            // The glass inside the edge, and its rounded inner shape for clipping strips.
+            let radius = style.radius;
+            let edge = style.edge_width;
+            let inner_rect = inset(whole, edge);
+            let inner = rounded(inner_rect, (radius - edge).max(0.0));
+            let fill = |f: Fill| p.fill(f, inner_rect);
+            t.FillRoundedRectangle(&inner, &fill(style.body));
 
             // Title strip: the inner shape clipped to the title row, so its top corners are
             // round (and its bottom ones too once rolled up).
             let title = d2d(view.title_rect());
             t.PushAxisAlignedClip(&title, D2D1_ANTIALIAS_MODE_ALIASED);
-            paint(tints::title(nook.tint, view.dark()), 1.0);
-            t.FillRoundedRectangle(&inner, brush);
-            if let Some(g) = view.folder_glyph_rect() {
-                paint(theme.text, FOLDER_GLYPH_OPACITY);
-                self.text(t, FOLDER_GLYPH, &self.folder_glyph, d2d(g), brush);
+            if let Some(strip) = style.title {
+                t.FillRoundedRectangle(&inner, &fill(strip));
             }
-            paint(theme.text, 1.0);
-            self.text(
-                t,
-                &nook.title,
-                &self.title,
-                d2d(view.title_text_rect()),
-                brush,
-            );
-            paint(theme.text, CHEVRON_OPACITY);
+            if let Some(g) = view.folder_glyph_rect() {
+                let b = p.solid(style.text, FOLDER_GLYPH_OPACITY * style.title_opacity);
+                self.text(t, FOLDER_GLYPH, &self.folder_glyph, d2d(g), &b);
+            }
+            let format = match style.title_font {
+                TitleFont::SegoeSemiBold13 => &self.title,
+                TitleFont::MonoSemiBold12_5 => &self.title_mono,
+                TitleFont::SegoeSemiBold12 => &self.title_small,
+            };
+            let title_text = d2d(view.title_text_rect());
+            if let Some(halo) = style.text_halo {
+                let b = p.solid(halo, HALO_OPACITY);
+                for (dx, dy) in HALO_OFFSETS {
+                    let r = ltrb(
+                        title_text.left + dx,
+                        title_text.top + dy,
+                        title_text.right + dx,
+                        title_text.bottom + dy,
+                    );
+                    self.text(t, &nook.title, format, r, &b);
+                }
+            }
+            let b = p.solid(style.text, style.title_opacity);
+            self.text(t, &nook.title, format, title_text, &b);
+            let b = p.solid(style.text, style.chevron_opacity);
             let chevron = view.chevron_glyph().to_string();
-            self.text(t, &chevron, &self.chevron, d2d(view.chevron_rect()), brush);
+            self.text(t, &chevron, &self.chevron, d2d(view.chevron_rect()), &b);
             t.PopAxisAlignedClip();
 
-            // The list.
+            // The line under the title, while the list shows.
             let list = d2d(view.list_rect());
+            if let Some(rule) = style.title_rule
+                && list.bottom > list.top
+            {
+                let r = ltrb(
+                    rule.inset,
+                    title.bottom,
+                    w - rule.inset,
+                    title.bottom + rule.thickness,
+                );
+                if r.right > r.left {
+                    t.FillRectangle(&r, &p.fill(rule.fill, r));
+                }
+            }
+
+            // The list.
             let viewport = d2d(view.viewport());
             if viewport.right > viewport.left && viewport.bottom > viewport.top {
                 t.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED);
                 // An error doesn't leave early: the clips are popped and the frame ended first.
-                failed = self.draw_items(s, t, brush, view, theme, icons, icon_source, used);
+                failed = self.draw_items(s, p, style, view, icons, icon_source, used);
                 t.PopAxisAlignedClip();
             }
             if let Some(text) = view.empty_text()
                 && list.bottom > list.top
             {
                 t.PushAxisAlignedClip(&list, D2D1_ANTIALIAS_MODE_ALIASED);
-                paint(theme.text, EMPTY_OPACITY);
-                self.text(t, text, &self.empty, list, brush);
+                let b = p.solid(style.text, EMPTY_OPACITY);
+                self.text(t, text, &self.empty, list, &b);
                 t.PopAxisAlignedClip();
             }
             if view.max_scroll() > 0.0 {
@@ -517,112 +539,119 @@ impl Renderer {
                 let top = track_top + (track - thumb) * (view.scroll() / view.max_scroll()) as f32;
                 let right = list.right - THUMB_RIGHT;
                 if thumb > 0.0 {
-                    paint(theme.thumb, 1.0);
                     let r = ltrb(right - THUMB_WIDTH, top, right, top + thumb);
-                    t.FillRoundedRectangle(&rounded(r, THUMB_WIDTH / 2.0), brush);
+                    t.FillRoundedRectangle(
+                        &rounded(r, THUMB_WIDTH / 2.0),
+                        &p.solid(style.thumb, 1.0),
+                    );
                 }
             }
 
             // The banner: the amber wash (clipped to the inner shape, so its bottom corners
-            // are round), its note and its "Hide them" button.
+            // are round), its note and its "Hide them" button. Fluent's colours in every look.
             if let (Some(b), Some(note)) = (view.banner_rect(), view.banner()) {
                 t.PushAxisAlignedClip(&d2d(b), D2D1_ANTIALIAS_MODE_ALIASED);
-                paint(tints::BANNER, 1.0);
-                t.FillRoundedRectangle(&inner, brush);
+                t.FillRoundedRectangle(&inner, &p.solid(tints::BANNER, 1.0));
                 if let Some(r) = view.banner_text_rect() {
-                    paint(theme.text, 1.0);
-                    self.text(t, &note, &self.banner, d2d(r), brush);
+                    self.text(t, &note, &self.banner, d2d(r), &p.solid(fluent_text, 1.0));
                 }
                 if let Some(r) = view.banner_button_rect() {
                     let r = d2d(r);
-                    paint(theme.button, 1.0);
-                    t.FillRoundedRectangle(&rounded(r, BUTTON_RADIUS), brush);
-                    paint(theme.button_border, 1.0);
-                    t.DrawRoundedRectangle(
-                        &rounded(inset(r, 0.5), BUTTON_RADIUS - 0.5),
-                        brush,
-                        1.0,
-                        None,
-                    );
-                    paint(theme.text, 1.0);
+                    self.button(p, style, r);
                     let label = nookery_core::view::BANNER_BUTTON_TEXT;
-                    self.text(t, label, &self.button, r, brush);
+                    self.text(t, label, &self.button, r, &p.solid(fluent_text, 1.0));
                 }
                 t.PopAxisAlignedClip();
             }
 
             // A notice, over the list and the banner: a more opaque panel in the body's tint
             // (clipped to the inner shape, so its bottom corners are round), its title, its
-            // body and its buttons, the primary one accented.
+            // body and its buttons, the primary one accented. Fluent's colours in every look.
             if let (Some(panel), Some(notice)) = (view.notice_rect(), view.notice()) {
-                let p = d2d(panel);
-                if p.right > p.left && p.bottom > p.top {
-                    t.PushAxisAlignedClip(&p, D2D1_ANTIALIAS_MODE_ALIASED);
-                    paint(tints::notice(nook.tint, view.dark()), 1.0);
-                    t.FillRoundedRectangle(&inner, brush);
-                    paint(theme.text, 1.0);
+                let pr = d2d(panel);
+                if pr.right > pr.left && pr.bottom > pr.top {
+                    t.PushAxisAlignedClip(&pr, D2D1_ANTIALIAS_MODE_ALIASED);
+                    t.FillRoundedRectangle(
+                        &inner,
+                        &p.solid(tints::notice(nook.tint, view.dark()), 1.0),
+                    );
+                    let words = p.solid(fluent_text, 1.0);
                     if let Some(r) = view.notice_title_rect() {
-                        self.clipped_text(t, &notice.title, &self.notice_title, d2d(r), brush);
+                        self.clipped_text(t, &notice.title, &self.notice_title, d2d(r), &words);
                     }
                     if let Some(r) = view.notice_body_rect() {
-                        self.clipped_text(t, &notice.body, &self.notice_body, d2d(r), brush);
+                        self.clipped_text(t, &notice.body, &self.notice_body, d2d(r), &words);
                     }
                     for (i, label) in notice.buttons.iter().enumerate() {
                         let Some(r) = view.notice_button_rect(i) else {
                             continue;
                         };
                         let r = d2d(r);
-                        if Some(i) == notice.accent {
-                            paint(tints::accent(view.dark()), 1.0);
-                            t.FillRoundedRectangle(&rounded(r, BUTTON_RADIUS), brush);
-                            paint(tints::on_accent(view.dark()), 1.0);
-                        } else {
-                            paint(theme.button, 1.0);
-                            t.FillRoundedRectangle(&rounded(r, BUTTON_RADIUS), brush);
-                            paint(theme.button_border, 1.0);
-                            t.DrawRoundedRectangle(
-                                &rounded(inset(r, 0.5), BUTTON_RADIUS - 0.5),
-                                brush,
-                                1.0,
-                                None,
+                        let ink = if Some(i) == notice.accent {
+                            t.FillRoundedRectangle(
+                                &rounded(r, BUTTON_RADIUS),
+                                &p.solid(tints::accent(view.dark()), 1.0),
                             );
-                            paint(theme.text, 1.0);
-                        }
-                        self.clipped_text(t, label, &self.button, r, brush);
+                            tints::on_accent(view.dark())
+                        } else {
+                            self.button(p, style, r);
+                            fluent_text
+                        };
+                        self.clipped_text(t, label, &self.button, r, &p.solid(ink, 1.0));
                     }
                     t.PopAxisAlignedClip();
                 }
             }
 
-            // The edge, over everything.
-            paint(tints::edge(view.dark()), 1.0);
-            t.DrawRoundedRectangle(
-                &rounded(inset(whole, 0.5), FRAME_RADIUS - 0.5),
-                brush,
-                1.0,
-                None,
-            );
+            // The glow inside the edge, then the edge, over everything.
+            if let Some(g) = style.glow
+                && g.width > 0.0
+            {
+                let by = g.inset + g.width / 2.0;
+                let shape = rounded(inset(whole, by), (radius - by).max(0.0));
+                if let Some(b) = p.stroke(g.stroke, whole) {
+                    t.DrawRoundedRectangle(&shape, &b, g.width, None);
+                }
+            }
+            if edge > 0.0
+                && let Some(b) = p.stroke(style.edge, whole)
+            {
+                let by = edge / 2.0;
+                let shape = rounded(inset(whole, by), (radius - by).max(0.0));
+                t.DrawRoundedRectangle(&shape, &b, edge, None);
+            }
             t.PopAxisAlignedClip();
         }
         failed
+    }
+
+    /// A Fluent button's fill and border (the banner's, and a notice's plain ones).
+    unsafe fn button(&self, p: &Paint, style: &NookStyle, r: D2D_RECT_F) {
+        unsafe {
+            p.target
+                .FillRoundedRectangle(&rounded(r, BUTTON_RADIUS), &p.solid(style.button, 1.0));
+            p.target.DrawRoundedRectangle(
+                &rounded(inset(r, 0.5), BUTTON_RADIUS - 0.5),
+                &p.solid(style.button_border, 1.0),
+                1.0,
+                None,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_items(
         &self,
         s: &Surface,
-        t: &ID2D1DCRenderTarget,
-        brush: &ID2D1SolidColorBrush,
+        p: &Paint,
+        style: &NookStyle,
         view: &NookView,
-        theme: &Theme,
         icons: &mut Icons,
         icon_source: IconSource,
         used: &mut HashSet<(String, u32)>,
     ) -> io::Result<()> {
-        let paint = |c: Argb, opacity: f32| unsafe {
-            brush.SetColor(&color(c));
-            brush.SetOpacity(opacity);
-        };
+        let t = p.target;
+        let radius = style.item_radius;
         let mut failed = Ok(());
         let viewport = d2d(view.viewport());
         let scale = s.dpi as f32 / 96.0;
@@ -634,34 +663,31 @@ impl Renderer {
             }
             unsafe {
                 // Highlight: selected wins over hover (the later trigger in `NookItem`).
-                let shape = rounded(cell, ITEM_RADIUS);
+                let shape = rounded(cell, radius);
                 if view.is_selected(i) {
-                    paint(theme.selected, 1.0);
-                    t.FillRoundedRectangle(&shape, brush);
-                    paint(theme.selected_border, 1.0);
-                    t.DrawRoundedRectangle(
-                        &rounded(inset(cell, 0.5), ITEM_RADIUS - 0.5),
-                        brush,
-                        1.0,
-                        None,
-                    );
+                    t.FillRoundedRectangle(&shape, &p.solid(style.selected, 1.0));
+                    if let Some(border) = style.selected_border {
+                        t.DrawRoundedRectangle(
+                            &rounded(inset(cell, 0.5), radius - 0.5),
+                            &p.solid(border, 1.0),
+                            1.0,
+                            None,
+                        );
+                    }
                 } else if view.hovered() == Some(i) {
-                    paint(theme.hover, 1.0);
-                    t.FillRoundedRectangle(&shape, brush);
+                    t.FillRoundedRectangle(&shape, &p.solid(style.hover, 1.0));
                 }
                 if s.focus_visible && view.focused() == Some(i) {
                     // Fluent's focus visual: a 2 px outer stroke and a 1 px inner one.
-                    paint(theme.focus_outer, 1.0);
                     t.DrawRoundedRectangle(
-                        &rounded(inset(cell, 1.0), ITEM_RADIUS - 1.0),
-                        brush,
+                        &rounded(inset(cell, 1.0), radius - 1.0),
+                        &p.solid(style.focus_outer, 1.0),
                         2.0,
                         None,
                     );
-                    paint(theme.focus_inner, 1.0);
                     t.DrawRoundedRectangle(
-                        &rounded(inset(cell, 2.5), ITEM_RADIUS - 2.5),
-                        brush,
+                        &rounded(inset(cell, 2.5), (radius - 2.5).max(0.0)),
+                        &p.solid(style.focus_inner, 1.0),
                         1.0,
                         None,
                     );
@@ -712,13 +738,10 @@ impl Renderer {
                         radiusX: rx,
                         radiusY: ry,
                     };
-                    paint(tints::BADGE, 1.0);
-                    t.FillEllipse(&ellipse, brush);
-                    paint(BLACK, 1.0);
-                    self.text(t, "!", &self.badge, b, brush);
+                    t.FillEllipse(&ellipse, &p.solid(tints::BADGE, 1.0));
+                    self.text(t, "!", &self.badge, b, &p.solid(BLACK, 1.0));
                 }
 
-                paint(theme.text, 1.0);
                 let label = d2d(view.label_rect(i));
                 let layout = match self.dwrite.CreateTextLayout(
                     &wide(&item.info.name),
@@ -733,13 +756,21 @@ impl Renderer {
                         continue;
                     }
                 };
+                if let Some(halo) = style.text_halo {
+                    let b = p.solid(halo, HALO_OPACITY);
+                    for (dx, dy) in HALO_OFFSETS {
+                        t.DrawTextLayout(
+                            point(label.left + dx, label.top + dy),
+                            &layout,
+                            &b,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                }
                 t.DrawTextLayout(
-                    Vector2 {
-                        x: label.left,
-                        y: label.top,
-                    },
+                    point(label.left, label.top),
                     &layout,
-                    brush,
+                    &p.solid(style.text, 1.0),
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
             }
@@ -754,7 +785,7 @@ impl Renderer {
         text: &str,
         format: &IDWriteTextFormat,
         r: D2D_RECT_F,
-        brush: &ID2D1SolidColorBrush,
+        brush: &ID2D1Brush,
     ) {
         if r.right <= r.left || r.bottom <= r.top {
             return;
@@ -777,7 +808,7 @@ impl Renderer {
         text: &str,
         format: &IDWriteTextFormat,
         r: D2D_RECT_F,
-        brush: &ID2D1SolidColorBrush,
+        brush: &ID2D1Brush,
     ) {
         if r.right <= r.left || r.bottom <= r.top {
             return;
@@ -807,6 +838,136 @@ fn has_family(dwrite: &IDWriteFactory, name: &str) -> bool {
             .FindFamilyName(&HSTRING::from(name), &mut index, &mut exists)
             .is_ok()
             && exists.as_bool()
+    }
+}
+
+// ---- paint -------------------------------------------------------------------------------------
+
+/// One draw's brushes: the surface's solid brush, set for each use, and its gradients, made
+/// once for the surface and kept while they are used. A gradient that can't be made paints in
+/// its first colour, and the draw reports the error (so the surface is made again).
+struct Paint<'a> {
+    target: &'a ID2D1DCRenderTarget,
+    solid: &'a ID2D1SolidColorBrush,
+    gradients: &'a RefCell<Vec<GradientBrush>>,
+    failed: RefCell<Option<io::Error>>,
+}
+
+/// A two-stop linear gradient brush on one surface's target.
+struct GradientBrush {
+    stops: (u32, u32),
+    brush: ID2D1LinearGradientBrush,
+    used: bool,
+}
+
+fn packed(c: Argb) -> u32 {
+    u32::from_be_bytes([c.a, c.r, c.g, c.b])
+}
+
+fn point(x: f32, y: f32) -> Vector2 {
+    Vector2 { x, y }
+}
+
+impl Paint<'_> {
+    /// The solid brush in `c` at `opacity`. Set it again before each use.
+    fn solid(&self, c: Argb, opacity: f32) -> ID2D1Brush {
+        unsafe {
+            self.solid.SetColor(&color(c));
+            self.solid.SetOpacity(opacity);
+        }
+        let b: &ID2D1Brush = self.solid;
+        b.clone()
+    }
+
+    /// A fill over `area`: a gradient runs from its top-left corner to its bottom-right.
+    fn fill(&self, f: Fill, area: D2D_RECT_F) -> ID2D1Brush {
+        match f {
+            Fill::Solid(c) => self.solid(c, 1.0),
+            Fill::Linear { from, to } => self.gradient(
+                from,
+                to,
+                point(area.left, area.top),
+                point(area.right, area.bottom),
+            ),
+        }
+    }
+
+    /// A line around `frame`: a vertical gradient runs from its top to its bottom, a linear one
+    /// from its top-left corner to its bottom-right. `None` draws no line.
+    fn stroke(&self, s: Stroke, frame: D2D_RECT_F) -> Option<ID2D1Brush> {
+        Some(match s {
+            Stroke::None => return None,
+            Stroke::Solid(c) => self.solid(c, 1.0),
+            Stroke::Vertical { top, bottom } => self.gradient(
+                top,
+                bottom,
+                point(frame.left, frame.top),
+                point(frame.left, frame.bottom),
+            ),
+            Stroke::Linear { from, to } => self.gradient(
+                from,
+                to,
+                point(frame.left, frame.top),
+                point(frame.right, frame.bottom),
+            ),
+        })
+    }
+
+    fn gradient(&self, from: Argb, to: Argb, start: Vector2, end: Vector2) -> ID2D1Brush {
+        let stops = (packed(from), packed(to));
+        let mut cache = self.gradients.borrow_mut();
+        let index = match cache.iter().position(|g| g.stops == stops) {
+            Some(i) => i,
+            None => match self.make_gradient(from, to) {
+                Ok(brush) => {
+                    cache.push(GradientBrush {
+                        stops,
+                        brush,
+                        used: false,
+                    });
+                    cache.len() - 1
+                }
+                Err(e) => {
+                    self.failed.borrow_mut().get_or_insert(e);
+                    drop(cache);
+                    return self.solid(from, 1.0);
+                }
+            },
+        };
+        let g = &mut cache[index];
+        g.used = true;
+        unsafe {
+            g.brush.SetStartPoint(start);
+            g.brush.SetEndPoint(end);
+        }
+        let b: &ID2D1Brush = &g.brush;
+        b.clone()
+    }
+
+    fn make_gradient(&self, from: Argb, to: Argb) -> io::Result<ID2D1LinearGradientBrush> {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: color(from),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: color(to),
+            },
+        ];
+        unsafe {
+            let collection = self
+                .target
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .map_err(io_err)?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: point(0.0, 0.0),
+                endPoint: point(1.0, 1.0),
+            };
+            self.target
+                .CreateLinearGradientBrush(&props, None, &collection)
+                .map_err(io_err)
+        }
     }
 }
 
@@ -882,6 +1043,8 @@ impl Drop for Dib {
 /// A DIB section and memory DC with a software Direct2D target bound to it at one DPI:
 /// premultiplied BGRA, top row first, ready for `UpdateLayeredWindow`.
 pub struct Surface {
+    /// The gradients its looks use, made on its target and dropped with it.
+    gradients: RefCell<Vec<GradientBrush>>,
     // Declared (and so dropped) before the DIB it is bound to. `None` for a zero-size
     // surface, which draws nothing.
     target: Option<ID2D1DCRenderTarget>,
@@ -939,6 +1102,7 @@ impl Surface {
             }
         };
         Ok(Surface {
+            gradients: RefCell::default(),
             target,
             brush,
             dib,

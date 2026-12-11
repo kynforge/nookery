@@ -70,6 +70,7 @@ use crate::desktop_layer::{self, GLASS_TINT};
 use crate::displays::{from_px, monitor_dpi, system_scale, to_px};
 use crate::dragdrop::{self, DropData, DropHandler, Registration};
 use crate::render::{IconPixels, Icons, Renderer, Surface};
+use nookery_core::appearance::{self, AccentMode};
 use nookery_core::drops::DropEffect;
 use nookery_core::model::{Nook, Rect};
 use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
@@ -329,6 +330,10 @@ pub struct Probe {
     pub editor: Option<EditorProbe>,
     /// Something is being dragged over the nook.
     pub drag_over: bool,
+    /// The blur DWM was last given for the nook's look.
+    pub accent: AccentMode,
+    /// How many times the glass was applied.
+    pub glass_applied: u64,
 }
 
 /// The rename editor, for tests (development builds only).
@@ -447,7 +452,8 @@ impl NookWindow {
         }
 
         // 0.1.4's order: glass, then the desktop layer.
-        desktop_layer::apply_glass(hwnd, dark, GLASS_TINT, true);
+        let accent = appearance::style(nook, dark).accent;
+        desktop_layer::apply_glass(hwnd, dark, GLASS_TINT, accent, false);
         if floating {
             unsafe {
                 SetWindowPos(
@@ -521,6 +527,8 @@ impl NookWindow {
             #[cfg(debug_assertions)]
             pointer_for_tests: None,
             draws: 0,
+            accent,
+            glass_applied: 1,
         }));
         state.borrow_mut().me = Rc::downgrade(&state);
         WINDOWS.with(|w| w.borrow_mut().insert(hwnd as isize, Rc::downgrade(&state)));
@@ -557,6 +565,11 @@ impl NookWindow {
     pub fn update(&mut self, nook: &Nook, items: Vec<ViewItem>) {
         self.with(|s| {
             s.view.update(nook, items);
+            let accent = appearance::style(nook, s.view.dark()).accent;
+            if accent != s.accent {
+                s.accent = accent;
+                s.apply_glass();
+            }
             s.id = nook.id.clone();
             if nook.rolled_up != s.rolled {
                 s.finish_editor(true);
@@ -602,6 +615,7 @@ impl NookWindow {
     /// Explorer restarted: belong to its new desktop.
     pub fn reattach(&mut self) {
         self.with(|s| {
+            s.apply_glass();
             if s.attached && !s.floating {
                 desktop_layer::attach(s.hwnd);
             }
@@ -611,7 +625,7 @@ impl NookWindow {
     pub fn set_dark(&mut self, dark: bool) {
         self.with(|s| {
             s.view.set_dark(dark);
-            desktop_layer::apply_glass(s.hwnd, dark, GLASS_TINT, !s.in_size_move);
+            s.apply_glass();
             s.paint();
         });
     }
@@ -684,6 +698,8 @@ impl NookWindow {
                 visible: unsafe { IsWindowVisible(e.popup) } != 0,
             }),
             drag_over: s.drag.is_some(),
+            accent: s.accent,
+            glass_applied: s.glass_applied,
         }
     }
 
@@ -987,9 +1003,20 @@ struct State {
     #[cfg(debug_assertions)]
     pointer_for_tests: Option<POINT>,
     draws: u64,
+    /// The blur DWM was last given for the nook's look.
+    accent: AccentMode,
+    /// How many times the glass was applied (for tests).
+    glass_applied: u64,
 }
 
 impl State {
+    /// The look's blur, or the plain blur while the window is being moved or sized.
+    fn apply_glass(&mut self) {
+        let moving = self.in_size_move && self.moved;
+        desktop_layer::apply_glass(self.hwnd, self.view.dark(), GLASS_TINT, self.accent, moving);
+        self.glass_applied += 1;
+    }
+
     fn s(&self) -> f64 {
         f64::from(self.dpi) / 96.0
     }
@@ -1996,7 +2023,7 @@ impl State {
                 if !std::mem::take(&mut self.moved) {
                     return Handled::with(0); // a click on the title: nothing moved
                 }
-                desktop_layer::apply_glass(self.hwnd, self.view.dark(), GLASS_TINT, true);
+                self.apply_glass();
                 let now = from_px(window_rect(self.hwnd), self.scale);
                 // Unless the nook is open and still, it keeps its open height: a rolled-up
                 // nook's peek is only for the moment, and an animation may be mid-way.
@@ -2089,7 +2116,7 @@ impl State {
     fn started_moving(&mut self) {
         if !self.moved {
             self.moved = true;
-            desktop_layer::apply_glass(self.hwnd, self.view.dark(), GLASS_TINT, false);
+            self.apply_glass();
         }
     }
 

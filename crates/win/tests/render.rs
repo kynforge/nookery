@@ -1,7 +1,10 @@
 //! The renderer, offscreen: draws nooks into surfaces (no window) and checks their pixels.
 
+use nookery_core::appearance::{self, Fill, NookStyle, Stroke};
 use nookery_core::items::ItemInfo;
-use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Placement, Rect, SortOrder};
+use nookery_core::model::{
+    Gradient, IconSize, Look, Nook, NookKind, NookTint, Placement, Rect, SortOrder,
+};
 use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
 use nookery_core::view::{Argb, NookView, Notice, ViewItem, tints};
 use nookery_win::render::{IconPixels, Icons, Renderer, Surface};
@@ -987,20 +990,27 @@ fn rounded_icon(px: u32, bgra: [u8; 4]) -> Arc<IconPixels> {
 /// A straight-alpha RGBA PNG of the surface, uncompressed (stored deflate blocks).
 fn png(s: &Surface) -> Vec<u8> {
     let (w, h) = (s.width() as usize, s.height() as usize);
+    let mut rgba = Vec::with_capacity(h * w * 4);
+    for p in s.pixels().chunks(4) {
+        let a = p[3];
+        let un = |c: u8| {
+            if a == 0 {
+                0
+            } else {
+                ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+            }
+        };
+        rgba.extend([un(p[2]), un(p[1]), un(p[0]), a]);
+    }
+    png_rgba(w, h, &rgba)
+}
+
+/// A PNG of straight RGBA rows, `w * 4` bytes each.
+fn png_rgba(w: usize, h: usize, rgba: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(h * (w * 4 + 1));
-    for row in s.pixels().chunks(w * 4) {
+    for row in rgba.chunks(w * 4) {
         raw.push(0);
-        for p in row.chunks(4) {
-            let a = p[3];
-            let un = |c: u8| {
-                if a == 0 {
-                    0
-                } else {
-                    ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
-                }
-            };
-            raw.extend([un(p[2]), un(p[1]), un(p[0]), a]);
-        }
+        raw.extend(row);
     }
     let mut z = vec![0x78, 0x01];
     let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
@@ -1046,4 +1056,512 @@ fn crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+// ---- looks -------------------------------------------------------------------------------------
+
+/// FNV-1a over a surface's pixels.
+fn fingerprint(s: &Surface) -> u64 {
+    s.pixels().iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+    })
+}
+
+fn icon_colours(p: &str, px: u32) -> Option<Arc<IconPixels>> {
+    let colours: [[u8; 4]; 4] = [
+        [0xF6, 0x82, 0x3B, 255],
+        [0x81, 0xB9, 0x10, 255],
+        [0x0B, 0x9E, 0xF5, 255],
+        [0xF6, 0x5C, 0x8B, 255],
+    ];
+    let i = p.bytes().fold(0usize, |a, b| a + usize::from(b)) % colours.len();
+    (!p.ends_with("7.txt")).then(|| rounded_icon(px, colours[i]))
+}
+
+/// The busy nook the Fluent reference fingerprints were taken from: a folder nook with icons,
+/// a selection, a hover, a badge and the banner; then the same with a notice.
+fn reference_scenes(r: &Renderer, n: &Nook, dark: bool, dpi: u32) -> [Surface; 2] {
+    let mut v = NookView::new(n, items(8, &[2]), dark, 380.0, 330.0);
+    v.set_size(380.0, 330.0);
+    v.click(Some(1), false, false);
+    v.set_hover(Some(4));
+    r.measure_banner(&mut v).unwrap();
+    let mut first = surface(r, &v, dpi);
+    paint(r, &mut first, &v, &mut Icons::new(), &icon_colours);
+    v.set_notice(Some(delete_notice()));
+    let mut second = surface(r, &v, dpi);
+    paint(r, &mut second, &v, &mut Icons::new(), &icon_colours);
+    [first, second]
+}
+
+/// Fingerprints of the Fluent nook as drawn before looks existed (taken from `bca22c5` on the
+/// development PC: they depend on its fonts). By (tint, dark, DPI), then the plain scene and
+/// the notice.
+const FLUENT_REFERENCE: &[(NookTint, bool, u32, [u64; 2])] = &[
+    (
+        NookTint::None,
+        true,
+        96,
+        [0x0FD4315742E51E3F, 0xB2B47F34ECEAA813],
+    ),
+    (
+        NookTint::None,
+        false,
+        96,
+        [0x59F849EFA3C5415F, 0xC68CE622FF32DE4E],
+    ),
+    (
+        NookTint::Blue,
+        true,
+        96,
+        [0xE39E5C113F41BD0A, 0x9FB41658D6CF2FFB],
+    ),
+    (
+        NookTint::Rose,
+        false,
+        96,
+        [0x3CF0A767F54979E2, 0x05D46C2BEC3D3879],
+    ),
+    (
+        NookTint::None,
+        true,
+        144,
+        [0x3B1A15B5BCFAF867, 0xA015D744569A5D44],
+    ),
+    (
+        NookTint::None,
+        false,
+        144,
+        [0x06F11D25767B5A88, 0xEC648A0D69D0D7D2],
+    ),
+    (
+        NookTint::Blue,
+        true,
+        144,
+        [0xD25D8F4488240AAD, 0xEA8BC0F7599B3F84],
+    ),
+    (
+        NookTint::Rose,
+        false,
+        144,
+        [0x3325595CA5A86AA0, 0xBBA814F5A32E164D],
+    ),
+];
+
+#[test]
+fn fluent_at_defaults_draws_exactly_as_before() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let mut got = Vec::new();
+    for dpi in DPIS {
+        for (tint, dark) in THEMES {
+            let n = nook(NookKind::Folder, tint, 8);
+            let [a, b] = reference_scenes(&r, &n, dark, dpi);
+            got.push((tint, dark, dpi, [fingerprint(&a), fingerprint(&b)]));
+        }
+    }
+    let table: String = got
+        .iter()
+        .map(|(t, d, p, [a, b])| {
+            format!("    (NookTint::{t:?}, {d}, {p}, [0x{a:016X}, 0x{b:016X}]),\n")
+        })
+        .collect();
+    assert_eq!(got, FLUENT_REFERENCE, "fingerprints now:\n{table}");
+}
+
+fn styled(
+    look: Look,
+    tint: NookTint,
+    gradient: Option<Gradient>,
+    transparency: u8,
+    n: usize,
+) -> Nook {
+    Nook {
+        look,
+        gradient,
+        transparency,
+        ..nook(NookKind::Group, tint, n)
+    }
+}
+
+fn style_of(v: &NookView) -> NookStyle {
+    appearance::style(v.nook(), v.dark())
+}
+
+/// The colours of every look, solid and gradient: (tint, gradient).
+const COLOURS: [(NookTint, Option<Gradient>); 3] = [
+    (NookTint::None, None),
+    (NookTint::Blue, None),
+    (NookTint::None, Some(Gradient::Aurora)),
+];
+
+#[test]
+fn every_look_colour_theme_dpi_and_transparency_draws() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for look in Look::ALL {
+        for (tint, gradient) in COLOURS {
+            for dark in [true, false] {
+                for dpi in DPIS {
+                    for transparency in [0, 50] {
+                        let case = format!(
+                            "{look:?}, {tint:?}, {gradient:?}, dark {dark}, {dpi} DPI, {transparency}%"
+                        );
+                        let n = styled(look, tint, gradient, transparency, 3);
+                        // With the banner, a selection and a hover.
+                        let mut v = NookView::new(&n, items(3, &[1]), dark, W, H);
+                        v.click(Some(0), false, false);
+                        v.set_hover(Some(2));
+                        r.measure_banner(&mut v).unwrap();
+                        let s = draw(&r, &v, dpi);
+                        assert_ne!(px(&s, W / 2.0, H / 2.0)[3], 0, "body, {case}");
+                        assert_ne!(px(&s, W / 2.0, 17.0)[3], 0, "title, {case}");
+
+                        // The smallest nook.
+                        let mut v = NookView::new(&n, items(3, &[]), dark, MIN_WIDTH, MIN_HEIGHT);
+                        r.measure_banner(&mut v).unwrap();
+                        draw(&r, &v, dpi);
+
+                        // Rolled up, on the full-height surface as during the roll.
+                        let rolled = Nook {
+                            rolled_up: true,
+                            ..n.clone()
+                        };
+                        let mut v = NookView::new(&rolled, items(3, &[]), dark, W, H);
+                        let mut s = surface(&r, &v, dpi);
+                        v.set_size(W, 34.0);
+                        paint(&r, &mut s, &v, &mut Icons::new(), &no_icons);
+                        assert_eq!(px(&s, W / 2.0, 40.0), [0, 0, 0, 0], "rolled, {case}");
+
+                        // A notice.
+                        let mut v = NookView::new(&n, items(3, &[]), dark, W, H);
+                        v.set_notice(Some(delete_notice()));
+                        draw(&r, &v, dpi);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A straight colour between `from` and `to` at `t`, premultiplied.
+fn blend(from: Argb, to: Argb, t: f64) -> [f64; 4] {
+    let mix = |a: u8, b: u8| f64::from(a) + (f64::from(b) - f64::from(a)) * t;
+    let a = mix(from.a, to.a) / 255.0;
+    [
+        mix(from.b, to.b) * a,
+        mix(from.g, to.g) * a,
+        mix(from.r, to.r) * a,
+        a * 255.0,
+    ]
+}
+
+/// Where a pixel's centre falls along a gradient from `start` to `end` (DIPs), 0 to 1.
+fn along(s: &Surface, x: f64, y: f64, start: (f64, f64), end: (f64, f64)) -> f64 {
+    let scale = f64::from(s.dpi()) / 96.0;
+    let cx = (((x * scale) as usize) as f64 + 0.5) / scale;
+    let cy = (((y * scale) as usize) as f64 + 0.5) / scale;
+    let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+    (((cx - start.0) * dx + (cy - start.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0)
+}
+
+#[test]
+fn a_gradient_body_blends_from_the_top_left_to_the_bottom_right() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        let n = styled(Look::Fluent, NookTint::None, Some(Gradient::Aurora), 0, 0);
+        let v = NookView::new(&n, items(0, &[]), true, W, H);
+        let s = draw(&r, &v, dpi);
+        let Fill::Linear { from, to } = style_of(&v).body else {
+            panic!("Aurora's body is a gradient");
+        };
+        let (start, end) = ((1.0, 1.0), (W - 1.0, H - 1.0));
+        let list = v.list_rect();
+        let (tl, br) = ((8.0, list.y + 6.0), (W - 12.0, H - 12.0));
+        let a = px(&s, tl.0, tl.1);
+        let b = px(&s, br.0, br.1);
+        let case = format!("{dpi} DPI");
+        let want_a = blend(from, to, along(&s, tl.0, tl.1, start, end));
+        let want_b = blend(from, to, along(&s, br.0, br.1, start, end));
+        assert_near(a, want_a, 3.0, &format!("top-left, {case}"));
+        assert_near(b, want_b, 3.0, &format!("bottom-right, {case}"));
+        // Teal at the top-left, violet at the bottom-right.
+        assert!(a[1] > a[2] && b[2] > b[1], "hues {a:?} {b:?}, {case}");
+    }
+}
+
+#[test]
+fn transparency_fades_the_body_but_not_the_icons() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let icon = |_: &str, px: u32| Some(solid(px, [0x20, 0x40, 0xC0, 0xFF]));
+    for look in Look::ALL {
+        for (tint, gradient) in COLOURS {
+            for dpi in DPIS {
+                let at = |t: u8| {
+                    let n = styled(look, tint, gradient, t, 2);
+                    let v = NookView::new(&n, items(2, &[]), true, W, H);
+                    let mut s = surface(&r, &v, dpi);
+                    paint(&r, &mut s, &v, &mut Icons::new(), &icon);
+                    let i = v.icon_rect(0);
+                    let icon = px(&s, i.x + i.width / 2.0, i.y + i.height / 2.0);
+                    (px(&s, W / 2.0, H - 20.0), icon)
+                };
+                let case = format!("{look:?}, {tint:?}, {gradient:?}, {dpi} DPI");
+                let (body0, icon0) = at(0);
+                let (body50, icon50) = at(50);
+                let half = f64::from(body0[3]) / 2.0;
+                assert!(
+                    (f64::from(body50[3]) - half).abs() <= 2.0,
+                    "body alpha {} at 0%, {} at 50%: {case}",
+                    body0[3],
+                    body50[3]
+                );
+                assert_eq!(icon0, icon50, "icon, {case}");
+            }
+        }
+    }
+}
+
+/// Which of two straight colours a pixel is nearer.
+fn nearer(p: [u8; 4], a: Argb, b: Argb) -> bool {
+    distance(p, premul(a)) < distance(p, premul(b))
+}
+
+#[test]
+fn neons_edge_runs_from_cyan_on_the_left_to_violet_on_the_right() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dark in [true, false] {
+        for dpi in DPIS {
+            let n = styled(Look::Neon, NookTint::None, None, 0, 0);
+            let v = NookView::new(&n, items(0, &[]), dark, W, H);
+            let s = draw(&r, &v, dpi);
+            let Stroke::Linear { from, to } = style_of(&v).edge else {
+                panic!("Neon's edge is a gradient");
+            };
+            let case = format!("dark {dark}, {dpi} DPI");
+            let left = px(&s, 0.0, H / 2.0);
+            let right = px(&s, W - 0.1, H / 2.0);
+            assert!(nearer(left, from, to), "left {left:?}, {case}");
+            assert!(nearer(right, to, from), "right {right:?}, {case}");
+        }
+    }
+}
+
+#[test]
+fn minimals_edge_band_is_the_body() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for (tint, dark) in THEMES {
+        for dpi in DPIS {
+            let n = styled(Look::Minimal, tint, None, 0, 0);
+            let v = NookView::new(&n, items(0, &[]), dark, W, H);
+            let s = draw(&r, &v, dpi);
+            let Fill::Solid(body) = style_of(&v).body else {
+                panic!("a solid body");
+            };
+            let body = premul(body);
+            let radius = f64::from(style_of(&v).radius) + 1.0;
+            let bands = [
+                r_(0.0, radius, 1.0, H - 2.0 * radius),
+                r_(W - 1.0, radius, 1.0, H - 2.0 * radius),
+                r_(radius, 0.0, W - 2.0 * radius, 1.0),
+                r_(radius, H - 1.0, W - 2.0 * radius, 1.0),
+            ];
+            for band in bands {
+                for p in pixels_in(&s, band) {
+                    assert_near(
+                        p,
+                        body,
+                        1.0,
+                        &format!("{band:?}, {tint:?}, {dark}, {dpi} DPI"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_text_halo_draws_behind_the_title_and_labels_only_when_the_style_asks() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let mut haloed = false;
+    for dark in [true, false] {
+        for dpi in DPIS {
+            // Under white text a black halo adds cover without adding light; under dark text a
+            // white one adds light. Text alone does neither.
+            // `strip`: the area is in the title strip, which lies over the body.
+            let beyond = |v: &NookView, s: &Surface, area: Rect, strip: bool| {
+                let Fill::Solid(body) = style_of(v).body else {
+                    panic!("a solid body");
+                };
+                let body = match style_of(v).title {
+                    Some(Fill::Solid(t)) if strip => over(premul(t), premul(body)),
+                    _ => premul(body),
+                };
+                pixels_in(s, area)
+                    .into_iter()
+                    .filter(|p| {
+                        let luma = f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2]);
+                        let base = body[0] + body[1] + body[2];
+                        if dark {
+                            f64::from(p[3]) > body[3] + 20.0 && luma <= base + 10.0
+                        } else {
+                            luma > base + 30.0
+                        }
+                    })
+                    .count()
+            };
+            let case = format!("dark {dark}, {dpi} DPI");
+            for look in Look::ALL {
+                let n = styled(look, NookTint::None, None, 0, 2);
+                let v = NookView::new(&n, items(2, &[]), dark, W, H);
+                let halo = style_of(&v).text_halo.is_some();
+                haloed |= halo;
+                if look == Look::Fluent {
+                    assert!(!halo, "Fluent's own colours need no halo, {case}");
+                }
+                if matches!(style_of(&v).body, Fill::Linear { .. })
+                    || matches!(style_of(&v).title, Some(Fill::Linear { .. }))
+                {
+                    continue;
+                }
+                let s = draw(&r, &v, dpi);
+                for (what, area, strip) in [
+                    ("title", v.title_text_rect(), true),
+                    ("label", v.label_rect(0), false),
+                ] {
+                    let n = beyond(&v, &s, area, strip);
+                    assert_eq!(n > 10, halo, "{what} halo ({n}), {look:?}, {case}");
+                }
+            }
+        }
+    }
+    assert!(haloed, "some look needs a halo");
+}
+
+fn r_(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// With `NOOKERY_RENDER_PNG_DIR` set, writes every look in a solid tint and a gradient, dark
+/// and light, and one look at 0, 45 and 90% transparency, as PNGs there; and a contact sheet
+/// of them all over a busy backdrop (`looks-sheet.png`), so transparency shows.
+#[test]
+fn pictures_of_the_looks() {
+    let Some(dir) = std::env::var_os("NOOKERY_RENDER_PNG_DIR") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let shot = |look: Look, tint, gradient, transparency, dark| {
+        let n = Nook {
+            title: format!("{} nook", appearance::look_name(look)),
+            ..styled(look, tint, gradient, transparency, 8)
+        };
+        let mut v = NookView::new(&n, items(8, &[2]), dark, 300.0, 300.0);
+        v.click(Some(1), false, false);
+        v.set_hover(Some(4));
+        r.measure_banner(&mut v).unwrap();
+        let mut s = surface(&r, &v, 144);
+        paint(&r, &mut s, &v, &mut Icons::new(), &icon_colours);
+        s
+    };
+    let mut rows: Vec<Vec<Surface>> = Vec::new();
+    for look in Look::ALL {
+        let mut row = Vec::new();
+        for dark in [true, false] {
+            for (tint, gradient) in [
+                (NookTint::Blue, None),
+                (NookTint::None, Some(Gradient::Aurora)),
+            ] {
+                let s = shot(look, tint, gradient, 0, dark);
+                let colour = gradient.map_or("blue", |_| "aurora");
+                let theme = if dark { "dark" } else { "light" };
+                let name = format!(
+                    "look-{}-{colour}-{theme}.png",
+                    appearance::look_name(look).to_lowercase()
+                );
+                std::fs::write(dir.join(name), png(&s)).unwrap();
+                row.push(s);
+            }
+        }
+        rows.push(row);
+    }
+    let mut row = Vec::new();
+    for t in [0, 45, 90] {
+        let s = shot(Look::Glass, NookTint::None, Some(Gradient::Aurora), t, true);
+        std::fs::write(
+            dir.join(format!("transparency-glass-aurora-dark-{t}.png")),
+            png(&s),
+        )
+        .unwrap();
+        row.push(s);
+    }
+    rows.push(row);
+
+    // The sheet: each picture over a diagonal, striped backdrop.
+    let gap = 24usize;
+    let cell_w = rows
+        .iter()
+        .flatten()
+        .map(|s| s.width() as usize)
+        .max()
+        .unwrap();
+    let cell_h = rows
+        .iter()
+        .flatten()
+        .map(|s| s.height() as usize)
+        .max()
+        .unwrap();
+    let cols = rows.iter().map(Vec::len).max().unwrap();
+    let (w, h) = (
+        gap + cols * (cell_w + gap),
+        gap + rows.len() * (cell_h + gap),
+    );
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let t = (x + y) as f64 / (w + h) as f64;
+            let stripe = if ((x / 40) + (y / 40)) % 2 == 0 {
+                1.0
+            } else {
+                0.8
+            };
+            let c = [
+                (40.0 + 200.0 * t) * stripe,
+                (90.0 + 60.0 * (1.0 - t)) * stripe,
+                (160.0 - 100.0 * t) * stripe,
+            ];
+            let i = (y * w + x) * 4;
+            rgba[i..i + 3].copy_from_slice(&c.map(|v| v as u8));
+            rgba[i + 3] = 255;
+        }
+    }
+    for (ri, row) in rows.iter().enumerate() {
+        for (ci, s) in row.iter().enumerate() {
+            let (ox, oy) = (gap + ci * (cell_w + gap), gap + ri * (cell_h + gap));
+            let sw = s.width() as usize;
+            for (y, line) in s.pixels().chunks(sw * 4).enumerate() {
+                for (x, p) in line.chunks(4).enumerate() {
+                    let i = ((oy + y) * w + ox + x) * 4;
+                    let k = 1.0 - f64::from(p[3]) / 255.0;
+                    for (c, from) in [(0, 2), (1, 1), (2, 0)] {
+                        let under = f64::from(rgba[i + c]);
+                        rgba[i + c] = (f64::from(p[from]) + under * k).round().min(255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+    std::fs::write(dir.join("looks-sheet.png"), png_rgba(w, h, &rgba)).unwrap();
 }

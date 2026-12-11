@@ -7,6 +7,7 @@
 // An `HWND` is a handle that Windows checks, not memory this code reads.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use nookery_core::appearance::AccentMode;
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -209,9 +210,10 @@ const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
 pub const GLASS_TINT: u32 = 0x0100_0000;
 
 /// Frosted glass, rounded corners and a frame that matches light or dark mode (0.1.4's
-/// `ApplyGlass`): acrylic, or the plain blur while the window is dragged (acrylic makes a
-/// dragged window trail behind the pointer). `tint` (ARGB) is laid over the blur.
-pub fn apply_glass(hwnd: HWND, dark: bool, tint: u32, acrylic: bool) {
+/// `ApplyGlass`): the look's `accent`, or the plain blur while the window is `moving` (acrylic
+/// makes a dragged window trail behind the pointer). `tint` (ARGB) is laid over the blur.
+pub fn apply_glass(hwnd: HWND, dark: bool, tint: u32, accent: AccentMode, moving: bool) {
+    let acrylic = accent == AccentMode::Acrylic && !moving;
     unsafe {
         let d = i32::from(dark);
         DwmSetWindowAttribute(

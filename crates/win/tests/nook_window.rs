@@ -5,8 +5,11 @@
 //! Development builds only: these tests drive the window through its test hooks.
 #![cfg(debug_assertions)]
 
+use nookery_core::appearance::AccentMode;
 use nookery_core::items::ItemInfo;
-use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Placement, Rect, SortOrder};
+use nookery_core::model::{
+    Gradient, IconSize, Look, Nook, NookKind, NookTint, Placement, Rect, SortOrder,
+};
 use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
 use nookery_core::snapping::{self, Edges};
 use nookery_core::view::{NookView, Notice, TITLE_HEIGHT, ViewItem};
@@ -417,6 +420,102 @@ fn an_idle_nook_holds_no_surface_and_still_redraws() {
     let p3 = f.window.probe();
     assert!(!p3.animating && p3.surface.is_none());
     assert!(p3.drawn.is_some_and(|(w, h, _)| w > 0 && h > 0));
+}
+
+#[test]
+fn changing_the_look_colour_or_transparency_redraws_once_and_lets_the_surface_go() {
+    let mut f = window();
+    let base = nook(6, false);
+    let changes = [
+        Nook {
+            look: Look::Neon,
+            ..base.clone()
+        },
+        Nook {
+            look: Look::Neon,
+            gradient: Some(Gradient::Cyber),
+            ..base.clone()
+        },
+        Nook {
+            look: Look::Neon,
+            gradient: Some(Gradient::Cyber),
+            transparency: 45,
+            ..base.clone()
+        },
+        Nook {
+            tint: NookTint::Rose,
+            ..base.clone()
+        },
+    ];
+    for changed in changes {
+        let before = f.window.probe().draws;
+        f.window.update(&changed, items(6, false));
+        let p = f.window.probe();
+        assert_eq!(p.draws, before + 1, "{changed:?}");
+        assert!(p.surface.is_none(), "an idle nook keeps no surface");
+        assert!(p.drawn.is_some());
+    }
+}
+
+#[test]
+fn changing_to_or_from_glass_applies_the_accent_mode_again() {
+    let mut f = window();
+    let p = f.window.probe();
+    assert_eq!(p.accent, AccentMode::Acrylic);
+    let applied = p.glass_applied;
+
+    // Between looks that blur alike, nothing is applied again.
+    f.window.update(
+        &Nook {
+            look: Look::Neon,
+            ..nook(6, false)
+        },
+        items(6, false),
+    );
+    assert_eq!(f.window.probe().glass_applied, applied);
+
+    f.window.update(
+        &Nook {
+            look: Look::Glass,
+            ..nook(6, false)
+        },
+        items(6, false),
+    );
+    let p = f.window.probe();
+    assert_eq!(p.accent, AccentMode::Blur);
+    assert_eq!(p.glass_applied, applied + 1);
+
+    // A colour change keeps the look's mode.
+    f.window.update(
+        &Nook {
+            look: Look::Glass,
+            gradient: Some(Gradient::Ember),
+            ..nook(6, false)
+        },
+        items(6, false),
+    );
+    assert_eq!(f.window.probe().glass_applied, applied + 1);
+
+    f.window.update(&nook(6, false), items(6, false));
+    let p = f.window.probe();
+    assert_eq!(p.accent, AccentMode::Acrylic);
+    assert_eq!(p.glass_applied, applied + 2);
+
+    // Explorer restarting applies it again.
+    f.window.reattach();
+    assert_eq!(f.window.probe().glass_applied, applied + 3);
+}
+
+#[test]
+fn a_glass_nook_is_made_with_the_plain_blur() {
+    per_monitor_v2();
+    let host: Rc<RefCell<dyn NookHost>> = recorder();
+    let n = Nook {
+        look: Look::Glass,
+        ..nook(2, false)
+    };
+    let w = NookWindow::create_unattached(&n, items(2, false), START, false, host).unwrap();
+    assert_eq!(w.probe().accent, AccentMode::Blur);
 }
 
 #[test]
