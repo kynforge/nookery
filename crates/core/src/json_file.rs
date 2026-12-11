@@ -14,28 +14,38 @@ use std::time::Duration;
 /// indexers can hold a file for a moment).
 const RETRY_DELAYS_MS: [u64; 5] = [15, 25, 40, 60, 100];
 
-pub fn load<T: DeserializeOwned>(path: &Path, fallback: impl FnOnce() -> T, log: &dyn Fn(&str)) -> T {
-    let text = match std::fs::read(path) {
+pub fn load<T: DeserializeOwned>(path: &Path, fallback: impl FnOnce() -> T, log: &dyn Fn(&str)) -> io::Result<T> {
+    let bytes = match read_with_retries(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return fallback(),
-        Err(e) => {
-            log(&format!("{} could not be read ({:?}).", file_name(path), e.kind()));
-            return fallback();
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(fallback()),
+        Err(e) => return Err(e),
     };
-    match serde_json::from_slice(&text) {
-        Ok(value) => value,
+    match serde_json::from_slice::<Option<T>>(&bytes) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Ok(fallback()),
         Err(e) => {
-            let bad = with_suffix(path, ".bad");
-            let _ = std::fs::rename(path, &bad);
+            let _ = std::fs::rename(path, with_suffix(path, ".bad"));
             log(&format!(
                 "{name} was unreadable and has been reset ({category}). The old file is {name}.bad.",
                 name = file_name(path),
                 category = category(&e),
             ));
-            fallback()
+            Ok(fallback())
         }
     }
+}
+
+fn read_with_retries(path: &Path) -> io::Result<Vec<u8>> {
+    let mut result = std::fs::read(path);
+    for ms in RETRY_DELAYS_MS {
+        match &result {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {}
+            _ => break,
+        }
+        std::thread::sleep(Duration::from_millis(ms));
+        result = std::fs::read(path);
+    }
+    result
 }
 
 pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {

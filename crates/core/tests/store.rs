@@ -33,11 +33,11 @@ fn nook(id: &str, title: &str) -> Nook {
 }
 
 fn load_layout(path: &std::path::Path) -> Layout {
-    json_file::load(path, Layout::default, &|_| {})
+    json_file::load(path, Layout::default, &|_| {}).unwrap()
 }
 
 fn load_journal(path: &std::path::Path) -> HiddenJournal {
-    json_file::load(path, HiddenJournal::empty, &|_| {})
+    json_file::load(path, HiddenJournal::empty, &|_| {}).unwrap()
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn a_corrupt_file_is_set_aside_rather_than_lost() {
     fs::write(path_for("layout.json"), "{ not json").unwrap();
     let log = std::cell::RefCell::new(Vec::<String>::new());
 
-    let loaded = json_file::load(&path_for("layout.json"), Layout::default, &|m| log.borrow_mut().push(m.to_string()));
+    let loaded = json_file::load(&path_for("layout.json"), Layout::default, &|m| log.borrow_mut().push(m.to_string())).unwrap();
 
     assert!(loaded.nooks.is_empty());
     assert!(path_for("layout.json.bad").exists());
@@ -127,7 +127,7 @@ fn a_corrupt_file_is_set_aside_rather_than_lost() {
 #[test]
 fn settings_default_to_the_friendly_choices() {
     let (_dir, path_for) = sandbox();
-    let s = json_file::load(&path_for("settings.json"), Settings::default, &|_| {});
+    let s = json_file::load(&path_for("settings.json"), Settings::default, &|_| {}).unwrap();
 
     assert!(s.quick_hide);
     assert!(s.keep_tidy);
@@ -221,4 +221,35 @@ fn the_journal_follows_renames_and_applies_hides_and_unhides() {
     assert_eq!(applied.entries.len(), 2);
     assert_eq!(applied.id_of(r"C:\D\A.txt"), None);
     assert_eq!(j.without(r"C:\D\B.TXT").entries.len(), 1);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_an_error_and_is_left_alone() {
+    let (_dir, path_for) = sandbox();
+    let path = path_for("layout.json");
+    let old = Layout { nooks: vec![nook("old", "Old")], ..Layout::default() };
+    json_file::save(&path, &old).unwrap();
+    let bytes = fs::read(&path).unwrap();
+
+    // Share nothing: no one else can open the file while the handle is held.
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    assert!(json_file::load(&path, Layout::default, &|_| {}).is_err());
+    drop(held);
+
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(!path_for("layout.json.bad").exists());
+}
+
+#[test]
+fn a_null_document_loads_the_fallback() {
+    let (_dir, path_for) = sandbox();
+    fs::write(path_for("layout.json"), "null").unwrap();
+    let logged = std::cell::Cell::new(false);
+
+    let loaded = json_file::load(&path_for("layout.json"), Layout::default, &|_| logged.set(true)).unwrap();
+
+    assert!(loaded.nooks.is_empty());
+    assert!(path_for("layout.json").exists());
+    assert!(!path_for("layout.json.bad").exists());
+    assert!(!logged.get());
 }
