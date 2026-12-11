@@ -13,7 +13,7 @@ use nookery_ipc::WindowRequest;
 use nookery_ipc::{Command, NookChange, Outcome, SettingChange, Status};
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, PhysicalSize,
-    PlatformError, VecModel,
+    PlatformError, SharedString, VecModel,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -310,6 +310,14 @@ impl Windows {
         m.set_stuck_note(g.stuck_note.into());
         m.set_default_look(present::look_index(g.default_look));
         m.set_about(g.about.into());
+        let u = present::update_view(status, present::now(), present::local_time);
+        m.set_update_line(u.line.into());
+        m.set_update_controls(u.controls);
+        m.set_update_auto(u.auto);
+        m.set_update_can_check(u.can_check);
+        m.set_update_restart(u.restart);
+        let notes: Vec<SharedString> = u.notes.into_iter().map(SharedString::from).collect();
+        m.set_update_notes(ModelRc::new(VecModel::from(notes)));
         let gone = |id: &str| !id.is_empty() && !rows.iter().any(|r| r.id == id);
         if !present::page_exists(&m.get_page(), &rows) {
             m.set_page(GENERAL.into());
@@ -463,6 +471,14 @@ impl Windows {
         m.on_set_quick_hide(move |on| s(Command::SetSetting(SettingChange::QuickHide(on))));
         let s = send.clone();
         m.on_set_start_with_windows(move |on| s(Command::SetStartWithWindows(on)));
+        let s = send.clone();
+        m.on_set_check_for_updates(move |on| {
+            s(Command::SetSetting(SettingChange::CheckForUpdates(on)));
+        });
+        let s = send.clone();
+        m.on_check_for_updates_now(move || s(Command::CheckForUpdatesNow));
+        let s = send.clone();
+        m.on_restart_to_update(move || s(Command::RestartToUpdate));
         let s = send.clone();
         m.on_set_default_look(move |i| {
             if let Some(look) = present::look_from_index(i) {

@@ -223,6 +223,14 @@ fn main() {
             settings_start_with_windows_shows_only_when_known,
         ),
         (
+            "settings_about_says_updates_are_off_without_a_feed",
+            settings_about_says_updates_are_off_without_a_feed,
+        ),
+        (
+            "settings_about_update_rows_send_their_commands",
+            settings_about_update_rows_send_their_commands,
+        ),
+        (
             "settings_list_buttons_send_their_commands",
             settings_list_buttons_send_their_commands,
         ),
@@ -1558,6 +1566,67 @@ fn settings_start_with_windows_shows_only_when_known() {
     windows.show_status(known);
     click(&w, "Start Nookery when I sign in");
     assert_eq!(*sent.borrow(), [Command::SetStartWithWindows(true)]);
+    windows.close_all();
+}
+
+fn settings_about_says_updates_are_off_without_a_feed() {
+    let (windows, w, sent) = settings_with(two_nooks());
+    click(&w, "About");
+    let model = w.global::<SettingsModel>();
+    assert_eq!(
+        model.get_update_line(),
+        "This build of Nookery doesn't check for updates."
+    );
+    assert!(!exists(&w, "Check now"));
+    assert!(!exists(&w, "Check for updates automatically"));
+    assert!(!exists(&w, "Restart now"));
+    assert!(sent.borrow().is_empty());
+    windows.close_all();
+}
+
+fn settings_about_update_rows_send_their_commands() {
+    use nookery_ipc::{UpdateState, UpdateStatus};
+    let mut status = two_nooks();
+    status.update = Some(Box::new(UpdateStatus {
+        checked_at: None,
+        state: UpdateState::Ready {
+            version: "1.1.0".into(),
+            notes: vec!["Faster nooks".into()],
+        },
+    }));
+    status.settings.check_for_updates = true;
+    let (windows, w, sent) = settings_with(status.clone());
+    click(&w, "About");
+    let model = w.global::<SettingsModel>();
+    assert!(
+        model
+            .get_update_line()
+            .starts_with("Nookery 1.1.0 is ready.")
+    );
+    assert_eq!(model.get_update_notes().row_count(), 1);
+    let auto = find(&w, "Check for updates automatically");
+    assert_eq!(auto.accessible_checked(), Some(true));
+    click(&w, "Check for updates automatically");
+    click(&w, "Check now");
+    click(&w, "Restart now");
+    assert_eq!(
+        *sent.borrow(),
+        [
+            Command::SetSetting(SettingChange::CheckForUpdates(false)),
+            Command::CheckForUpdatesNow,
+            Command::RestartToUpdate,
+        ]
+    );
+
+    // While checking, Check now can't be pressed again, and Restart now goes.
+    status.update = Some(Box::new(UpdateStatus {
+        checked_at: None,
+        state: UpdateState::Checking,
+    }));
+    windows.show_status(status);
+    assert!(!model.get_update_can_check());
+    assert!(!exists(&w, "Restart now"));
+    assert_eq!(model.get_update_line(), "Checking…");
     windows.close_all();
 }
 

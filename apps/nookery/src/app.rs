@@ -57,6 +57,7 @@ use crate::commands::{
 use crate::menus::{self, ItemCommand, NookCommand, TrayCommand};
 use crate::tray::{self, Tray};
 use crate::ui_host::{self, UiEvent, UiHost};
+use crate::updates::{self, Updates};
 use crate::{log, places};
 use nookery_core::drops::{self, DropContext, DropEffect, DropPlan};
 use nookery_core::items::{self, ItemInfo, ItemMetrics};
@@ -121,6 +122,10 @@ const WM_SHELL: u32 = WM_APP + 4;
 const WM_QUICK_HIDE: u32 = WM_APP + 5;
 /// The UI process sent something, or its connection ended.
 const WM_UI: u32 = WM_APP + 6;
+/// The update fetch process answered (`updates`).
+const WM_UPDATE: u32 = WM_APP + 7;
+/// `NIN_BALLOONUSERCLICK`: the tray's notification was clicked.
+const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 /// `ERROR_CANCELLED`: the user said no (at the admin prompt, say). Not a failure.
 const CANCELLED: u32 = 1223;
@@ -260,6 +265,14 @@ mod test_messages {
     /// showing the dark taskbar's (wParam 1) or the light one's (wParam 2); wParam 0 changes
     /// nothing.
     pub const TRAY_ICON: u32 = WM_APP + 60;
+    /// Development builds: writes the tray menu's labels, one a line, to the sandbox's
+    /// `data\test-tray-menu.txt`, as it would show now. Answers how many there are.
+    pub const TRAY_MENU: u32 = WM_APP + 50;
+    /// Development builds: a drag out of a nook starts (wParam 1) or ends (0), as OLE's
+    /// loop would, with the app free meanwhile.
+    pub const DRAG: u32 = WM_APP + 51;
+    /// Development builds: a click on the tray's notification.
+    pub const BALLOON_CLICK: u32 = WM_APP + 52;
     pub const LAST: u32 = TRAY_ICON;
 
     /// The commands `COMMAND` runs, by wParam.
@@ -359,6 +372,10 @@ struct Inbox {
     ui: Cell<bool>,
     /// A left-click on the tray icon: Settings.
     tray_click: Cell<bool>,
+    /// The update fetch process answered.
+    updates: Cell<bool>,
+    /// The tray's notification was clicked.
+    balloon_click: Cell<bool>,
 }
 
 /// The layout waiting for the save timer, and where it goes: reachable without borrowing the
@@ -439,7 +456,12 @@ fn install_console_handler() {
 /// the message loop. `instance` is the single-instance lock, held until this returns.
 /// Runs the app until it's closed. `background`: started with `--background` (as Start with
 /// Windows will), so Welcome doesn't open just because there are no nooks.
-pub fn run(instance: Instance, signals: Arc<Signals>, background: bool) -> i32 {
+pub fn run(
+    instance: Instance,
+    signals: Arc<Signals>,
+    background: bool,
+    update_failed: Option<u32>,
+) -> i32 {
     let sandbox = places::is_sandbox();
     if sandbox {
         log::line("Running in a sandbox (NOOKERY_SANDBOX).");
@@ -513,7 +535,7 @@ pub fn run(instance: Instance, signals: Arc<Signals>, background: bool) -> i32 {
         app.borrow_mut()
             .on_status_changed(Box::new(record_status_change));
     }
-    app.borrow_mut().start();
+    app.borrow_mut().start(update_failed);
     app.borrow_mut().welcome_at_start(background);
     // A request that came in before the window existed.
     pump(hwnd);
@@ -743,6 +765,12 @@ pub struct App {
     ui_listener: Option<ListenerId>,
     /// Start with Windows, or None if its registry couldn't be found.
     start_with_windows: Option<StartWithWindows>,
+    /// Update checks and the waiting update.
+    updates: Updates,
+    /// The last notification was the update's: a click on it opens About.
+    update_balloon: Cell<bool>,
+    /// Items are being dragged out of a nook (OLE's loop runs with the app free).
+    dragging: bool,
     closed: bool,
 }
 
@@ -880,6 +908,14 @@ impl App {
             }
         };
 
+        let updates = Updates::new(
+            hwnd,
+            WM_UPDATE,
+            start_with_windows
+                .as_ref()
+                .map(|s| (s.places.dir(), s.installed_copy)),
+        );
+
         Ok(Rc::new_cyclic(|me| {
             RefCell::new(App {
                 me: me.clone(),
@@ -924,13 +960,16 @@ impl App {
                 ui: UiHost::new(hwnd, WM_UI, sandbox),
                 ui_listener: None,
                 start_with_windows,
+                updates,
+                update_balloon: Cell::new(false),
+                dragging: false,
                 closed: false,
             })
         }))
     }
 
     /// `NookManager.Start`.
-    fn start(&mut self) {
+    fn start(&mut self, update_failed: Option<u32>) {
         // If Nookery was stopped while nooks were hidden, the desktop's icons are still
         // hidden: always start with them showing. Never in a sandbox, which leaves the real
         // desktop alone.
@@ -947,6 +986,95 @@ impl App {
         self.apply_quick_hide();
         self.repair_start_with_windows();
         self.turn_on_start_with_windows_once();
+        self.start_updates(update_failed);
+    }
+
+    /// Schedules the first update check. After a failed install (`--update-failed`), counts
+    /// the failure: after two, the waiting setup file is deleted.
+    fn start_updates(&mut self, update_failed: Option<u32>) {
+        let mut settings = self.settings.clone();
+        match update_failed {
+            Some(code) => {
+                log::report("The update couldn't be installed.", Some(code));
+                settings.update_failures += 1;
+                if settings.update_failures >= 2 {
+                    self.updates.forget_pending();
+                    settings.update_failures = 0;
+                }
+            }
+            None => settings.update_failures = 0,
+        }
+        if settings != self.settings {
+            self.update_settings(settings);
+        }
+        self.updates
+            .start(self.settings.check_for_updates, update_failed);
+    }
+
+    /// The fetch process answered. A version newly ready is announced once, ever.
+    fn take_update_answers(&mut self) {
+        if let Some(version) = self.updates.take_answers()
+            && self.settings.announced_update.as_deref() != Some(version.as_str())
+        {
+            self.notify(
+                "Nookery update",
+                &format!("Nookery {version} is ready to install."),
+            );
+            self.update_balloon.set(true);
+            let mut settings = self.settings.clone();
+            settings.announced_update = Some(version);
+            self.update_settings(settings);
+        }
+        self.status_changed();
+    }
+
+    /// Something that a restart for an update must wait for: a drag, a notice in a nook,
+    /// or the folder picker or another shell answer the user is in the middle of.
+    fn update_must_wait(&self) -> bool {
+        self.dragging
+            || !self.asking.is_empty()
+            || self
+                .waiting
+                .values()
+                .any(|w| !matches!(w, Waiting::Open | Waiting::Verb))
+    }
+
+    /// Installs the waiting update: starts its setup file (outside this process's job, so
+    /// it outlives it), which waits for this process to end, then closes as Exit does.
+    /// `relaunch`: start Nookery again afterwards.
+    fn apply_update(&mut self, relaunch: bool) -> Outcome {
+        let Some((exe, args)) = self.updates.apply_command(relaunch) else {
+            return Outcome::Refused("no update is waiting".to_owned());
+        };
+        if let Err(e) = updates::start_apply(&exe, &args) {
+            log::report(
+                "Couldn't start installing the update.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+            return Outcome::Refused("the update couldn't be started".to_owned());
+        }
+        log::line("Installing the update: closing.");
+        self.shut_down(if relaunch {
+            "restarting to update"
+        } else {
+            "Exit chosen, installing the update"
+        });
+        Outcome::Done
+    }
+
+    /// "Restart now" / "Restart to update": now, or once nothing holds it back.
+    fn restart_to_update(&mut self) -> Outcome {
+        if self.updates.ready().is_none() {
+            return Outcome::Refused("no update is waiting".to_owned());
+        }
+        if self.update_must_wait() {
+            self.updates.restart_waiting = true;
+            unsafe { SetTimer(self.hwnd, updates::RESTART_TIMER, updates::RESTART_MS, None) };
+            return Outcome::Started;
+        }
+        self.updates.restart_waiting = false;
+        unsafe { KillTimer(self.hwnd, updates::RESTART_TIMER) };
+        self.apply_update(true)
     }
 
     /// `AutoStart.RepairPath`: if the Run value starts another copy, the installed copy takes
@@ -1193,6 +1321,7 @@ impl App {
             self.after_engine();
             self.force_place = true;
             self.sync_windows();
+            self.updates.on_resume();
         }
         if inbox(|i| &i.displays) {
             self.force_place = true;
@@ -1232,6 +1361,12 @@ impl App {
         }
         if inbox(|i| &i.ui) {
             self.take_ui();
+        }
+        if inbox(|i| &i.updates) {
+            self.take_update_answers();
+        }
+        if inbox(|i| &i.balloon_click) && self.update_balloon.replace(false) {
+            self.run_tray_command(TrayCommand::About);
         }
         for id in std::mem::take(&mut self.to_delete) {
             self.delete_nook(&id);
@@ -1360,6 +1495,13 @@ impl App {
             }
             STATUS_TIMER => self.tell_status(),
             ui_host::HELLO_TIMER => self.ui.hello_overdue(),
+            updates::UPDATE_TIMER => {
+                self.updates.on_timer();
+                self.status_changed();
+            }
+            updates::RESTART_TIMER if self.updates.restart_waiting && !self.update_must_wait() => {
+                self.restart_to_update();
+            }
             _ => {}
         }
     }
@@ -1745,6 +1887,7 @@ impl App {
     /// the log line for the same failure never does. Development builds in a sandbox also
     /// keep the last few for tests, and with `NOOKERY_TEST_NOTIFY=record` only keep them.
     fn notify(&self, title: &str, body: &str) {
+        self.update_balloon.set(false);
         #[cfg(debug_assertions)]
         if self.sandbox {
             record_notification(title, body);
@@ -2285,6 +2428,7 @@ impl App {
                 });
                 return;
             }
+            TrayCommand::RestartToUpdate => Command::RestartToUpdate,
             TrayCommand::Exit => Command::Exit,
         });
     }
@@ -2370,6 +2514,9 @@ impl App {
                     }
                 }
                 self.update_settings(settings);
+                if let SettingChange::CheckForUpdates(on) = change {
+                    self.updates.set_auto(on);
+                }
                 Outcome::Done
             }
             Command::ToggleHidden => {
@@ -2377,9 +2524,21 @@ impl App {
                 Outcome::Done
             }
             Command::Exit => {
+                // A waiting update installs as Nookery goes, with no restart.
+                if self.updates.ready().is_some() && self.apply_update(false) == Outcome::Done {
+                    return Outcome::Done;
+                }
                 self.shut_down("Exit chosen");
                 Outcome::Done
             }
+            Command::CheckForUpdatesNow => match self.updates.check_now() {
+                Ok(()) => {
+                    self.status_changed();
+                    Outcome::Done
+                }
+                Err(why) => refused(why),
+            },
+            Command::RestartToUpdate => self.restart_to_update(),
             Command::SetNook { id, change } => {
                 if no_such_nook(self, &id) {
                     return refused("there's no such nook");
@@ -2543,6 +2702,7 @@ impl App {
             tidy: self.tidy_plan(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             start_with_windows: self.start_with_windows.as_ref().map(|s| s.auto().is_on()),
+            update: self.updates.status().map(Box::new),
             old_nooks: None,
         }
     }
@@ -2866,6 +3026,7 @@ impl App {
             unsafe { KillTimer(self.hwnd, timer) };
         }
         self.ticking = false;
+        self.updates.stop();
         self.save_now();
         // Its hooks come out before anything else is undone.
         self.quick_hide = None;
@@ -3080,13 +3241,15 @@ impl NookHost for App {
         if self.closed {
             return false;
         }
-        self.engine.prepare_drag_out(paths)
+        self.dragging = self.engine.prepare_drag_out(paths);
+        self.dragging
     }
 
     /// `FinishDragOut`: dropped on the bare desktop, the items go back on it (never in a
     /// sandbox, whose drags can't land on the real desktop, and never for a cancelled drag).
     /// Dropped on another app, they stay shown while it may still be copying or moving them.
     fn finish_drag_out(&mut self, paths: &[String], outcome: DragOutcome) {
+        self.dragging = false;
         if self.closed {
             return;
         }
@@ -3201,13 +3364,13 @@ fn show_tray_menu(hwnd: HWND) {
     let Some(app) = app() else {
         return;
     };
-    let hidden = match app.try_borrow() {
-        Ok(a) if !a.closed => a.hidden,
+    let (hidden, update_ready) = match app.try_borrow() {
+        Ok(a) if !a.closed => (a.hidden, a.updates.ready().is_some()),
         _ => return,
     };
     let mut at = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut at) };
-    let Some(command) = menus::show(&menus::tray_menu(hidden), hwnd, at) else {
+    let Some(command) = menus::show(&menus::tray_menu(hidden, update_ready), hwnd, at) else {
         return;
     };
     if let Ok(mut a) = app.try_borrow_mut()
@@ -3251,6 +3414,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             flag(|i| &i.ui);
             pump(hwnd);
         }
+        WM_UPDATE => {
+            flag(|i| &i.updates);
+            pump(hwnd);
+        }
         WM_TIMER => {
             #[cfg(feature = "measure")]
             nookery_win::measure::timer_fired();
@@ -3279,6 +3446,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             } else if event == WM_LBUTTONUP {
                 // Settings, as 0.1.4's left-click: once the app is free.
                 flag(|i| &i.tray_click);
+                pump(hwnd);
+            } else if event == NIN_BALLOONUSERCLICK {
+                flag(|i| &i.balloon_click);
                 pump(hwnd);
             }
         }
@@ -3367,6 +3537,37 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
                     .unwrap_or(POINT { x: 0, y: 0 });
                 // The same path a right-click on the title takes, with the app busy.
                 a.nook_menu(&id, at);
+            }
+            0
+        }
+        #[cfg(debug_assertions)]
+        test_messages::TRAY_MENU => {
+            let menu = menus::tray_menu(a.hidden, a.updates.ready().is_some());
+            let labels: Vec<String> = menu
+                .iter()
+                .map(|e| match e {
+                    menus::Entry::Item { label, .. } | menus::Entry::Sub { label, .. } => {
+                        label.clone()
+                    }
+                    menus::Entry::Separator => "-".to_owned(),
+                })
+                .collect();
+            if let Ok(dir) = places::data_dir() {
+                let _ = std::fs::write(dir.join("test-tray-menu.txt"), labels.join("\n"));
+            }
+            labels.len() as LRESULT
+        }
+        #[cfg(debug_assertions)]
+        test_messages::DRAG => {
+            a.dragging = wparam == 1;
+            0
+        }
+        #[cfg(debug_assertions)]
+        test_messages::BALLOON_CLICK => {
+            INBOX.with(|i| i.balloon_click.set(true));
+            drop(a);
+            if let Some(hwnd) = app.try_borrow().ok().map(|a| a.hwnd) {
+                unsafe { PostMessageW(hwnd, WM_WAKE, 0, 0) };
             }
             0
         }

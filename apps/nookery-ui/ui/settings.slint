@@ -54,6 +54,13 @@ export global SettingsModel {
     in property <[LookCard]> looks-dark;
     in property <[LookCard]> looks-light;
     in property <string> about;
+    // About's update rows (present::UpdateView).
+    in property <string> update-line;
+    in property <bool> update-controls;
+    in-out property <bool> update-auto;
+    in property <bool> update-can-check;
+    in property <bool> update-restart;
+    in property <[string]> update-notes;
     // The third-party licences page: its packages, the row whose text shows (-1 for none),
     // and a section's text.
     in property <[LicenceRow]> licences;
@@ -84,6 +91,9 @@ export global SettingsModel {
     callback rename-nook(string, string);
     callback open-data-folder();
     callback open-log-folder();
+    callback set-check-for-updates(bool);
+    callback check-for-updates-now();
+    callback restart-to-update();
     // Esc with nothing else to cancel.
     callback close-window();
 
@@ -554,6 +564,53 @@ component AboutPage inherits ScrollView {
                     clicked => {
                         SettingsModel.licence-open = -1;
                         SettingsModel.page = "licences";
+                    }
+                }
+            }
+        }
+        Card {
+            SectionTitle {
+                text: "Updates";
+            }
+            SecondaryText {
+                text: SettingsModel.update-line;
+            }
+            for note in SettingsModel.update-notes: SecondaryText {
+                text: "• " + note;
+            }
+            if SettingsModel.update-restart: HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: "Restart now";
+                    primary: true;
+                    clicked => {
+                        SettingsModel.restart-to-update();
+                    }
+                }
+            }
+            if SettingsModel.update-controls: HorizontalLayout {
+                spacing: 16px;
+                Text {
+                    text: "Check for updates automatically";
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Switch {
+                    accessible-label: "Check for updates automatically";
+                    checked <=> SettingsModel.update-auto;
+                    toggled => {
+                        SettingsModel.set-check-for-updates(self.checked);
+                    }
+                }
+            }
+            if SettingsModel.update-controls: HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: "Check now";
+                    enabled: SettingsModel.update-can-check;
+                    clicked => {
+                        SettingsModel.check-for-updates-now();
                     }
                 }
             }

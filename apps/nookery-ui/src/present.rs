@@ -5,7 +5,7 @@ use crate::words;
 use nookery_core::appearance::{Fill, Stroke, gradient_name, gradient_vivid, look_name, style_for};
 use nookery_core::model::{Category, Gradient, IconSize, Look, NookKind, NookTint, SortOrder};
 use nookery_core::view::{Argb, tints};
-use nookery_ipc::{NookColour, NookSummary, Status};
+use nookery_ipc::{NookColour, NookSummary, Status, UpdateState};
 
 /// A nook's colour as a swatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +79,92 @@ pub fn general(s: &Status) -> General {
         stuck_note: words::stuck_note(s.stuck).unwrap_or_default(),
         default_look: s.settings.default_look,
         about: words::about(&s.version),
+    }
+}
+
+/// About's update rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateView {
+    /// The status line (always shown).
+    pub line: String,
+    /// The switch "Check for updates automatically" and "Check now" show.
+    pub controls: bool,
+    pub auto: bool,
+    /// "Check now" can be pressed (not while checking).
+    pub can_check: bool,
+    /// "Restart now" shows: an update waits.
+    pub restart: bool,
+    /// Up to three lines of the waiting update's notes.
+    pub notes: Vec<String>,
+}
+
+/// About's update rows from `s`, at `now` (seconds since 1970, UTC); `local` turns such a
+/// time into local time.
+pub fn update_view(s: &Status, now: u64, local: impl Fn(u64) -> words::LocalTime) -> UpdateView {
+    let Some(update) = &s.update else {
+        return UpdateView {
+            line: words::UPDATES_OFF.to_owned(),
+            controls: false,
+            auto: false,
+            can_check: false,
+            restart: false,
+            notes: Vec::new(),
+        };
+    };
+    let checked = update
+        .checked_at
+        .map(|t| words::checked_when(local(t), local(now)));
+    let (restart, notes) = match &update.state {
+        UpdateState::Ready { notes, .. } => (
+            true,
+            notes
+                .iter()
+                .take(nookery_core::release::MAX_NOTES)
+                .cloned()
+                .collect(),
+        ),
+        _ => (false, Vec::new()),
+    };
+    UpdateView {
+        line: words::update_line(&update.state, checked.as_deref(), &s.version),
+        controls: update.state != UpdateState::NotInstalled,
+        auto: s.settings.check_for_updates,
+        can_check: update.state != UpdateState::Checking,
+        restart,
+        notes,
+    }
+}
+
+/// Now, in seconds since 1970 (UTC).
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `t` (seconds since 1970, UTC) in this PC's time zone, daylight saving included.
+pub fn local_time(t: u64) -> words::LocalTime {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = (t + 11_644_473_600) * 10_000_000;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: plain calls with live pointers; a null zone means the current one.
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut local = utc;
+    let ok = unsafe {
+        FileTimeToSystemTime(&ft, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    let st = if ok { local } else { utc };
+    words::LocalTime {
+        year: i32::from(st.wYear),
+        month: u32::from(st.wMonth),
+        day: u32::from(st.wDay),
+        hour: u32::from(st.wHour),
+        minute: u32::from(st.wMinute),
     }
 }
 

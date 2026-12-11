@@ -585,7 +585,7 @@ fn let_go(link: Link) {
 
 /// Where the UI's executable is: beside `nookery.exe`, or in a development build's sandbox
 /// run, `NOOKERY_UI_EXE` if it is set (the tests' stub UI).
-fn ui_exe() -> io::Result<PathBuf> {
+pub(crate) fn ui_exe() -> io::Result<PathBuf> {
     #[cfg(debug_assertions)]
     if crate::places::is_sandbox()
         && let Some(exe) = std::env::var_os("NOOKERY_UI_EXE").filter(|v| !v.is_empty())

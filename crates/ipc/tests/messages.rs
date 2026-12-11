@@ -2,9 +2,9 @@
 
 use nookery_core::model::{Category, IconSize, NookKind, NookTint, Settings, SortOrder};
 use nookery_ipc::{
-    Command, Gradient, Look, Mismatch, NookChange, NookColour, NookSummary, OldNooks, Outcome,
-    PROTOCOL, SettingChange, Status, TidyPlan, ToMain, ToUi, WindowRequest, check_hello,
-    read_frame, write_frame,
+    Command, FetchReply, Gradient, Look, Mismatch, NookChange, NookColour, NookSummary, OldNooks,
+    Outcome, PROTOCOL, SettingChange, Status, TidyPlan, ToMain, ToUi, UpdateState, UpdateStatus,
+    WindowRequest, check_hello, read_frame, write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -89,6 +89,8 @@ fn all_commands() -> Vec<Command> {
         Command::Welcomed,
         Command::SetStartWithWindows(true),
         Command::SetStartWithWindows(false),
+        Command::CheckForUpdatesNow,
+        Command::RestartToUpdate,
         Command::BringNooksOver,
         Command::ShowLeftovers,
         Command::Unknown,
@@ -140,6 +142,13 @@ fn status(nooks: Vec<NookSummary>) -> Status {
         version: "0.2.0-dev+ünï".into(),
         start_with_windows: None,
         old_nooks: None,
+        update: Some(Box::new(UpdateStatus {
+            checked_at: Some(u64::MAX),
+            state: UpdateState::Ready {
+                version: "1.1.0".into(),
+                notes: vec!["ü".into()],
+            },
+        })),
     }
 }
 
@@ -566,7 +575,8 @@ fn kinds_name_the_message_and_nothing_else() {
 
 #[test]
 fn tidy_echoes_the_plans_id_and_a_bare_tidy_is_refused() {
-    assert_eq!(PROTOCOL, 2, "Tidy changed shape");
+    const { assert!(PROTOCOL >= 2, "Tidy changed shape in protocol 2") };
+    assert_eq!(PROTOCOL, 3, "updates came in protocol 3");
     let json = serde_json::to_value(Command::Tidy { plan: 42 }).unwrap();
     assert_eq!(json, serde_json::json!({"Tidy": {"Plan": 42}}));
     let back: Command = serde_json::from_value(json).unwrap();
@@ -578,4 +588,61 @@ fn tidy_echoes_the_plans_id_and_a_bare_tidy_is_refused() {
         serde_json::from_str(r#"{"Id": 18446744073709551615, "Loose": 2}"#).unwrap();
     assert_eq!(plan.id, u64::MAX);
     assert_eq!(serde_json::to_value(&plan).unwrap()["Id"], u64::MAX);
+}
+
+#[test]
+fn every_update_state_round_trips_and_an_unknown_one_reads_as_unknown() {
+    for state in [
+        UpdateState::Idle,
+        UpdateState::Checking,
+        UpdateState::Ready {
+            version: "1.1.0".into(),
+            notes: vec![],
+        },
+        UpdateState::Failed { code: 12007 },
+        UpdateState::ApplyFailed { code: 5 },
+        UpdateState::NotInstalled,
+        UpdateState::Unknown,
+    ] {
+        round_trip(&UpdateStatus {
+            checked_at: None,
+            state,
+        });
+    }
+    let odd: UpdateStatus = serde_json::from_str(r#"{"State":"Dozing"}"#).unwrap();
+    assert_eq!(odd.state, UpdateState::Unknown);
+    let empty: Status = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty.update, None);
+}
+
+#[test]
+fn the_fetch_processs_answers_read_back() {
+    let answers = [
+        FetchReply::UpToDate,
+        FetchReply::Ready {
+            version: "1.1.0".into(),
+            notes: vec!["Faster".into(), "ü".into()],
+        },
+        FetchReply::Failed(12007),
+    ];
+    for a in answers {
+        assert_eq!(FetchReply::parse(&a.to_line()), Some(a.clone()), "{a:?}");
+    }
+    assert_eq!(FetchReply::UpToDate.to_line(), r#"{"UpToDate":true}"#);
+    assert_eq!(
+        FetchReply::parse(r#"{"Ready":"1.1.0","Notes":["a"]}"#),
+        Some(FetchReply::Ready {
+            version: "1.1.0".into(),
+            notes: vec!["a".into()]
+        })
+    );
+    for junk in [
+        "",
+        "nonsense",
+        "{}",
+        r#"{"Failed":"x"}"#,
+        r#"{"UpToDate":false}"#,
+    ] {
+        assert_eq!(FetchReply::parse(junk), None, "{junk}");
+    }
 }

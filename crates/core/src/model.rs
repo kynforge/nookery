@@ -234,6 +234,14 @@ where
     })
 }
 
+/// A whole number that fits; anything else gives 0.
+fn lenient_count<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(match Loose::deserialize(d)? {
+        Loose::Whole(v) => u32::try_from(v).unwrap_or(0),
+        _ => 0,
+    })
+}
+
 /// A number is clamped and rounded to a step; anything else gives 0.
 fn lenient_transparency<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     Ok(match Loose::deserialize(d)? {
@@ -369,6 +377,20 @@ pub struct Settings {
         skip_serializing_if = "is_default"
     )]
     pub default_look: Look,
+    /// The last update the tray announced, so a restart doesn't announce it again.
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub announced_update: Option<String>,
+    /// Tries at installing the waiting update that failed. After two it is deleted.
+    #[serde(
+        default,
+        deserialize_with = "lenient_count",
+        skip_serializing_if = "is_default"
+    )]
+    pub update_failures: u32,
 }
 
 fn yes() -> bool {
@@ -384,6 +406,8 @@ impl Default for Settings {
             auto_start_decided: false,
             check_for_updates: true,
             default_look: Look::Fluent,
+            announced_update: None,
+            update_failures: 0,
         }
     }
 }

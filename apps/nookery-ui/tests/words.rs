@@ -201,3 +201,80 @@ fn guard_mode_says_0_1_4_is_installed_and_counts_its_leftovers() {
     assert_eq!(words::leftovers(1), "Clearpane Nooks left 1 item hidden.");
     assert_eq!(words::leftovers(3), "Clearpane Nooks left 3 items hidden.");
 }
+
+// ---- updates ------------------------------------------------------------------------------
+
+fn at(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> words::LocalTime {
+    words::LocalTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+    }
+}
+
+#[test]
+fn a_check_is_said_as_today_yesterday_or_a_date() {
+    let now = at(2026, 12, 11, 15, 0);
+    assert_eq!(
+        words::checked_when(at(2026, 12, 11, 9, 14), now),
+        "today at 09:14"
+    );
+    assert_eq!(
+        words::checked_when(at(2026, 12, 10, 23, 59), now),
+        "yesterday"
+    );
+    assert_eq!(
+        words::checked_when(at(2026, 12, 3, 8, 0), now),
+        "on 3 December 2026"
+    );
+    // Across a month and a year.
+    assert_eq!(
+        words::checked_when(at(2026, 12, 31, 8, 0), at(2027, 1, 1, 1, 0)),
+        "yesterday"
+    );
+    assert_eq!(
+        words::checked_when(at(2026, 2, 28, 8, 0), at(2026, 3, 1, 1, 0)),
+        "yesterday"
+    );
+}
+
+#[test]
+fn each_update_state_has_its_line() {
+    use nookery_ipc::UpdateState as S;
+    let checked = Some("today at 09:14".to_owned());
+    let line = |s: &S, c: &Option<String>| words::update_line(s, c.as_deref(), "1.0.0");
+    assert_eq!(
+        line(&S::Idle, &checked),
+        "Up to date. Checked today at 09:14."
+    );
+    assert_eq!(line(&S::Idle, &None), "Not checked yet.");
+    assert_eq!(line(&S::Checking, &checked), "Checking…");
+    assert_eq!(
+        line(
+            &S::Ready {
+                version: "1.1.0".into(),
+                notes: vec![]
+            },
+            &checked
+        ),
+        "Nookery 1.1.0 is ready. It installs the next time Nookery restarts."
+    );
+    assert_eq!(
+        line(&S::Failed { code: 12007 }, &checked),
+        "Couldn't check for updates (error 12007)."
+    );
+    assert_eq!(
+        line(&S::ApplyFailed { code: 5 }, &checked),
+        "The update couldn't be installed (error 5). Nookery 1.0.0 is still installed."
+    );
+    assert_eq!(
+        line(&S::NotInstalled, &checked),
+        "This copy of Nookery isn't the installed one, so it doesn't update itself."
+    );
+    assert_eq!(
+        words::UPDATES_OFF,
+        "This build of Nookery doesn't check for updates."
+    );
+}

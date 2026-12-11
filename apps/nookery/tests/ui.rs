@@ -13,6 +13,12 @@
 //!   writes a frame, `raw <text>` writes a frame whose body is `text` as it is, `read` starts
 //!   reading.
 //!
+//! Started with `--update-fetch` (the update check), the stub appends its arguments to
+//! `<base>.fetches` and answers as `<base>.fetch` says: `uptodate` (the default),
+//! `ready <version>` (it first copies itself to `<dir>\pending\Nookery-Setup-<version>.exe`,
+//! so that file is a stub too), `fail <code>`, or `slow` (up to date after 3 s). Started with
+//! `--apply-update`, it appends its arguments to `<base>.apply` and exits.
+//!
 //! The app's nook windows appear on the screen briefly; every test ends the app. A release
 //! build ignores the sandbox and `NOOKERY_UI_EXE`, so these tests run only in debug builds.
 
@@ -79,7 +85,50 @@ mod stub {
         });
     }
 
+    /// `--update-fetch --parent <pid> --dir <dir>`: answers as `<base>.fetch` says.
+    fn fetch(base: &Path, args: &[String]) -> ! {
+        append(&with_suffix(base, ".fetches"), &args.join(" "));
+        let what = fs::read_to_string(with_suffix(base, ".fetch")).unwrap_or_default();
+        let what = what.trim();
+        let dir = args
+            .iter()
+            .position(|a| a == "--dir")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from);
+        let line = if let Some(version) = what.strip_prefix("ready ") {
+            if let Some(dir) = dir {
+                let pending = dir.join("pending");
+                let _ = fs::create_dir_all(&pending);
+                let file = pending.join(format!("Nookery-Setup-{version}.exe"));
+                if !file.exists() {
+                    let _ = fs::copy(std::env::current_exe().unwrap(), &file);
+                }
+            }
+            format!(r#"{{"Ready":"{version}","Notes":["Faster nooks","Fixes"]}}"#)
+        } else if let Some(code) = what.strip_prefix("fail ") {
+            format!(r#"{{"Failed":{code}}}"#)
+        } else {
+            if what == "slow" {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            r#"{"UpToDate":true}"#.to_owned()
+        };
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+        std::process::exit(0);
+    }
+
     pub fn run(base: PathBuf) -> ! {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        match args.first().map(String::as_str) {
+            Some("--update-fetch") => fetch(&base, &args),
+            Some("--apply-update") => {
+                append(&with_suffix(&base, ".apply"), &args.join(" "));
+                std::process::exit(0);
+            }
+            _ => {}
+        }
         let pid = std::process::id();
         let got = with_suffix(&base, &format!("-{pid}.got"));
         let cmd = with_suffix(&base, &format!("-{pid}.cmd"));
@@ -90,7 +139,6 @@ mod stub {
             .lines()
             .find_map(|l| l.trim().strip_prefix("hello ")?.parse::<u32>().ok())
             .unwrap_or(PROTOCOL);
-        let args: Vec<String> = std::env::args().skip(1).collect();
         append(&got, &format!("args {}", args.join(" ")));
         append(&with_suffix(&base, ".pids"), &pid.to_string());
 
@@ -160,6 +208,10 @@ mod tests {
     const COMMAND_NEW_NOOK: usize = 0;
     const COMMAND_TIDY: usize = 3;
     const COMMAND_EXIT: usize = 7;
+    const TEST_TRAY_MENU: u32 = WM_APP + 50;
+    const TEST_DRAG: u32 = WM_APP + 51;
+    const TEST_BALLOON_CLICK: u32 = WM_APP + 52;
+    const TEST_DELETE_NOOK: u32 = WM_APP + 34;
 
     type Test = (&'static str, fn());
 
@@ -337,6 +389,38 @@ mod tests {
                 "titles_from_the_ui_lose_control_characters_and_stop_at_256",
                 titles_from_the_ui_lose_control_characters_and_stop_at_256,
             ),
+            (
+                "updates_are_off_without_a_feed_and_no_fetch_ever_starts",
+                updates_are_off_without_a_feed_and_no_fetch_ever_starts,
+            ),
+            (
+                "a_copy_that_isnt_installed_doesnt_check_for_updates",
+                a_copy_that_isnt_installed_doesnt_check_for_updates,
+            ),
+            (
+                "the_first_check_waits_then_ready_is_announced_once_across_restarts",
+                the_first_check_waits_then_ready_is_announced_once_across_restarts,
+            ),
+            (
+                "check_now_runs_one_fetch_at_once_and_a_failure_shows_its_code",
+                check_now_runs_one_fetch_at_once_and_a_failure_shows_its_code,
+            ),
+            (
+                "restart_to_update_waits_for_a_drag_then_starts_the_setup_and_closes",
+                restart_to_update_waits_for_a_drag_then_starts_the_setup_and_closes,
+            ),
+            (
+                "restart_to_update_waits_for_a_notice_in_a_nook",
+                restart_to_update_waits_for_a_notice_in_a_nook,
+            ),
+            (
+                "exit_with_an_update_waiting_installs_it_without_a_restart",
+                exit_with_an_update_waiting_installs_it_without_a_restart,
+            ),
+            (
+                "a_failed_install_shows_its_code_and_two_delete_the_waiting_file",
+                a_failed_install_shows_its_code_and_two_delete_the_waiting_file,
+            ),
         ];
         let filters: Vec<String> = std::env::args()
             .skip(1)
@@ -503,6 +587,8 @@ mod tests {
                 .env("NOOKERY_TEST_OPEN", "record")
                 .env_remove("NOOKERY_OLD_NOOKS_ROOT")
                 .env_remove("NOOKERY_TOPMOST")
+                .env_remove("NOOKERY_FEED_URL")
+                .env_remove("NOOKERY_TEST_UPDATE_DELAY_MS")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             c
@@ -523,6 +609,11 @@ mod tests {
         /// As `start`, but the copy installed into the sandbox (`install\programs`), which
         /// is then the installed copy. Installs it first if it isn't there.
         fn start_installed(&self) -> App {
+            self.start_installed_with(&[], &[])
+        }
+
+        /// As `start_installed`, with `args` and the environment `extra`.
+        fn start_installed_with(&self, args: &[&str], extra: &[(&str, &str)]) -> App {
             let places = nookery_win::install::places(true, Some(self.path())).unwrap();
             let exe = places.dir().join("nookery.exe");
             if !exe.exists() {
@@ -536,13 +627,17 @@ mod tests {
                 let version = env!("CARGO_PKG_VERSION").parse().unwrap();
                 nookery_win::install::install(&places, &payload, &version, &mut |_| {}).unwrap();
             }
-            let base = self.command(&[]);
+            let base = self.command(args);
             let mut c = Process::new(exe);
+            c.args(base.get_args());
             for (k, v) in base.get_envs() {
                 match v {
                     Some(v) => c.env(k, v),
                     None => c.env_remove(k),
                 };
+            }
+            for (k, v) in extra {
+                c.env(k, v);
             }
             c.stdout(Stdio::null()).stderr(Stdio::null());
             self.start_process(c)
@@ -2299,6 +2394,318 @@ mod tests {
         assert!(title.starts_with("Line one xxx"), "{title}");
         assert!(!title.chars().any(char::is_control));
         assert_eq!(layout.nooks[1].title, "folder");
+        sb.release_all(app);
+    }
+
+    // ---- updates (a local stand-in feed: the stub answers for the fetch process) -------------
+
+    /// Never contacted: the stub UI answers `--update-fetch` itself.
+    const FEED: &str = "http://127.0.0.1:9/nookery-feed.json";
+
+    fn with_updates(delay_ms: &str) -> [(&'static str, String); 2] {
+        [
+            ("NOOKERY_FEED_URL", FEED.to_owned()),
+            ("NOOKERY_TEST_UPDATE_DELAY_MS", delay_ms.to_owned()),
+        ]
+    }
+
+    fn env_of<'a>(pairs: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+        pairs.iter().map(|(k, v)| (*k, v.as_str())).collect()
+    }
+
+    fn fetches(sb: &Sandbox) -> usize {
+        fs::read_to_string(sb.stub().with_extension("fetches"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    fn applied(sb: &Sandbox) -> String {
+        fs::read_to_string(sb.stub().with_extension("apply")).unwrap_or_default()
+    }
+
+    fn fetch_answers(sb: &Sandbox, what: &str) {
+        fs::write(sb.stub().with_extension("fetch"), what).unwrap();
+    }
+
+    fn pending(sb: &Sandbox) -> PathBuf {
+        nookery_win::install::places(true, Some(sb.path()))
+            .unwrap()
+            .dir()
+            .join("pending")
+    }
+
+    /// The latest status the UI `pid` got.
+    fn last_status(sb: &Sandbox, pid: u32) -> Value {
+        received(sb, pid)
+            .into_iter()
+            .rev()
+            .find(|m| m["type"] == "Status")
+            .unwrap_or(Value::Null)
+    }
+
+    /// Waits until the UI's latest status says `ready` about the update.
+    fn update_when(sb: &Sandbox, pid: u32, ready: impl Fn(&Value) -> bool) -> Value {
+        let mut update = Value::Null;
+        assert!(
+            eventually(Duration::from_secs(10), || {
+                update = last_status(sb, pid)["Update"].clone();
+                ready(&update)
+            }),
+            "the update's state: {update}"
+        );
+        update
+    }
+
+    fn is_ready(update: &Value) -> bool {
+        update["State"]["Ready"]["Version"] == "9.9.9"
+    }
+
+    fn update_notices(sb: &Sandbox) -> usize {
+        fs::read_to_string(sb.data("test-notifications.txt"))
+            .unwrap_or_default()
+            .matches("Nookery 9.9.9 is ready to install.")
+            .count()
+    }
+
+    fn tray_menu(app: &App, sb: &Sandbox) -> Vec<String> {
+        app.ask(TEST_TRAY_MENU, 0);
+        fs::read_to_string(sb.data("test-tray-menu.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Whether process `pid` has `dll` loaded, by `tasklist /m`.
+    fn has_module(pid: u32, dll: &str) -> bool {
+        let out = Process::new("tasklist")
+            .args([
+                "/m",
+                dll,
+                "/fi",
+                &format!("PID eq {pid}"),
+                "/fo",
+                "csv",
+                "/nh",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+
+    fn updates_are_off_without_a_feed_and_no_fetch_ever_starts() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start_installed_with(&[], &[("NOOKERY_TEST_UPDATE_DELAY_MS", "1")]);
+        let pid = app.open_settings(&sb);
+        assert!(last_status(&sb, pid)["Update"].is_null(), "About says off");
+
+        send(&sb, pid, 1, Command::CheckForUpdatesNow);
+        assert_eq!(
+            outcome(&sb, pid, 1)["Refused"],
+            "this build doesn't check for updates"
+        );
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(fetches(&sb), 0);
+        assert!(!tray_menu(&app, &sb).contains(&"Restart to update".to_owned()));
+        sb.release_all(app);
+    }
+
+    fn a_copy_that_isnt_installed_doesnt_check_for_updates() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let env = with_updates("1");
+        let app = sb.start(&env_of(&env));
+        let pid = app.open_settings(&sb);
+        assert_eq!(last_status(&sb, pid)["Update"]["State"], "NotInstalled");
+        send(&sb, pid, 1, Command::CheckForUpdatesNow);
+        assert_eq!(
+            outcome(&sb, pid, 1)["Refused"],
+            "this copy of Nookery isn't the installed one"
+        );
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(fetches(&sb), 0);
+        sb.release_all(app);
+    }
+
+    fn the_first_check_waits_then_ready_is_announced_once_across_restarts() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        fetch_answers(&sb, "ready 9.9.9");
+        let env = with_updates("1000");
+        let started = Instant::now();
+        let app = sb.start_installed_with(&[], &env_of(&env));
+        let pid = app.open_settings(&sb);
+        std::thread::sleep(Duration::from_millis(500).saturating_sub(started.elapsed()));
+        assert_eq!(fetches(&sb), 0, "not before the delay");
+
+        let update = update_when(&sb, pid, is_ready);
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert_eq!(fetches(&sb), 1);
+        assert_eq!(update["State"]["Ready"]["Notes"][0], "Faster nooks");
+        assert!(update["CheckedAt"].as_u64().is_some());
+        assert!(pending(&sb).join("Nookery-Setup-9.9.9.exe").is_file());
+        assert!(eventually(Duration::from_secs(5), || update_notices(&sb) == 1));
+        let menu = tray_menu(&app, &sb);
+        assert_eq!(menu[menu.len() - 2..], ["Restart to update", "Exit"]);
+        // The check ran in its own process: WinHTTP never loads here.
+        assert!(
+            has_module(app.pid(), "user32.dll"),
+            "the check can see modules"
+        );
+        assert!(!has_module(app.pid(), "winhttp.dll"));
+
+        // A click on the notification opens About.
+        app.ask(TEST_BALLOON_CLICK, 0);
+        assert!(
+            eventually(Duration::from_secs(5), || received(&sb, pid).iter().any(
+                |m| m["type"] == "Open" && m["Window"]["Settings"]["Nook"] == "about"
+            )),
+            "{}",
+            got(&sb, pid)
+        );
+        drop(app);
+
+        // Restarted: the waiting file makes it Ready at once, and the next check finds the
+        // same version: no second notification.
+        let app = sb.start_installed_with(&[], &env_of(&env));
+        let pid = app.open_settings(&sb);
+        assert!(is_ready(&last_status(&sb, pid)["Update"]));
+        assert!(eventually(Duration::from_secs(10), || fetches(&sb) == 2));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(update_notices(&sb), 1);
+        assert!(applied(&sb).is_empty(), "never applied at start-up");
+        sb.release_all(app);
+    }
+
+    fn check_now_runs_one_fetch_at_once_and_a_failure_shows_its_code() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        fs::write(
+            sb.data("settings.json"),
+            r#"{"QuickHide": false, "HasWelcomed": true, "CheckForUpdates": false}"#,
+        )
+        .unwrap();
+        fetch_answers(&sb, "slow");
+        let env = with_updates("1");
+        let app = sb.start_installed_with(&[], &env_of(&env));
+        let pid = app.open_settings(&sb);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(fetches(&sb), 0, "automatic checks are off");
+        assert_eq!(last_status(&sb, pid)["Update"]["State"], "Idle");
+
+        send(&sb, pid, 1, Command::CheckForUpdatesNow);
+        send(&sb, pid, 2, Command::CheckForUpdatesNow);
+        assert_eq!(outcome(&sb, pid, 1), "Done");
+        assert_eq!(outcome(&sb, pid, 2), "Done");
+        update_when(&sb, pid, |u| u["State"] == "Checking");
+        update_when(&sb, pid, |u| {
+            u["State"] == "Idle" && u["CheckedAt"].is_u64()
+        });
+        assert_eq!(fetches(&sb), 1, "one fetch at a time");
+
+        fetch_answers(&sb, "fail 12007");
+        send(&sb, pid, 3, Command::CheckForUpdatesNow);
+        let update = update_when(&sb, pid, |u| u["State"]["Failed"].is_object());
+        assert_eq!(update["State"]["Failed"]["Code"], 12007);
+        sb.release_all(app);
+    }
+
+    /// Installed, with 9.9.9 ready (and announced).
+    fn ready_app(sb: &Sandbox) -> (App, u32) {
+        sb.nooks(&[], "group");
+        fetch_answers(sb, "ready 9.9.9");
+        let env = with_updates("1");
+        let app = sb.start_installed_with(&[], &env_of(&env));
+        let pid = app.open_settings(sb);
+        update_when(sb, pid, is_ready);
+        (app, pid)
+    }
+
+    fn restart_to_update_waits_for_a_drag_then_starts_the_setup_and_closes() {
+        let sb = Sandbox::new();
+        let (mut app, pid) = ready_app(&sb);
+
+        app.ask(TEST_DRAG, 1);
+        send(&sb, pid, 1, Command::RestartToUpdate);
+        assert_eq!(outcome(&sb, pid, 1), "Started");
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(applied(&sb).is_empty(), "not during a drag");
+        assert!(!app.exited_within(Duration::ZERO));
+
+        app.ask(TEST_DRAG, 0);
+        assert!(
+            app.exited_within(Duration::from_secs(5)),
+            "closed for the update"
+        );
+        assert!(eventually(Duration::from_secs(5), || !applied(&sb).is_empty()));
+        assert_eq!(
+            applied(&sb).trim(),
+            format!("--apply-update --relaunch --wait {}", app.pid())
+        );
+        assert!(sb.log().contains("Nookery stopped (restarting to update)."));
+        // It hid nothing (its nooks are empty), so there's nothing to put back.
+    }
+
+    fn restart_to_update_waits_for_a_notice_in_a_nook() {
+        let sb = Sandbox::new();
+        let (mut app, pid) = ready_app(&sb);
+
+        app.ask(TEST_DELETE_NOOK, 0); // "Delete this nook?" shows in the nook
+        send(&sb, pid, 1, Command::RestartToUpdate);
+        assert_eq!(outcome(&sb, pid, 1), "Started");
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(applied(&sb).is_empty(), "not while a notice is open");
+        assert!(!app.exited_within(Duration::ZERO));
+        sb.release_all(app);
+    }
+
+    fn exit_with_an_update_waiting_installs_it_without_a_restart() {
+        let sb = Sandbox::new();
+        let (mut app, pid) = ready_app(&sb);
+        send(&sb, pid, 1, Command::Exit);
+        assert!(app.exited_within(Duration::from_secs(5)));
+        assert!(eventually(Duration::from_secs(5), || !applied(&sb).is_empty()));
+        assert_eq!(
+            applied(&sb).trim(),
+            format!("--apply-update --wait {}", app.pid())
+        );
+    }
+
+    fn a_failed_install_shows_its_code_and_two_delete_the_waiting_file() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let env = with_updates("600000");
+        // The first start installs the copy; then a waiting 9.9.9.
+        let app = sb.start_installed_with(&[], &env_of(&env));
+        sb.release_all(app);
+        fs::create_dir_all(pending(&sb)).unwrap();
+        let waiting = pending(&sb).join("Nookery-Setup-9.9.9.exe");
+        fs::write(&waiting, "stub").unwrap();
+        // One at or below this version is deleted at the start.
+        let old = pending(&sb).join(format!("Nookery-Setup-{}.exe", env!("CARGO_PKG_VERSION")));
+        fs::write(&old, "old").unwrap();
+        sb.nooks(&[], "group");
+
+        let app = sb.start_installed_with(&["--update-failed", "5"], &env_of(&env));
+        let pid = app.open_settings(&sb);
+        let update = last_status(&sb, pid)["Update"].clone();
+        assert_eq!(update["State"]["ApplyFailed"]["Code"], 5, "{update}");
+        assert_eq!(last_status(&sb, pid)["Settings"]["UpdateFailures"], 1);
+        assert!(waiting.is_file(), "kept after one failure");
+        assert!(!old.exists());
+        assert!(!tray_menu(&app, &sb).contains(&"Restart to update".to_owned()));
+        drop(app);
+
+        let app = sb.start_installed_with(&["--update-failed", "6"], &env_of(&env));
+        let pid = app.open_settings(&sb);
+        assert_eq!(
+            last_status(&sb, pid)["Update"]["State"]["ApplyFailed"]["Code"],
+            6
+        );
+        assert!(!waiting.exists(), "deleted after two");
+        assert!(last_status(&sb, pid)["Settings"]["UpdateFailures"].is_null());
         sb.release_all(app);
     }
 }

@@ -390,3 +390,114 @@ fn the_notices_file_reads_back_as_every_package_and_its_text() {
     assert!(setup.contains("MIT licence") && setup.contains("THIRD-PARTY-NOTICES.txt"));
     assert!(setup.contains("slint 1.19.1 (LicenseRef-Slint-Royalty-free-2.0)"));
 }
+
+// ---- About's update rows -------------------------------------------------------------------
+
+/// 2026-12-11 15:00 UTC, with local time taken as UTC.
+const NOW: u64 = 1_797_001_200;
+
+fn utc(t: u64) -> nookery_ui::words::LocalTime {
+    let days = (t / 86_400) as i64;
+    let secs = t % 86_400;
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = (yoe + era * 400 + i64::from(month <= 2)) as i32;
+    nookery_ui::words::LocalTime {
+        year,
+        month,
+        day,
+        hour: (secs / 3600) as u32,
+        minute: (secs % 3600 / 60) as u32,
+    }
+}
+
+fn with_update(update: Option<nookery_ipc::UpdateStatus>) -> Status {
+    Status {
+        version: "1.0.0".into(),
+        update: update.map(Box::new),
+        ..Status::default()
+    }
+}
+
+#[test]
+fn the_clock_used_here_is_right() {
+    let t = utc(NOW);
+    assert_eq!(
+        (t.year, t.month, t.day, t.hour, t.minute),
+        (2026, 12, 11, 15, 0)
+    );
+}
+
+#[test]
+fn with_no_feed_about_says_updates_are_off_and_offers_nothing() {
+    let v = present::update_view(&with_update(None), NOW, utc);
+    assert_eq!(v.line, nookery_ui::words::UPDATES_OFF);
+    assert!(!v.controls);
+    assert!(!v.restart);
+    assert!(v.notes.is_empty());
+}
+
+#[test]
+fn every_update_state_shows_its_line_and_buttons() {
+    use nookery_ipc::{UpdateState as S, UpdateStatus};
+    let checked = Some(NOW - 5 * 3600 - 46 * 60); // 09:14 today
+    let view = |state: S, checked_at: Option<u64>| {
+        let mut s = with_update(Some(UpdateStatus { checked_at, state }));
+        s.settings.check_for_updates = false;
+        present::update_view(&s, NOW, utc)
+    };
+
+    let idle = view(S::Idle, checked);
+    assert_eq!(idle.line, "Up to date. Checked today at 09:14.");
+    assert!(idle.controls && idle.can_check && !idle.restart && !idle.auto);
+
+    let checking = view(S::Checking, checked);
+    assert_eq!(checking.line, "Checking…");
+    assert!(checking.controls && !checking.can_check);
+
+    let ready = view(
+        S::Ready {
+            version: "1.1.0".into(),
+            notes: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+        },
+        checked,
+    );
+    assert!(ready.line.starts_with("Nookery 1.1.0 is ready."));
+    assert!(ready.restart && ready.can_check);
+    assert_eq!(ready.notes, ["a", "b", "c"], "three lines at most");
+
+    let failed = view(S::Failed { code: 12007 }, checked);
+    assert_eq!(failed.line, "Couldn't check for updates (error 12007).");
+    assert!(failed.can_check && !failed.restart);
+
+    let apply = view(S::ApplyFailed { code: 5 }, checked);
+    assert!(apply.line.contains("Nookery 1.0.0 is still installed."));
+    assert!(!apply.restart);
+
+    let elsewhere = view(S::NotInstalled, None);
+    assert!(!elsewhere.controls, "no switch or Check now");
+    assert!(elsewhere.line.contains("isn't the installed one"));
+
+    let yesterday = view(S::Idle, Some(NOW - 20 * 3600));
+    assert_eq!(yesterday.line, "Up to date. Checked yesterday.");
+}
+
+#[test]
+fn local_time_reads_this_pcs_clock() {
+    // Whatever the zone, a local time is within 14 hours of UTC.
+    let local = present::local_time(NOW);
+    let utc = utc(NOW);
+    let mins = |t: nookery_ui::words::LocalTime| {
+        i64::from(t.day) * 1440 + i64::from(t.hour) * 60 + i64::from(t.minute)
+    };
+    assert_eq!((local.year, local.month), (2026, 12));
+    assert!((mins(local) - mins(utc)).abs() <= 14 * 60);
+    assert!(present::now() > NOW - 400 * 86_400);
+}

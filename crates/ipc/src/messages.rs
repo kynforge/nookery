@@ -175,6 +175,11 @@ pub enum Command {
     Welcomed,
     /// Settings' Start with Windows switch. Refused in guard mode.
     SetStartWithWindows(bool),
+    /// About's "Check now": checks the update feed at once. Refused while updates are off.
+    CheckForUpdatesNow,
+    /// "Restart now" (About) or "Restart to update" (the tray): the waiting update is installed
+    /// and Nookery starts again. Waits through drags, menus, notices and the folder picker.
+    RestartToUpdate,
     /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Refused.
     BringNooksOver,
     /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Refused.
@@ -207,6 +212,8 @@ impl Command {
             Command::OpenLogFolder => "OpenLogFolder",
             Command::Welcomed => "Welcomed",
             Command::SetStartWithWindows(_) => "SetStartWithWindows",
+            Command::CheckForUpdatesNow => "CheckForUpdatesNow",
+            Command::RestartToUpdate => "RestartToUpdate",
             Command::BringNooksOver => "BringNooksOver",
             Command::ShowLeftovers => "ShowLeftovers",
             Command::Unknown => "Unknown",
@@ -414,6 +421,95 @@ pub struct Status {
     pub start_with_windows: Option<bool>,
     /// `Some` only in guard mode (Clearpane Nooks 0.1.4 is installed).
     pub old_nooks: Option<OldNooks>,
+    /// Updates, for About. `None` when this build has no update feed (or in guard mode): About
+    /// says updates are off. Boxed: it is rarely there, and keeps [`ToUi`]'s variants close in
+    /// size.
+    pub update: Option<Box<UpdateStatus>>,
+}
+
+/// Where updates stand, for About.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct UpdateStatus {
+    /// When the feed was last read, in seconds since 1970 (UTC). None before the first check.
+    pub checked_at: Option<u64>,
+    pub state: UpdateState,
+}
+
+/// What the last update check came to.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all_fields = "PascalCase")]
+pub enum UpdateState {
+    /// Up to date (or not checked yet).
+    #[default]
+    Idle,
+    Checking,
+    /// A checked setup file is waiting in the install folder: it installs at the next
+    /// restart. `notes`: up to three lines from the feed.
+    Ready {
+        version: String,
+        notes: Vec<String>,
+    },
+    /// The check or the download failed, with this code.
+    Failed {
+        code: u32,
+    },
+    /// Installing the waiting update failed, with this code; the old version still runs.
+    ApplyFailed {
+        code: u32,
+    },
+    /// This copy isn't the installed one, so it doesn't update itself.
+    NotInstalled,
+    /// A state this build doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The update fetch process's one line of answer (`nookery-ui.exe --update-fetch`):
+/// `{"UpToDate":true}`, `{"Ready":"1.1.0","Notes":[…]}` or `{"Failed":12007}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchReply {
+    UpToDate,
+    Ready { version: String, notes: Vec<String> },
+    Failed(u32),
+}
+
+impl FetchReply {
+    /// The line, without its newline.
+    pub fn to_line(&self) -> String {
+        let value = match self {
+            FetchReply::UpToDate => serde_json::json!({ "UpToDate": true }),
+            FetchReply::Ready { version, notes } => {
+                serde_json::json!({ "Ready": version, "Notes": notes })
+            }
+            FetchReply::Failed(code) => serde_json::json!({ "Failed": code }),
+        };
+        value.to_string()
+    }
+
+    /// Reads a line; None for anything else.
+    pub fn parse(line: &str) -> Option<FetchReply> {
+        let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        if value["UpToDate"] == true {
+            return Some(FetchReply::UpToDate);
+        }
+        if let Some(version) = value["Ready"].as_str() {
+            let notes = value["Notes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|n| n.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Some(FetchReply::Ready {
+                version: version.to_owned(),
+                notes,
+            });
+        }
+        let code = value["Failed"].as_u64()?;
+        Some(FetchReply::Failed(u32::try_from(code).unwrap_or(u32::MAX)))
+    }
 }
 
 /// Clearpane Nooks 0.1.4, as Welcome's import offer sees it in guard mode.

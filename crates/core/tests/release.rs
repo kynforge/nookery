@@ -243,3 +243,29 @@ fn only_a_later_version_is_newer() {
     assert!(!is_newer(&feed, &v("1.1.0")));
     assert!(!is_newer(&feed, &v("1.2.0")));
 }
+
+#[test]
+fn a_feed_for_the_same_or_an_older_version_isnt_newer() {
+    let feed = good(); // 1.1.0
+    assert!(!is_newer(&feed, &v("1.1.0")));
+    assert!(!is_newer(&feed, &v("1.1.1")));
+    assert!(!is_newer(&feed, &v("2.0.0-rc.1")));
+}
+
+/// A pre-release never offers itself to a release build; a pre-release build takes either.
+#[test]
+fn a_pre_release_feed_never_updates_a_release_build() {
+    let mut feed = good();
+    feed.version = v("1.1.0-rc.1");
+    assert!(!is_newer(&feed, &v("1.0.0")));
+    assert!(is_newer(&feed, &v("1.0.0-rc.1")));
+    assert!(is_newer(&feed, &v("1.1.0-beta.2")));
+}
+
+#[test]
+fn the_built_in_feed_is_empty_unless_packed_with_one() {
+    // No host is baked in: where releases live isn't decided. Packing sets NOOKERY_FEED_URL.
+    if option_env!("NOOKERY_FEED_URL").is_none() {
+        assert_eq!(nookery_core::release::FEED_URL, "");
+    }
+}

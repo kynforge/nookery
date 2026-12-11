@@ -4,7 +4,7 @@
 
 use nookery_core::model::NookKind;
 use nookery_core::tidy;
-use nookery_ipc::{NookSummary, Status};
+use nookery_ipc::{NookSummary, Status, UpdateState};
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
@@ -67,6 +67,87 @@ pub fn apply_look_title(look: &str, nooks: usize) -> String {
 /// The About page's line.
 pub fn about(version: &str) -> String {
     format!("Version {version}. Free. Everything stays on this PC.")
+}
+
+// ---- updates (About) ------------------------------------------------------------------------
+
+/// A moment in local time, as the windows show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTime {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+impl LocalTime {
+    /// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
+    fn days(self) -> i64 {
+        let y = i64::from(self.year) - i64::from(self.month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let m = i64::from(self.month);
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(self.day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// When the last check was, beside `now`: "today at 09:14", "yesterday" or "on 3 December
+/// 2026".
+pub fn checked_when(checked: LocalTime, now: LocalTime) -> String {
+    match now.days() - checked.days() {
+        0 => format!("today at {:02}:{:02}", checked.hour, checked.minute),
+        1 => "yesterday".to_owned(),
+        _ => format!(
+            "on {} {} {}",
+            checked.day,
+            MONTHS[(checked.month.clamp(1, 12) - 1) as usize],
+            checked.year
+        ),
+    }
+}
+
+/// About's line when this build has no update feed.
+pub const UPDATES_OFF: &str = "This build of Nookery doesn't check for updates.";
+
+/// About's update line. `checked`: [`checked_when`]'s words, or None before the first check;
+/// `running`: this version.
+pub fn update_line(state: &UpdateState, checked: Option<&str>, running: &str) -> String {
+    match state {
+        UpdateState::Idle => match checked {
+            Some(when) => format!("Up to date. Checked {when}."),
+            None => "Not checked yet.".to_owned(),
+        },
+        UpdateState::Checking => "Checking…".to_owned(),
+        UpdateState::Ready { version, .. } => {
+            format!("Nookery {version} is ready. It installs the next time Nookery restarts.")
+        }
+        UpdateState::Failed { code } => format!("Couldn't check for updates (error {code})."),
+        UpdateState::ApplyFailed { code } => format!(
+            "The update couldn't be installed (error {code}). Nookery {running} is still installed."
+        ),
+        UpdateState::NotInstalled => {
+            "This copy of Nookery isn't the installed one, so it doesn't update itself.".to_owned()
+        }
+        UpdateState::Unknown => String::new(),
+    }
 }
 
 // ---- Tidy my desktop and Welcome (0.1.4's `TidyWindow`) ------------------------------------

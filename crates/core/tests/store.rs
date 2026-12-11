@@ -550,3 +550,32 @@ fn settings_without_a_default_look_read_as_fluent_and_a_default_writes_none() {
     let s = json_file::load(&path_for("settings.json"), Settings::default, &|_| {}).unwrap();
     assert_eq!(s, Settings::default());
 }
+
+#[test]
+fn update_bookkeeping_is_read_leniently_and_left_out_while_default() {
+    let (_dir, path_for) = sandbox();
+    let path = path_for("settings.json");
+    json_file::save(&path, &Settings::default()).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("AnnouncedUpdate"), "{text}");
+    assert!(!text.contains("UpdateFailures"), "{text}");
+
+    let s = Settings {
+        announced_update: Some("1.1.0".into()),
+        update_failures: 2,
+        ..Settings::default()
+    };
+    json_file::save(&path, &s).unwrap();
+    let back = json_file::load(&path, Settings::default, &|_| {}).unwrap();
+    assert_eq!(back, s);
+
+    std::fs::write(
+        &path,
+        r#"{"AnnouncedUpdate": 7, "UpdateFailures": "lots", "QuickHide": false}"#,
+    )
+    .unwrap();
+    let odd = json_file::load(&path, Settings::default, &|_| panic!("set aside")).unwrap();
+    assert_eq!(odd.announced_update, None);
+    assert_eq!(odd.update_failures, 0);
+    assert!(!odd.quick_hide);
+}

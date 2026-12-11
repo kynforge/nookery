@@ -162,6 +162,14 @@ pub fn setup_action(this: &Version, installed: Option<&Version>) -> SetupAction 
     }
 }
 
+/// The update feed's address, set when Nookery is packed (`NOOKERY_FEED_URL` at build time).
+/// Empty means this build's updates are off. Where releases live isn't decided, so no host is
+/// written here.
+pub const FEED_URL: &str = match option_env!("NOOKERY_FEED_URL") {
+    Some(url) => url,
+    None => "",
+};
+
 /// The largest setup file a feed may offer.
 pub const MAX_SETUP_SIZE: u64 = 64 * 1024 * 1024;
 /// At most this many lines of notes are kept...
@@ -280,5 +288,6 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 
 /// Whether the feed offers a later version than the running one.
 pub fn is_newer(feed: &Feed, running: &Version) -> bool {
-    feed.version > *running
+    // A pre-release never offers itself to a release build.
+    feed.version > *running && (feed.version.is_release() || !running.is_release())
 }

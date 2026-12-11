@@ -308,12 +308,15 @@ pub enum TrayCommand {
     Settings,
     /// Settings' About page (Slint's licence asks for an About screen reached from here).
     About,
+    /// Shown only while an update waits: installs it and starts Nookery again.
+    RestartToUpdate,
     Exit,
 }
 
 /// `TrayIcon`'s menu. Settings is drawn bold: a left-click on the icon opens it.
-pub fn tray_menu(nooks_hidden: bool) -> Vec<Entry<TrayCommand>> {
-    vec![
+/// `update_ready`: an update waits, so "Restart to update" shows above Exit.
+pub fn tray_menu(nooks_hidden: bool, update_ready: bool) -> Vec<Entry<TrayCommand>> {
+    let mut menu = vec![
         item("New nook", TrayCommand::NewNook, false),
         item("New folder view…", TrayCommand::NewFolderView, false),
         item("Tidy my desktop…", TrayCommand::Tidy, false),
@@ -335,8 +338,16 @@ pub fn tray_menu(nooks_hidden: bool) -> Vec<Entry<TrayCommand>> {
         },
         item("About Nookery", TrayCommand::About, false),
         Entry::Separator,
-        item("Exit", TrayCommand::Exit, false),
-    ]
+    ];
+    if update_ready {
+        menu.push(item(
+            "Restart to update",
+            TrayCommand::RestartToUpdate,
+            false,
+        ));
+    }
+    menu.push(item("Exit", TrayCommand::Exit, false));
+    menu
 }
 
 /// One nook collects each category: choosing it here takes it from any other nook
@@ -697,7 +708,7 @@ mod tests {
     #[test]
     fn the_tray_menu_names_hide_or_show() {
         assert_eq!(
-            labels(&tray_menu(false)),
+            labels(&tray_menu(false, false)),
             [
                 "New nook",
                 "New folder view…",
@@ -710,8 +721,15 @@ mod tests {
                 "Exit"
             ]
         );
-        assert_eq!(bold(&tray_menu(false)), ["Settings"]);
-        assert_eq!(labels(&tray_menu(true))[4], "Show nooks");
+        assert_eq!(bold(&tray_menu(false, false)), ["Settings"]);
+        assert_eq!(labels(&tray_menu(true, false))[4], "Show nooks");
+    }
+
+    #[test]
+    fn restart_to_update_shows_above_exit_only_while_an_update_waits() {
+        let menu = labels(&tray_menu(false, true));
+        assert_eq!(menu[menu.len() - 2..], ["Restart to update", "Exit"]);
+        assert!(!labels(&tray_menu(false, false)).contains(&"Restart to update".to_owned()));
     }
 
     #[test]

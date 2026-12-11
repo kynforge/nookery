@@ -12,6 +12,7 @@ mod places;
 mod release_all;
 mod tray;
 mod ui_host;
+mod updates;
 
 use std::process::ExitCode;
 
@@ -53,15 +54,20 @@ fn main() -> ExitCode {
 
     let code = match args.first().map(String::as_str) {
         Some("--release-all") => release_all::run(),
-        _ => normal_start(args.iter().any(|a| a.eq_ignore_ascii_case("--background"))),
+        _ => normal_start(
+            args.iter().any(|a| a.eq_ignore_ascii_case("--background")),
+            update_failed(&args),
+        ),
     };
     exit_code(code)
 }
 
 /// The normal start: one copy at a time, and only guard mode while Nooks 0.1.4 is installed.
 /// Then the app runs until it's closed. `background`: `--background` was passed (Start with
-/// Windows), so Welcome waits for a start someone asked for.
-fn normal_start(background: bool) -> i32 {
+/// Windows), so Welcome waits for a start someone asked for. `update_failed`: the setup file
+/// that tried to install an update put this version back and started it with
+/// `--update-failed <code>`.
+fn normal_start(background: bool, update_failed: Option<u32>) -> i32 {
     // A development build never runs on the real desktop: it needs a sandbox. Checked before
     // anything else, so it doesn't even write a log line in the real data folder.
     if places::dev_rules() && !places::is_sandbox() {
@@ -110,7 +116,7 @@ fn normal_start(background: bool) -> i32 {
             e.raw_os_error().map(|c| c as u32),
         );
     }
-    let code = app::run(instance, signals, background);
+    let code = app::run(instance, signals, background, update_failed);
     drop(ole);
     code
 }
@@ -127,6 +133,12 @@ fn set_app_id() {
     if hr < 0 {
         log::report("Couldn't set Nookery's app ID.", Some(hr as u32));
     }
+}
+
+/// `--update-failed <code>`'s code.
+fn update_failed(args: &[String]) -> Option<u32> {
+    let at = args.iter().position(|a| a == "--update-failed")?;
+    args.get(at + 1)?.parse().ok()
 }
 
 fn exit_code(code: i32) -> ExitCode {
