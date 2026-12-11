@@ -1,0 +1,1475 @@
+//! One nook on the desktop: a plain Win32 layered popup (ported from the spike's measured
+//! `window.rs`) in 0.1.4's order: glass, then the desktop layer. It draws its [`NookView`]
+//! with the [`Renderer`] into a DIB and puts it on screen with `UpdateLayeredWindow`, and it
+//! handles its own input: moving and resizing with snapping, roll-up and peek, selection,
+//! opening, the wheel, the keyboard and tooltips. Everything it can't decide alone goes to the
+//! app through [`NookHost`].
+//!
+//! Coordinates: the layout's rectangles are layout units (physical pixels over the **system**
+//! DPI scale, see [`displays`](crate::displays)); the window draws at its own monitor's DPI,
+//! and the view's DIPs are client pixels over that monitor's scale.
+//!
+//! Messages reach [`State::handle`] through `wndproc`, which borrows the window's state only
+//! for the handling itself. What the app must do (commit a move, toggle the roll, open items,
+//! the nook's menu) comes back as effects that run after the borrow ends, so the app may call
+//! back into the window from them. `WM_MOVING`/`WM_SIZING` ask the host for the other nooks
+//! with the state free too. A message sent while the state is busy (`UpdateLayeredWindow` sends
+//! some) only gets the default handling, plus keep-at-bottom.
+//!
+//! `WS_EX_NOACTIVATE` is not used: the keyboard (and, later, rename) needs focus, and 0.1.4's
+//! window could activate too. Keep-at-bottom stops activation from lifting it over apps.
+//!
+//! Animations play from [`run_message_loop`], paced by the compositor clock (see `frames`);
+//! no timer runs while nothing animates. The peek timer is armed only while
+//! [`Peek::deadline`] is set, the tooltip timer only while the pointer rests on an item.
+
+mod frames;
+mod tip;
+
+pub use frames::{FrameClock, frame_clock, run_message_loop, wait_for_frame};
+
+use crate::desktop_layer::{self, GLASS_TINT};
+use crate::displays::{from_px, monitor_dpi, system_scale, to_px};
+use crate::render::{IconPixels, Icons, Renderer, Surface};
+use nookery_core::model::{Nook, Rect};
+use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
+use nookery_core::snapping::{self, Edges};
+use nookery_core::view::Action;
+use nookery_core::view::{
+    Hit, Key, NookView, Peek, TITLE_HEIGHT, ViewItem, roll_done, roll_height,
+};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::Once;
+use std::time::Instant;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
+    VK_LBUTTON, VK_SHIFT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GetAncestor, GetCursorPos,
+    GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTNOWHERE,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassExW, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WINDOWPOS, WM_CONTEXTMENU,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP,
+    WM_RBUTTONUP, WM_SETFOCUS, WM_SIZING, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
+    WindowFromPoint,
+};
+use windows_sys::core::w;
+
+/// The app's side of a nook window. Called on the UI thread. `commit`, `toggle_rolled_up`,
+/// `open`, `hide_shared_now` and `nook_menu` run with the window free, so they may call back
+/// into it; `others`, `work_area` and `icon` run while it is busy and must not.
+pub trait NookHost {
+    /// The other visible nooks, in layout units.
+    fn others(&self, id: &str) -> Vec<Rect>;
+    /// The work area of the monitor `r` (layout units) is on.
+    fn work_area(&self, r: Rect) -> Rect;
+    /// A move or resize finished: the nook's open rectangle, in layout units.
+    fn commit(&mut self, id: &str, r: Rect);
+    fn toggle_rolled_up(&mut self, id: &str);
+    fn open(&mut self, paths: &[String]);
+    fn hide_shared_now(&mut self);
+    /// A right-click on the title, the banner or empty space, at a screen point.
+    fn nook_menu(&mut self, id: &str, at_px: POINT);
+    /// An icon from the cache, requesting it if missing (call [`NookWindow::redraw`] when it
+    /// arrives).
+    fn icon(&self, path: &str, px: u32) -> Option<Arc<IconPixels>>;
+    /// Something went wrong that the window got over (a failed draw, say), for the log.
+    fn report(&self, _message: &str) {}
+}
+
+/// The peek timer's id, for `WM_TIMER`.
+pub const PEEK_TIMER: usize = 1;
+/// The tooltip timer's id.
+pub const TIP_TIMER: usize = 2;
+/// Runs effects that waited for the host to be free.
+const WM_NOOK_FLUSH: u32 = WM_USER + 1;
+/// Redraws after a draw that couldn't ask the host for icons.
+const WM_NOOK_REDRAW: u32 = WM_USER + 2;
+
+const CLASS: windows_sys::core::PCWSTR = w!("Nookery.Nook");
+/// WPF's `ScrollViewer` scrolls a line of 16 DIPs, `WheelScrollLines` lines a notch.
+const LINE_DIPS: f64 = 16.0;
+
+thread_local! {
+    static WINDOWS: RefCell<HashMap<isize, Weak<RefCell<State>>>> = RefCell::new(HashMap::new());
+    static ANIMATING: RefCell<Vec<Weak<RefCell<State>>>> = const { RefCell::new(Vec::new()) };
+    static RENDERER: OnceCell<Rc<Renderer>> = const { OnceCell::new() };
+}
+
+/// Development only: `NOOKERY_TOPMOST=1` floats nooks above windows (0.1.4's `NOOKS_TOPMOST`).
+fn floating() -> bool {
+    cfg!(debug_assertions) && std::env::var("NOOKERY_TOPMOST").is_ok_and(|v| v == "1")
+}
+
+fn renderer() -> io::Result<Rc<Renderer>> {
+    RENDERER.with(|cell| {
+        if let Some(r) = cell.get() {
+            return Ok(r.clone());
+        }
+        let r = Rc::new(Renderer::new()?);
+        let _ = cell.set(r.clone());
+        Ok(r)
+    })
+}
+
+fn register_class() -> io::Result<()> {
+    static REGISTER: Once = Once::new();
+    let mut result = Ok(());
+    REGISTER.call_once(|| unsafe {
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: GetModuleHandleW(std::ptr::null()),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        if RegisterClassExW(&class) == 0 {
+            result = Err(io::Error::last_os_error());
+        }
+    });
+    result
+}
+
+/// True while any window on this thread animates.
+pub fn animating() -> bool {
+    ANIMATING.with(|a| {
+        let mut a = a.borrow_mut();
+        a.retain(|w| w.strong_count() > 0);
+        !a.is_empty()
+    })
+}
+
+/// Plays one frame of every animation on this thread. [`run_message_loop`] calls this after
+/// each [`wait_for_frame`]; an app with its own loop does the same while [`animating`].
+pub fn tick_animations() {
+    let now = Instant::now();
+    let list: Vec<Rc<RefCell<State>>> =
+        ANIMATING.with(|a| a.borrow().iter().filter_map(Weak::upgrade).collect());
+    for state in &list {
+        if let Ok(mut s) = state.try_borrow_mut() {
+            s.frame(now);
+        }
+    }
+    ANIMATING.with(|a| {
+        a.borrow_mut().retain(|w| {
+            w.upgrade()
+                .is_some_and(|s| s.try_borrow().map_or(true, |s| s.anim.is_some()))
+        })
+    });
+}
+
+/// What the window looks like inside, for tests.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Probe {
+    pub dpi: u32,
+    /// The surface's (width, height, dpi), if there is one.
+    pub surface: Option<(u32, u32, u32)>,
+    /// The window's rectangle in physical pixels.
+    pub window: RECT,
+    /// The current height in the view's DIPs.
+    pub height: f64,
+    pub animating: bool,
+    pub peeking: bool,
+    pub peek_timer: bool,
+    pub tip_timer: bool,
+    pub scroll: f64,
+    pub selected: Vec<usize>,
+    pub draws: u64,
+}
+
+/// One nook window. Dropping it destroys the window.
+pub struct NookWindow {
+    state: Rc<RefCell<State>>,
+    hwnd: HWND,
+}
+
+impl NookWindow {
+    /// A hidden window on the desktop layer, drawn and ready to [`show`](Self::show).
+    pub fn create(
+        nook: &Nook,
+        items: Vec<ViewItem>,
+        rect: Rect,
+        dark: bool,
+        host: Rc<RefCell<dyn NookHost>>,
+    ) -> io::Result<Self> {
+        Self::make(nook, items, rect, dark, host, true)
+    }
+
+    /// As [`create`](Self::create), but never put on the desktop layer (not owned by
+    /// Progman), for tests and tools.
+    pub fn create_unattached(
+        nook: &Nook,
+        items: Vec<ViewItem>,
+        rect: Rect,
+        dark: bool,
+        host: Rc<RefCell<dyn NookHost>>,
+    ) -> io::Result<Self> {
+        Self::make(nook, items, rect, dark, host, false)
+    }
+
+    fn make(
+        nook: &Nook,
+        items: Vec<ViewItem>,
+        rect: Rect,
+        dark: bool,
+        host: Rc<RefCell<dyn NookHost>>,
+        attach: bool,
+    ) -> io::Result<Self> {
+        register_class()?;
+        let renderer = renderer()?;
+        let floating = floating();
+        // The window is Per-Monitor v2 whatever the thread runs (tests have no manifest), so
+        // it gets physical pixels and WM_DPICHANGED.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let scale = system_scale();
+        let open = sanitize(rect);
+        let px = to_px(open, scale);
+        let dpi = monitor_dpi(px);
+        let title: Vec<u16> = nook
+            .title
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                CLASS,
+                title.as_ptr(),
+                WS_POPUP,
+                px.left,
+                px.top,
+                (px.right - px.left).max(1),
+                (px.bottom - px.top).max(1),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null(),
+            )
+        };
+        let error = io::Error::last_os_error();
+        if !previous.is_null() {
+            unsafe { SetThreadDpiAwarenessContext(previous) };
+        }
+        if hwnd.is_null() {
+            return Err(error);
+        }
+
+        // 0.1.4's order: glass, then the desktop layer.
+        desktop_layer::apply_glass(hwnd, dark, GLASS_TINT, true);
+        if floating {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+        } else if attach {
+            desktop_layer::attach(hwnd);
+        }
+
+        let s = f64::from(dpi) / 96.0;
+        let open_height = f64::from(px.bottom - px.top) / s;
+        let peek = Peek::new(nook.rolled_up);
+        let height = peek.height(open_height);
+        let view = NookView::new(nook, items, dark, f64::from(px.right - px.left) / s, height);
+        let state = Rc::new(RefCell::new(State {
+            hwnd,
+            id: nook.id.clone(),
+            host: Rc::downgrade(&host),
+            me: Weak::new(),
+            renderer,
+            surface: None,
+            icons: Icons::new(),
+            view,
+            peek,
+            rolled: nook.rolled_up,
+            scale,
+            dpi,
+            open,
+            height,
+            anim: None,
+            attached: attach,
+            floating,
+            visible: false,
+            over: false,
+            tracking: (false, false),
+            in_size_move: false,
+            drag_from: open,
+            pointer_from: (0.0, 0.0),
+            pressed: None,
+            focused: false,
+            keyboard: false,
+            peek_timer: false,
+            tip_timer: false,
+            tip_target: None,
+            tip: tip::Tip::default(),
+            pending: VecDeque::new(),
+            flush_posted: false,
+            redraw_posted: false,
+            pointer_for_tests: None,
+            draws: 0,
+        }));
+        state.borrow_mut().me = Rc::downgrade(&state);
+        WINDOWS.with(|w| w.borrow_mut().insert(hwnd as isize, Rc::downgrade(&state)));
+        state.borrow_mut().paint();
+        Ok(NookWindow { state, hwnd })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// A fresh nook and item list. Selection follows items by path. If the nook rolled up or
+    /// down, call [`animate_roll`](Self::animate_roll) (or [`place`](Self::place)) next.
+    pub fn update(&mut self, nook: &Nook, items: Vec<ViewItem>) {
+        self.with(|s| {
+            s.view.update(nook, items);
+            s.id = nook.id.clone();
+            if nook.rolled_up != s.rolled {
+                s.rolled = nook.rolled_up;
+                s.peek.rolled(nook.rolled_up);
+                s.arm_peek();
+            }
+            s.paint();
+        });
+    }
+
+    /// Puts the window where the layout says (its open rectangle, in layout units), rolled
+    /// up or not, at once. A rectangle smaller than a nook's minimum (or not finite) is held at
+    /// the minimum, so the window never disappears.
+    pub fn place(&mut self, rect: Rect) {
+        self.with(|s| {
+            s.stop_animation();
+            s.open = sanitize(rect);
+            s.dpi = monitor_dpi(to_px(s.open, s.scale));
+            s.height = s.peek.height(s.open_height_dips());
+            s.paint();
+        });
+    }
+
+    /// Rolls up or down with the 170 ms animation, after the layout changed (and
+    /// [`update`](Self::update) brought the new state). Any peek is over.
+    pub fn animate_roll(&mut self) {
+        self.with(|s| {
+            s.rolled = s.view.nook().rolled_up;
+            s.peek.rolled(s.rolled);
+            s.arm_peek();
+            let to = s.peek.height(s.open_height_dips());
+            s.animate_to(to);
+        });
+    }
+
+    /// Explorer restarted: belong to its new desktop.
+    pub fn reattach(&mut self) {
+        self.with(|s| {
+            if s.attached && !s.floating {
+                desktop_layer::attach(s.hwnd);
+            }
+        });
+    }
+
+    pub fn set_dark(&mut self, dark: bool) {
+        self.with(|s| {
+            s.view.set_dark(dark);
+            desktop_layer::apply_glass(s.hwnd, dark, GLASS_TINT, !s.in_size_move);
+            s.paint();
+        });
+    }
+
+    pub fn show(&mut self, visible: bool) {
+        self.with(|s| {
+            s.visible = visible;
+            if visible {
+                if s.draws == 0 {
+                    s.paint();
+                }
+                unsafe { ShowWindow(s.hwnd, SW_SHOWNOACTIVATE) };
+                if s.attached && !s.floating {
+                    desktop_layer::send_to_bottom(s.hwnd);
+                }
+            } else {
+                s.tip.hide(s.hwnd);
+                unsafe { ShowWindow(s.hwnd, SW_HIDE) };
+            }
+        });
+    }
+
+    /// Draws again (an icon arrived, say).
+    pub fn redraw(&mut self) {
+        self.with(State::paint);
+    }
+
+    /// `path`'s icon changed: forget the bitmaps made from the old one and draw again.
+    pub fn icon_changed(&mut self, path: &str) {
+        self.with(|s| {
+            s.icons.forget(path);
+            s.paint();
+        });
+    }
+
+    #[doc(hidden)]
+    pub fn probe(&self) -> Probe {
+        let s = self.state.borrow();
+        Probe {
+            dpi: s.dpi,
+            surface: s.surface.as_ref().map(|x| (x.width(), x.height(), x.dpi())),
+            window: window_rect(s.hwnd),
+            height: s.height,
+            animating: s.anim.is_some(),
+            peeking: s.peek.peeking(),
+            peek_timer: s.peek_timer,
+            tip_timer: s.tip_timer,
+            scroll: s.view.scroll(),
+            selected: (0..s.view.items().len())
+                .filter(|&i| s.view.is_selected(i))
+                .collect(),
+            draws: s.draws,
+        }
+    }
+
+    /// Makes the window see the pointer at `p` (screen pixels) instead of where it is.
+    #[doc(hidden)]
+    pub fn set_pointer_for_tests(&self, p: Option<POINT>) {
+        self.state.borrow_mut().pointer_for_tests = p;
+    }
+
+    /// Runs `f` on the state, unless a handler further up the stack has it (the host called
+    /// back from `others`, `work_area` or `icon`, which it mustn't): then it's skipped.
+    fn with(&mut self, f: impl FnOnce(&mut State)) {
+        let Ok(mut s) = self.state.try_borrow_mut() else {
+            debug_assert!(false, "a nook window was called back while busy");
+            return;
+        };
+        // Physical pixels, whatever the calling thread runs (the window runs Per-Monitor v2).
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        f(&mut s);
+        if !previous.is_null() {
+            unsafe { SetThreadDpiAwarenessContext(previous) };
+        }
+    }
+}
+
+impl Drop for NookWindow {
+    fn drop(&mut self) {
+        WINDOWS.with(|w| w.borrow_mut().remove(&(self.hwnd as isize)));
+        let me = Rc::downgrade(&self.state);
+        ANIMATING.with(|a| a.borrow_mut().retain(|w| !w.ptr_eq(&me)));
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+// ---- the window's state ------------------------------------------------------------------------
+
+struct Anim {
+    from: f64,
+    to: f64,
+    start: Instant,
+}
+
+/// What the app is asked to do, after the state's borrow ends.
+enum Effect {
+    Commit(Rect),
+    Toggle,
+    Open(Vec<String>),
+    HideShared,
+    Menu(POINT),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TipTarget {
+    Item(usize),
+    Chevron,
+}
+
+#[derive(Default)]
+struct Handled {
+    result: Option<LRESULT>,
+    effects: Vec<Effect>,
+}
+
+impl Handled {
+    fn with(result: LRESULT) -> Option<Handled> {
+        Some(Handled {
+            result: Some(result),
+            effects: Vec::new(),
+        })
+    }
+
+    fn effect(result: LRESULT, e: Effect) -> Option<Handled> {
+        Some(Handled {
+            result: Some(result),
+            effects: vec![e],
+        })
+    }
+}
+
+struct State {
+    hwnd: HWND,
+    id: String,
+    host: Weak<RefCell<dyn NookHost>>,
+    me: Weak<RefCell<State>>,
+    renderer: Rc<Renderer>,
+    surface: Option<Surface>,
+    icons: Icons,
+    view: NookView,
+    peek: Peek,
+    /// The nook's rolled-up state as last seen, to tell when it changes.
+    rolled: bool,
+    /// Physical pixels per layout unit.
+    scale: f64,
+    /// The window's own DPI.
+    dpi: u32,
+    /// The open rectangle, in layout units.
+    open: Rect,
+    /// The current height, in view DIPs.
+    height: f64,
+    anim: Option<Anim>,
+    attached: bool,
+    floating: bool,
+    visible: bool,
+    /// The pointer is over the window.
+    over: bool,
+    /// `TrackMouseEvent` armed for (client, non-client) leaves.
+    tracking: (bool, bool),
+    in_size_move: bool,
+    /// Where the current move or resize started (layout units), and the pointer then.
+    drag_from: Rect,
+    pointer_from: (f64, f64),
+    /// What the left button went down on.
+    pressed: Option<Hit>,
+    focused: bool,
+    /// The keyboard was used since the last click: show the focus ring.
+    keyboard: bool,
+    peek_timer: bool,
+    tip_timer: bool,
+    tip_target: Option<TipTarget>,
+    tip: tip::Tip,
+    /// Effects waiting for the host to be free.
+    pending: VecDeque<Effect>,
+    flush_posted: bool,
+    redraw_posted: bool,
+    pointer_for_tests: Option<POINT>,
+    draws: u64,
+}
+
+impl State {
+    fn s(&self) -> f64 {
+        f64::from(self.dpi) / 96.0
+    }
+
+    fn open_px(&self) -> RECT {
+        to_px(self.open, self.scale)
+    }
+
+    fn open_height_dips(&self) -> f64 {
+        let r = self.open_px();
+        f64::from((r.bottom - r.top).max(1)) / self.s()
+    }
+
+    /// Open and still: the window's height is the open height.
+    fn shows_open(&self) -> bool {
+        self.anim.is_none() && self.peek.height(f64::INFINITY) == f64::INFINITY
+    }
+
+    fn report(&self, message: &str) {
+        if let Some(host) = self.host.upgrade()
+            && let Ok(h) = host.try_borrow()
+        {
+            h.report(message);
+        }
+    }
+
+    fn cursor(&self) -> POINT {
+        if let Some(p) = self.pointer_for_tests {
+            return p;
+        }
+        let mut p = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut p) };
+        p
+    }
+
+    /// The pointer is over this window (not over another window covering it, nor a
+    /// see-through corner).
+    fn pointer_over(&self) -> bool {
+        let p = self.cursor();
+        if self.pointer_for_tests.is_some() {
+            let r = window_rect(self.hwnd);
+            return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+        }
+        unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) == self.hwnd }
+    }
+
+    /// A screen point in the view's DIPs.
+    fn screen_to_dips(&self, x: i32, y: i32) -> (f64, f64) {
+        let r = window_rect(self.hwnd);
+        self.client_to_dips(x - r.left, y - r.top)
+    }
+
+    fn client_to_dips(&self, x: i32, y: i32) -> (f64, f64) {
+        (f64::from(x) / self.s(), f64::from(y) / self.s())
+    }
+
+    fn client_to_screen(&self, x: i32, y: i32) -> POINT {
+        let r = window_rect(self.hwnd);
+        POINT {
+            x: r.left + x,
+            y: r.top + y,
+        }
+    }
+
+    // ---- drawing -------------------------------------------------------------------------------
+
+    /// Draws the view at the current height and puts it on screen. Never panics: a failed
+    /// draw makes the surface again and tries once more; a failed push is reported.
+    fn paint(&mut self) {
+        let s = self.s();
+        let r = self.open_px();
+        let width = (r.right - r.left).max(1);
+        let open_height = (r.bottom - r.top).max(1);
+        let height = ((self.height * s).round() as i32).clamp(1, open_height);
+        self.view.set_size(f64::from(width) / s, self.height);
+        if let Err(e) = self.renderer.measure_banner(&mut self.view) {
+            self.report(&format!("measuring a nook's banner failed: {e}"));
+        }
+
+        let host = self.host.upgrade();
+        let guard = host.as_ref().and_then(|h| h.try_borrow().ok());
+        if host.is_some() && guard.is_none() && !self.redraw_posted {
+            // The host is busy (it called in here): draw the icons once it's free.
+            self.redraw_posted = true;
+            unsafe { PostMessageW(self.hwnd, WM_NOOK_REDRAW, 0, 0) };
+        }
+        let source = |path: &str, px: u32| guard.as_ref().and_then(|g| g.icon(path, px));
+
+        let mut drawn = false;
+        for _ in 0..2 {
+            let fits = self.surface.as_ref().is_some_and(|x| {
+                x.width() == width as u32 && x.height() == open_height as u32 && x.dpi() == self.dpi
+            });
+            if !fits {
+                self.surface = None;
+                match self
+                    .renderer
+                    .surface(width as u32, open_height as u32, self.dpi)
+                {
+                    Ok(x) => self.surface = Some(x),
+                    Err(e) => {
+                        drop(guard);
+                        self.report(&format!("making a nook's surface failed: {e}"));
+                        return;
+                    }
+                }
+            }
+            let surface = self.surface.as_mut().expect("made above");
+            surface.set_focus_visible(self.focused && self.keyboard);
+            match self
+                .renderer
+                .draw(surface, &self.view, &mut self.icons, &source)
+            {
+                Ok(()) => {
+                    drawn = true;
+                    break;
+                }
+                Err(_) => {
+                    // The surface can't be trusted: make it and the icons again.
+                    self.surface = None;
+                    self.icons.clear();
+                }
+            }
+        }
+        drop(guard);
+        if !drawn {
+            self.report("drawing a nook failed twice");
+            return;
+        }
+        self.draws += 1;
+        self.push(
+            POINT {
+                x: r.left,
+                y: r.top,
+            },
+            width,
+            height,
+        );
+    }
+
+    fn push(&self, pos: POINT, width: i32, height: i32) {
+        let Some(surface) = &self.surface else {
+            return;
+        };
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let ok = unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                std::ptr::null_mut(),
+                &pos,
+                &size,
+                surface.hdc(),
+                &src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            )
+        };
+        if ok == 0 {
+            self.report(&format!(
+                "UpdateLayeredWindow failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+
+    // ---- animation -----------------------------------------------------------------------------
+
+    fn animate_to(&mut self, to: f64) {
+        if (self.height - to).abs() < 1.0 {
+            self.stop_animation();
+            self.height = to;
+            self.paint();
+            return;
+        }
+        self.anim = Some(Anim {
+            from: self.height,
+            to,
+            start: Instant::now(),
+        });
+        let me = self.me.clone();
+        ANIMATING.with(|a| {
+            let mut a = a.borrow_mut();
+            if !a.iter().any(|w| w.ptr_eq(&me)) {
+                a.push(me);
+            }
+        });
+    }
+
+    fn stop_animation(&mut self) {
+        self.anim = None;
+    }
+
+    /// One frame of the animation.
+    fn frame(&mut self, now: Instant) {
+        let Some(a) = &self.anim else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(a.start);
+        let (from, to) = (a.from, a.to);
+        if roll_done(elapsed, from, to) {
+            self.anim = None;
+            self.height = to;
+        } else {
+            self.height = roll_height(elapsed, from, to);
+        }
+        self.paint();
+    }
+
+    // ---- timers --------------------------------------------------------------------------------
+
+    /// Arms the peek timer for [`Peek::deadline`], or stops it.
+    fn arm_peek(&mut self) {
+        match self.peek.deadline() {
+            Some(d) => {
+                let ms = d
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, u128::from(u32::MAX)) as u32;
+                unsafe { SetTimer(self.hwnd, PEEK_TIMER, ms, None) };
+                self.peek_timer = true;
+            }
+            None if self.peek_timer => {
+                unsafe { KillTimer(self.hwnd, PEEK_TIMER) };
+                self.peek_timer = false;
+            }
+            None => {}
+        }
+    }
+
+    fn on_peek_timer(&mut self) {
+        unsafe { KillTimer(self.hwnd, PEEK_TIMER) };
+        self.peek_timer = false;
+        let left_down = unsafe { GetKeyState(i32::from(VK_LBUTTON)) } < 0;
+        if let Some(open) = self.peek.poll(Instant::now(), left_down) {
+            let to = if open {
+                self.open_height_dips()
+            } else {
+                TITLE_HEIGHT
+            };
+            self.animate_to(to);
+        }
+        // A timer can fire a little early: poll leaves the deadline, so arm again.
+        self.arm_peek();
+    }
+
+    fn set_tip_target(&mut self, target: Option<TipTarget>) {
+        if target == self.tip_target {
+            return;
+        }
+        self.tip.hide(self.hwnd);
+        self.tip_target = target;
+        if target.is_some() {
+            unsafe { SetTimer(self.hwnd, TIP_TIMER, tip::DELAY_MS, None) };
+            self.tip_timer = true;
+        } else if self.tip_timer {
+            unsafe { KillTimer(self.hwnd, TIP_TIMER) };
+            self.tip_timer = false;
+        }
+    }
+
+    fn on_tip_timer(&mut self) {
+        unsafe { KillTimer(self.hwnd, TIP_TIMER) };
+        self.tip_timer = false;
+        let text = match self.tip_target {
+            Some(TipTarget::Item(i)) => match self.view.items().get(i) {
+                Some(item) => item.info.path.clone(),
+                None => return,
+            },
+            Some(TipTarget::Chevron) => self.view.roll_tip().to_owned(),
+            None => return,
+        };
+        if !self.visible {
+            return;
+        }
+        let at = self.cursor();
+        let below = (20.0 * self.s()).round() as i32;
+        self.tip.show(
+            self.hwnd,
+            &text,
+            POINT {
+                x: at.x,
+                y: at.y + below,
+            },
+        );
+    }
+
+    // ---- the pointer ---------------------------------------------------------------------------
+
+    fn track(&mut self, nonclient: bool) {
+        let armed = if nonclient {
+            &mut self.tracking.1
+        } else {
+            &mut self.tracking.0
+        };
+        if *armed {
+            return;
+        }
+        let mut t = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: if nonclient {
+                TME_LEAVE | TME_NONCLIENT
+            } else {
+                TME_LEAVE
+            },
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        *armed = unsafe { TrackMouseEvent(&mut t) } != 0;
+    }
+
+    fn pointer_moved(&mut self, x: f64, y: f64) {
+        if !self.over {
+            self.over = true;
+            self.peek.enter(Instant::now());
+            self.arm_peek();
+        }
+        if self.view.hover_at(x, y) {
+            self.paint();
+        }
+        let target = match self.view.hit(x, y) {
+            Hit::Item(i) => Some(TipTarget::Item(i)),
+            Hit::Chevron => Some(TipTarget::Chevron),
+            _ => None,
+        };
+        self.set_tip_target(target);
+    }
+
+    /// A leave message: the pointer may only have crossed between the title and the list.
+    fn maybe_left(&mut self) {
+        if !self.over || self.pointer_over() {
+            return;
+        }
+        self.over = false;
+        self.peek.leave(Instant::now());
+        self.arm_peek();
+        self.set_tip_target(None);
+        if self.view.pointer_left() {
+            self.paint();
+        }
+    }
+
+    // ---- messages ------------------------------------------------------------------------------
+
+    fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Handled> {
+        match msg {
+            WM_NCHITTEST => {
+                let (x, y) = self.screen_to_dips(x_of(lparam), y_of(lparam));
+                Handled::with(hit_code(self.view.hit(x, y)) as LRESULT)
+            }
+            WM_NCLBUTTONDOWN if wparam == HTCAPTION as WPARAM => {
+                // Pressing the title is for dragging or double-clicking, not hovering.
+                self.peek.title_pressed();
+                self.arm_peek();
+                self.set_tip_target(None);
+                None // the system's move loop
+            }
+            WM_NCLBUTTONDBLCLK if wparam == HTCAPTION as WPARAM => {
+                self.peek.title_pressed();
+                self.arm_peek();
+                Handled::effect(0, Effect::Toggle)
+            }
+            WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM => {
+                self.peek.menu_opened();
+                Handled::effect(0, Effect::Menu(point_of(lparam)))
+            }
+            WM_CONTEXTMENU => Handled::with(0), // no system menu
+            WM_NCMOUSEMOVE => {
+                let p = point_of(lparam);
+                let (x, y) = self.screen_to_dips(p.x, p.y);
+                self.track(true);
+                self.pointer_moved(x, y);
+                None
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
+                self.track(false);
+                self.pointer_moved(x, y);
+                Handled::with(0)
+            }
+            WM_MOUSELEAVE => {
+                self.tracking.0 = false;
+                self.maybe_left();
+                Handled::with(0)
+            }
+            WM_NCMOUSELEAVE => {
+                self.tracking.1 = false;
+                self.maybe_left();
+                Handled::with(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
+                Some(self.left_down(x, y, msg == WM_LBUTTONDBLCLK))
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
+                let pressed = self.pressed.take();
+                self.view.release();
+                self.paint();
+                if pressed == Some(Hit::BannerButton) && self.view.hit(x, y) == Hit::BannerButton {
+                    return Handled::effect(0, Effect::HideShared);
+                }
+                Handled::with(0)
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
+                match self.view.hit(x, y) {
+                    // Items get Explorer's menu in a later plan.
+                    Hit::Item(_) | Hit::Edge(_) | Hit::None => Handled::with(0),
+                    _ => {
+                        self.peek.menu_opened();
+                        let at = self.client_to_screen(x_of(lparam), y_of(lparam));
+                        Handled::effect(0, Effect::Menu(at))
+                    }
+                }
+            }
+            WM_MOUSEWHEEL => {
+                let delta = f64::from((wparam >> 16) as u16 as i16);
+                let viewport = self.view.viewport().height;
+                let lines = wheel_lines();
+                let per_notch = if lines == u32::MAX {
+                    viewport
+                } else {
+                    f64::from(lines) * LINE_DIPS
+                };
+                let before = self.view.scroll();
+                self.view.scroll_by(-delta / 120.0 * per_notch);
+                if self.view.scroll() != before {
+                    self.set_tip_target(None);
+                    self.paint();
+                }
+                Handled::with(0)
+            }
+            WM_KEYDOWN => {
+                let key = key_of(wparam)?;
+                let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
+                let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
+                let action = self.view.key(key, ctrl, shift);
+                self.keyboard = true;
+                self.set_tip_target(None);
+                self.paint();
+                match action {
+                    Some(Action::Open(paths)) => Handled::effect(0, Effect::Open(paths)),
+                    // Nothing else in a nook takes the focus yet.
+                    Some(Action::TabOut { .. }) | None => Handled::with(0),
+                }
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                self.focused = msg == WM_SETFOCUS;
+                self.paint();
+                None
+            }
+            WM_ENTERSIZEMOVE => {
+                self.in_size_move = true;
+                self.peek.enter_size_move();
+                self.arm_peek();
+                self.set_tip_target(None);
+                self.drag_from = from_px(window_rect(self.hwnd), self.scale);
+                let p = self.cursor();
+                self.pointer_from = (f64::from(p.x) / self.scale, f64::from(p.y) / self.scale);
+                // Acrylic makes a dragged window trail behind the pointer: plain blur meanwhile.
+                desktop_layer::apply_glass(self.hwnd, self.view.dark(), GLASS_TINT, false);
+                None
+            }
+            WM_EXITSIZEMOVE => {
+                self.in_size_move = false;
+                desktop_layer::apply_glass(self.hwnd, self.view.dark(), GLASS_TINT, true);
+                let now = from_px(window_rect(self.hwnd), self.scale);
+                // A rolled-up nook keeps its open height: a peek is only for the moment, and
+                // may be mid-animation.
+                let height = if self.rolled {
+                    self.open.height
+                } else {
+                    now.height
+                };
+                self.open = sanitize(Rect {
+                    height: height.max(MIN_HEIGHT),
+                    ..now
+                });
+                self.peek.exit_size_move(Instant::now());
+                self.arm_peek();
+                Handled::effect(0, Effect::Commit(self.open))
+            }
+            WM_WINDOWPOSCHANGED => {
+                // The system moved or sized the window (a drag): follow it.
+                // SAFETY: WM_WINDOWPOSCHANGED's lParam is a WINDOWPOS.
+                let pos = unsafe { &*(lparam as *const WINDOWPOS) };
+                if pos.flags & SWP_NOMOVE == 0 || pos.flags & SWP_NOSIZE == 0 {
+                    self.follow_window();
+                }
+                None
+            }
+            WM_DPICHANGED => {
+                // SAFETY: WM_DPICHANGED's lParam is the suggested RECT.
+                let suggested = unsafe { *(lparam as *const RECT) };
+                self.dpi_changed((wparam & 0xFFFF) as u32, suggested);
+                Handled::with(0)
+            }
+            WM_TIMER if wparam == PEEK_TIMER => {
+                self.on_peek_timer();
+                Handled::with(0)
+            }
+            WM_TIMER if wparam == TIP_TIMER => {
+                self.on_tip_timer();
+                Handled::with(0)
+            }
+            WM_NOOK_REDRAW => {
+                self.redraw_posted = false;
+                self.paint();
+                Handled::with(0)
+            }
+            WM_NOOK_FLUSH => {
+                self.flush_posted = false;
+                Some(Handled {
+                    result: Some(0),
+                    effects: self.pending.drain(..).collect(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn left_down(&mut self, x: f64, y: f64, double: bool) -> Handled {
+        self.set_tip_target(None);
+        self.keyboard = false;
+        let hit = self.view.hit(x, y);
+        self.pressed = Some(hit);
+        let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
+        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
+        let mut effects = Vec::new();
+        match hit {
+            Hit::Chevron => {
+                self.peek.chevron_clicked();
+                self.arm_peek();
+                effects.push(Effect::Toggle);
+            }
+            Hit::Item(i) if double && !ctrl && !shift => {
+                if let Some(Action::Open(paths)) = self.view.double_click(i) {
+                    effects.push(Effect::Open(paths));
+                }
+            }
+            Hit::Item(i) => self.view.click(Some(i), ctrl, shift),
+            Hit::Empty => self.view.click(None, ctrl, shift),
+            _ => {}
+        }
+        self.paint();
+        Handled {
+            result: Some(0),
+            effects,
+        }
+    }
+
+    /// After the system moved or sized the window: take its rectangle (a rolled-up nook only
+    /// its width), and draw at the new size.
+    fn follow_window(&mut self) {
+        let r = window_rect(self.hwnd);
+        let s = self.s();
+        let height = ((self.height * s).round() as i32).max(1);
+        let ours = self.open_px();
+        let same_place = r.left == ours.left && r.top == ours.top;
+        let same_size = r.right - r.left == ours.right - ours.left && r.bottom - r.top == height;
+        if same_place && same_size {
+            return;
+        }
+        let now = from_px(r, self.scale);
+        let showing_open = self.shows_open();
+        self.open = sanitize(Rect {
+            height: if showing_open {
+                now.height
+            } else {
+                self.open.height
+            },
+            ..now
+        });
+        if showing_open {
+            self.height = self.open_height_dips();
+        }
+        if !same_size {
+            self.paint();
+        }
+    }
+
+    /// The window moved to a monitor of another DPI (or that monitor's scale changed): draw at
+    /// the new DPI and take the rectangle Windows suggests.
+    fn dpi_changed(&mut self, dpi: u32, suggested: RECT) {
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        if dpi == self.dpi {
+            // Already drawn at this DPI (`place` picks the target monitor's DPI itself, and
+            // Windows may still report the move).
+            return;
+        }
+        let old = self.s();
+        self.dpi = dpi;
+        let new = self.s();
+        let showing_open = self.shows_open();
+        let old_open = self.open_px();
+        let open_height = if showing_open {
+            suggested.bottom - suggested.top
+        } else {
+            (f64::from(old_open.bottom - old_open.top) * new / old).round() as i32
+        };
+        self.open = sanitize(from_px(
+            RECT {
+                bottom: suggested.top + open_height,
+                ..suggested
+            },
+            self.scale,
+        ));
+        let current = f64::from((suggested.bottom - suggested.top).max(1)) / new;
+        self.height = if showing_open {
+            self.open_height_dips()
+        } else {
+            current.min(self.open_height_dips())
+        };
+        if self.anim.is_some() {
+            // Carry on from here to the same end, at the new scale.
+            let to = self.peek.height(self.open_height_dips());
+            self.stop_animation();
+            self.animate_to(to);
+        }
+        self.paint();
+    }
+}
+
+// ---- the window procedure ------------------------------------------------------------------------
+
+fn lookup(hwnd: HWND) -> Option<Rc<RefCell<State>>> {
+    WINDOWS.with(|w| w.borrow().get(&(hwnd as isize)).and_then(Weak::upgrade))
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGING && !floating() {
+        // SAFETY: WM_WINDOWPOSCHANGING's lParam is a WINDOWPOS.
+        desktop_layer::keep_at_bottom(unsafe { &mut *(lparam as *mut WINDOWPOS) });
+    }
+    if let Some(state) = lookup(hwnd) {
+        if (msg == WM_MOVING || msg == WM_SIZING)
+            && let Some(result) = snap(&state, msg, wparam, lparam)
+        {
+            return result;
+        }
+        let handled = match state.try_borrow_mut() {
+            Ok(mut s) => s.handle(msg, wparam, lparam),
+            Err(_) => None, // sent from inside a handler (UpdateLayeredWindow, say)
+        };
+        if let Some(h) = handled {
+            run_effects(&state, h.effects);
+            if let Some(result) = h.result {
+                return result;
+            }
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// `WM_MOVING`/`WM_SIZING`: the rectangle Windows proposes is the last one plus this mouse
+/// step, so it's replaced by where the drag started plus how far the pointer has gone,
+/// snapped (0.1.4's `SnapRect`). The host is asked with the state free.
+fn snap(state: &Rc<RefCell<State>>, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    let (id, host, from, pointer_from, pointer, rolled, scale) = {
+        let s = state.try_borrow().ok()?;
+        if !s.in_size_move {
+            return None;
+        }
+        let p = s.cursor();
+        (
+            s.id.clone(),
+            s.host.upgrade()?,
+            s.drag_from,
+            s.pointer_from,
+            (f64::from(p.x) / s.scale, f64::from(p.y) / s.scale),
+            s.rolled,
+            s.scale,
+        )
+    };
+    // SAFETY: both messages' lParam is the proposed RECT, which may be changed.
+    let rect = unsafe { &mut *(lparam as *mut RECT) };
+    let proposed = from_px(*rect, scale);
+    let host = host.try_borrow().ok()?;
+    let others = host.others(&id);
+    let area = host.work_area(proposed);
+    drop(host);
+    let (dx, dy) = (pointer.0 - pointer_from.0, pointer.1 - pointer_from.1);
+
+    let snapped = if msg == WM_SIZING {
+        let mut edges = edges_of(wparam as u32);
+        if rolled {
+            // A rolled-up nook, even while peeking, only gets wider or narrower.
+            edges = only_sides(edges);
+        }
+        let snapped = if edges == Edges::NONE {
+            from
+        } else {
+            snapping::follow(from, dx, dy, edges, &others, area)
+        };
+        if rolled {
+            Rect {
+                y: from.y,
+                height: from.height,
+                ..snapped
+            }
+        } else {
+            snapped
+        }
+    } else {
+        let from = Rect {
+            width: proposed.width,
+            height: proposed.height,
+            ..from
+        };
+        snapping::follow(from, dx, dy, Edges::NONE, &others, area)
+    };
+    *rect = to_px(snapped, scale);
+    Some(1)
+}
+
+/// Runs the effects of a message, with the state free. If the host is busy (a message sent
+/// from inside one of its calls), they wait for a posted flush.
+fn run_effects(state: &Rc<RefCell<State>>, effects: Vec<Effect>) {
+    if effects.is_empty() {
+        return;
+    }
+    let Ok(s) = state.try_borrow() else {
+        return;
+    };
+    let (host, id, hwnd) = (s.host.upgrade(), s.id.clone(), s.hwnd);
+    drop(s);
+    let Some(host) = host else {
+        return;
+    };
+    let mut queue: VecDeque<Effect> = effects.into();
+    while let Some(effect) = queue.pop_front() {
+        let Ok(mut h) = host.try_borrow_mut() else {
+            queue.push_front(effect);
+            if let Ok(mut s) = state.try_borrow_mut() {
+                s.pending.extend(queue);
+                if !s.flush_posted {
+                    s.flush_posted = true;
+                    unsafe { PostMessageW(hwnd, WM_NOOK_FLUSH, 0, 0) };
+                }
+            }
+            return;
+        };
+        match effect {
+            Effect::Commit(r) => h.commit(&id, r),
+            Effect::Toggle => h.toggle_rolled_up(&id),
+            Effect::Open(paths) => h.open(&paths),
+            Effect::HideShared => h.hide_shared_now(),
+            Effect::Menu(at) => {
+                h.nook_menu(&id, at);
+                drop(h);
+                if let Ok(mut s) = state.try_borrow_mut() {
+                    s.peek.menu_closed(Instant::now());
+                    s.arm_peek();
+                    // The menu's loop may have taken the leave message.
+                    s.maybe_left();
+                }
+            }
+        }
+    }
+}
+
+// ---- small helpers -------------------------------------------------------------------------------
+
+/// A rectangle a window can show: finite, within reach, and at least a nook's minimum size.
+fn sanitize(r: Rect) -> Rect {
+    const FAR: f64 = 1.0e6;
+    let finite = |v: f64, or: f64| {
+        if v.is_finite() {
+            v.clamp(-FAR, FAR)
+        } else {
+            or
+        }
+    };
+    Rect {
+        x: finite(r.x, 0.0),
+        y: finite(r.y, 0.0),
+        width: finite(r.width, MIN_WIDTH).max(MIN_WIDTH),
+        height: finite(r.height, MIN_HEIGHT).max(MIN_HEIGHT),
+    }
+}
+
+fn window_rect(hwnd: HWND) -> RECT {
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetWindowRect(hwnd, &mut r) };
+    r
+}
+
+fn x_of(lparam: LPARAM) -> i32 {
+    i32::from(lparam as u16 as i16)
+}
+
+fn y_of(lparam: LPARAM) -> i32 {
+    i32::from((lparam >> 16) as u16 as i16)
+}
+
+fn point_of(lparam: LPARAM) -> POINT {
+    POINT {
+        x: x_of(lparam),
+        y: y_of(lparam),
+    }
+}
+
+fn hit_code(hit: Hit) -> u32 {
+    match hit {
+        Hit::Title => HTCAPTION,
+        Hit::Edge(e) => {
+            let (l, t, r, b) = (
+                e.contains(Edges::LEFT),
+                e.contains(Edges::TOP),
+                e.contains(Edges::RIGHT),
+                e.contains(Edges::BOTTOM),
+            );
+            match (l, t, r, b) {
+                (true, true, _, _) => HTTOPLEFT,
+                (_, true, true, _) => HTTOPRIGHT,
+                (true, _, _, true) => HTBOTTOMLEFT,
+                (_, _, true, true) => HTBOTTOMRIGHT,
+                (true, ..) => HTLEFT,
+                (_, true, ..) => HTTOP,
+                (_, _, true, _) => HTRIGHT,
+                _ => HTBOTTOM,
+            }
+        }
+        Hit::None => HTNOWHERE,
+        Hit::Chevron | Hit::Item(_) | Hit::Empty | Hit::Banner | Hit::BannerButton => HTCLIENT,
+    }
+}
+
+fn edges_of(wmsz: u32) -> Edges {
+    match wmsz {
+        WMSZ_LEFT => Edges::LEFT,
+        WMSZ_RIGHT => Edges::RIGHT,
+        WMSZ_TOP => Edges::TOP,
+        WMSZ_TOPLEFT => Edges::TOP | Edges::LEFT,
+        WMSZ_TOPRIGHT => Edges::TOP | Edges::RIGHT,
+        WMSZ_BOTTOM => Edges::BOTTOM,
+        WMSZ_BOTTOMLEFT => Edges::BOTTOM | Edges::LEFT,
+        WMSZ_BOTTOMRIGHT => Edges::BOTTOM | Edges::RIGHT,
+        _ => Edges::NONE,
+    }
+}
+
+fn only_sides(e: Edges) -> Edges {
+    let mut sides = Edges::NONE;
+    if e.contains(Edges::LEFT) {
+        sides = sides | Edges::LEFT;
+    }
+    if e.contains(Edges::RIGHT) {
+        sides = sides | Edges::RIGHT;
+    }
+    sides
+}
+
+fn key_of(vk: WPARAM) -> Option<Key> {
+    Some(match vk as u32 {
+        0x25 => Key::Left,
+        0x27 => Key::Right,
+        0x26 => Key::Up,
+        0x28 => Key::Down,
+        0x24 => Key::Home,
+        0x23 => Key::End,
+        0x20 => Key::Space,
+        0x0D => Key::Enter,
+        0x1B => Key::Escape,
+        0x09 => Key::Tab,
+        0x41 => Key::A,
+        _ => return None,
+    })
+}
+
+/// `SPI_GETWHEELSCROLLLINES`: lines a notch (3 unless changed), `u32::MAX` for a page.
+fn wheel_lines() -> u32 {
+    let mut lines = 3u32;
+    unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
+    lines
+}

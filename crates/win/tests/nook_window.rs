@@ -1,0 +1,760 @@
+//! The nook window, driven by synthetic messages. Every window here is created hidden and
+//! unattached (never on the desktop layer, never shown), so nothing appears on screen and
+//! Explorer's windows are left alone. The pointer is set through the test hook, never moved.
+
+use nookery_core::items::ItemInfo;
+use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Placement, Rect, SortOrder};
+use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
+use nookery_core::snapping::{self, Edges};
+use nookery_core::view::{TITLE_HEIGHT, ViewItem};
+use nookery_win::desktop_layer;
+use nookery_win::displays::{self, to_px};
+use nookery_win::nook_window::{self, FrameClock, NookHost, NookWindow};
+use nookery_win::render::IconPixels;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    HTBOTTOM, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTNOWHERE, HTRIGHT, HTTOP, HTTOPLEFT,
+    HWND_BOTTOM, HWND_TOP, SWP_NOZORDER, SendMessageW, WINDOWPOS, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVING, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZING, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
+};
+
+// ---- a host that records what the window asks of it ------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Call {
+    Commit(String, Rect),
+    Toggle(String),
+    Open(Vec<String>),
+    HideShared,
+    Menu(String, (i32, i32)),
+}
+
+struct Recorder {
+    calls: Vec<Call>,
+    others: Vec<Rect>,
+    area: Rect,
+}
+
+impl NookHost for Recorder {
+    fn others(&self, _id: &str) -> Vec<Rect> {
+        self.others.clone()
+    }
+    fn work_area(&self, _r: Rect) -> Rect {
+        self.area
+    }
+    fn commit(&mut self, id: &str, r: Rect) {
+        self.calls.push(Call::Commit(id.into(), r));
+    }
+    fn toggle_rolled_up(&mut self, id: &str) {
+        self.calls.push(Call::Toggle(id.into()));
+    }
+    fn open(&mut self, paths: &[String]) {
+        self.calls.push(Call::Open(paths.to_vec()));
+    }
+    fn hide_shared_now(&mut self) {
+        self.calls.push(Call::HideShared);
+    }
+    fn nook_menu(&mut self, id: &str, at_px: POINT) {
+        self.calls.push(Call::Menu(id.into(), (at_px.x, at_px.y)));
+    }
+    fn icon(&self, _path: &str, px: u32) -> Option<Arc<IconPixels>> {
+        Some(Arc::new(IconPixels {
+            width: px,
+            height: px,
+            pixels: vec![0x80; (px * px * 4) as usize],
+        }))
+    }
+}
+
+fn recorder() -> Rc<RefCell<Recorder>> {
+    Rc::new(RefCell::new(Recorder {
+        calls: Vec::new(),
+        // A nook to the right of the test nook, within snapping reach of its right edge.
+        others: vec![r(412.0, 100.0, 200.0, 300.0)],
+        area: r(0.0, 0.0, 1600.0, 900.0),
+    }))
+}
+
+// ---- fixtures --------------------------------------------------------------------------------
+
+fn r(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn path(i: usize) -> String {
+    format!("C:\\Users\\Test\\Desktop\\Item {i}.txt")
+}
+
+fn nook(n: usize, rolled_up: bool) -> Nook {
+    Nook {
+        id: "nook-1".into(),
+        title: "Projects".into(),
+        kind: NookKind::Group,
+        folder_path: None,
+        items: (0..n).map(path).collect(),
+        placement: Placement {
+            display_id: "DISPLAY1".into(),
+            display_bounds: r(0.0, 0.0, 1600.0, 900.0),
+            rect: START,
+        },
+        rolled_up,
+        tint: NookTint::Blue,
+        icon_size: IconSize::Medium,
+        sort: SortOrder::Manual,
+        collects: None,
+    }
+}
+
+fn items(n: usize, showing: bool) -> Vec<ViewItem> {
+    (0..n)
+        .map(|i| ViewItem {
+            info: ItemInfo {
+                path: path(i),
+                name: format!("Item {i}"),
+                is_directory: false,
+                modified: SystemTime::UNIX_EPOCH,
+            },
+            still_on_desktop: showing && i == 0,
+        })
+        .collect()
+}
+
+const START: Rect = Rect {
+    x: 100.0,
+    y: 100.0,
+    width: 300.0,
+    height: 300.0,
+};
+
+/// Test executables have no manifest: run this thread Per-Monitor v2, as nookery.exe runs.
+fn per_monitor_v2() {
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+struct Fixture {
+    window: NookWindow,
+    host: Rc<RefCell<Recorder>>,
+    scale: f64,
+}
+
+fn window_with(n: usize, rolled_up: bool, showing: bool) -> Fixture {
+    per_monitor_v2();
+    let host = recorder();
+    let dyn_host: Rc<RefCell<dyn NookHost>> = host.clone();
+    let window = NookWindow::create_unattached(
+        &nook(n, rolled_up),
+        items(n, showing),
+        START,
+        false,
+        dyn_host,
+    )
+    .expect("window");
+    Fixture {
+        window,
+        host,
+        scale: displays::system_scale(),
+    }
+}
+
+fn window() -> Fixture {
+    window_with(6, false, false)
+}
+
+impl Fixture {
+    fn hwnd(&self) -> HWND {
+        self.window.hwnd()
+    }
+
+    fn send(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+        unsafe { SendMessageW(self.hwnd(), msg, wparam, lparam) }
+    }
+
+    fn window_rect(&self) -> RECT {
+        self.window.probe().window
+    }
+
+    /// The DPI scale the window draws at.
+    fn dpi_scale(&self) -> f64 {
+        f64::from(self.window.probe().dpi) / 96.0
+    }
+
+    /// A point given in the window's own DIPs, as screen pixels.
+    fn screen(&self, x: f64, y: f64) -> POINT {
+        let w = self.window_rect();
+        let s = self.dpi_scale();
+        POINT {
+            x: w.left + (x * s).round() as i32,
+            y: w.top + (y * s).round() as i32,
+        }
+    }
+
+    /// A point in the window's own DIPs, as a mouse message's client-pixel `lParam`.
+    fn client(&self, x: f64, y: f64) -> LPARAM {
+        let s = self.dpi_scale();
+        lparam((x * s).round() as i32, (y * s).round() as i32)
+    }
+
+    fn hit(&self, x: f64, y: f64) -> u32 {
+        let p = self.screen(x, y);
+        self.send(WM_NCHITTEST, 0, lparam(p.x, p.y)) as u32
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.host.borrow().calls.clone()
+    }
+
+    fn pointer(&self, p: POINT) {
+        self.window.set_pointer_for_tests(Some(p));
+    }
+
+    fn layout_rect(&self) -> Rect {
+        displays::from_px(self.window_rect(), self.scale)
+    }
+
+    /// Plays frames until no window animates (2 s at most).
+    fn finish_animations(&self) {
+        let until = Instant::now() + Duration::from_secs(2);
+        while nook_window::animating() && Instant::now() < until {
+            nook_window::wait_for_frame();
+            nook_window::tick_animations();
+        }
+        assert!(!nook_window::animating(), "the animation never finished");
+    }
+}
+
+fn ltrb(r: RECT) -> (i32, i32, i32, i32) {
+    (r.left, r.top, r.right, r.bottom)
+}
+
+fn lparam(x: i32, y: i32) -> LPARAM {
+    ((y as u16 as u32) << 16 | x as u16 as u32) as i32 as LPARAM
+}
+
+fn px(v: f64, s: f64) -> i32 {
+    (v * s).round() as i32
+}
+
+fn first_item_centre() -> (f64, f64) {
+    // The first cell: frame 1 + list padding 4, title 34 + 1 + 4; well inside a medium cell.
+    (1.0 + 4.0 + 20.0, 1.0 + TITLE_HEIGHT + 4.0 + 20.0)
+}
+
+// ---- the desktop layer ---------------------------------------------------------------------------
+
+#[test]
+fn keep_at_bottom_turns_any_z_order_change_into_bottom() {
+    let mut pos = WINDOWPOS {
+        hwndInsertAfter: HWND_TOP,
+        flags: 0,
+        ..unsafe { std::mem::zeroed() }
+    };
+    desktop_layer::keep_at_bottom(&mut pos);
+    assert_eq!(pos.hwndInsertAfter, HWND_BOTTOM);
+
+    let mut untouched = WINDOWPOS {
+        hwndInsertAfter: HWND_TOP,
+        flags: SWP_NOZORDER,
+        ..unsafe { std::mem::zeroed() }
+    };
+    desktop_layer::keep_at_bottom(&mut untouched);
+    assert_eq!(untouched.hwndInsertAfter, HWND_TOP);
+}
+
+#[test]
+fn the_window_keeps_itself_at_the_bottom() {
+    let f = window();
+    let mut pos = WINDOWPOS {
+        hwnd: f.hwnd(),
+        hwndInsertAfter: HWND_TOP,
+        flags: 0,
+        ..unsafe { std::mem::zeroed() }
+    };
+    f.send(
+        WM_WINDOWPOSCHANGING,
+        0,
+        &mut pos as *mut WINDOWPOS as LPARAM,
+    );
+    assert_eq!(pos.hwndInsertAfter, HWND_BOTTOM);
+
+    pos.hwndInsertAfter = HWND_TOP;
+    pos.flags = SWP_NOZORDER;
+    f.send(
+        WM_WINDOWPOSCHANGING,
+        0,
+        &mut pos as *mut WINDOWPOS as LPARAM,
+    );
+    assert_eq!(pos.hwndInsertAfter, HWND_TOP);
+}
+
+// ---- placing ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_new_window_sits_where_the_layout_says_and_is_drawn_without_a_timer() {
+    let f = window();
+    assert_eq!(ltrb(f.window_rect()), ltrb(to_px(START, f.scale)));
+    let p = f.window.probe();
+    assert!(p.draws >= 1);
+    let (w, h, dpi) = p.surface.expect("a surface");
+    assert_eq!(
+        (w as i32, dpi),
+        (f.window_rect().right - f.window_rect().left, p.dpi)
+    );
+    assert!(h as i32 >= f.window_rect().bottom - f.window_rect().top);
+    assert!(!p.animating && !p.peek_timer && !p.tip_timer);
+}
+
+#[test]
+fn a_zero_size_place_keeps_the_window_at_its_minimum_and_drawn() {
+    let mut f = window();
+    f.window.place(r(50.0, 60.0, 0.0, 0.0));
+    let got = f.layout_rect();
+    assert!((got.width - MIN_WIDTH).abs() <= 1.0, "{got:?}");
+    assert!((got.height - MIN_HEIGHT).abs() <= 1.0, "{got:?}");
+    let p = f.window.probe();
+    assert!(p.surface.is_some_and(|(w, h, _)| w > 0 && h > 0));
+
+    f.window.place(r(f64::NAN, f64::INFINITY, f64::NAN, -5.0));
+    let p = f.window.probe();
+    assert!(p.surface.is_some_and(|(w, h, _)| w > 0 && h > 0));
+}
+
+#[test]
+fn a_place_on_no_monitor_still_draws() {
+    let mut f = window();
+    f.window.place(r(-40_000.0, -40_000.0, 300.0, 300.0));
+    assert!(
+        f.window
+            .probe()
+            .surface
+            .is_some_and(|(w, h, _)| w > 0 && h > 0)
+    );
+}
+
+// ---- hit testing -----------------------------------------------------------------------------------
+
+#[test]
+fn nc_hit_test_gives_the_caption_the_edges_and_the_client() {
+    let f = window_with(6, false, true);
+    let (w, h) = (
+        START.width * f.scale / f.dpi_scale(),
+        START.height * f.scale / f.dpi_scale(),
+    );
+
+    assert_eq!(f.hit(60.0, 20.0), HTCAPTION);
+    assert_eq!(f.hit(2.0, 100.0), HTLEFT);
+    assert_eq!(f.hit(w - 2.0, 100.0), HTRIGHT);
+    assert_eq!(f.hit(100.0, 2.0), HTTOP);
+    assert_eq!(f.hit(100.0, h - 2.0), HTBOTTOM);
+    assert_eq!(f.hit(2.0, 2.0), HTTOPLEFT);
+    assert_eq!(f.hit(w - 2.0, h - 2.0), HTBOTTOMRIGHT);
+    // The chevron, an item, empty space and the banner are the window's own.
+    assert_eq!(f.hit(w - 1.0 - 8.0 - 11.0, 18.0), HTCLIENT);
+    let (ix, iy) = first_item_centre();
+    assert_eq!(f.hit(ix, iy), HTCLIENT);
+    assert_eq!(f.hit(w / 2.0, h - 20.0), HTCLIENT);
+    // Outside.
+    let outside = f.screen(-20.0, -20.0);
+    assert_eq!(
+        f.send(WM_NCHITTEST, 0, lparam(outside.x, outside.y)) as u32,
+        HTNOWHERE
+    );
+}
+
+#[test]
+fn a_rolled_up_nook_only_resizes_left_and_right() {
+    let f = window_with(6, true, false);
+    let w = START.width * f.scale / f.dpi_scale();
+    assert_eq!(f.hit(100.0, 2.0), HTCAPTION);
+    assert_eq!(f.hit(100.0, TITLE_HEIGHT - 2.0), HTCAPTION);
+    assert_eq!(f.hit(2.0, 2.0), HTLEFT);
+    assert_eq!(f.hit(w - 2.0, 20.0), HTRIGHT);
+    let rect = f.window_rect();
+    assert_eq!(rect.bottom - rect.top, px(TITLE_HEIGHT, f.dpi_scale()));
+}
+
+// ---- moving and sizing -----------------------------------------------------------------------------
+
+/// Starts a drag with the pointer at `from` (screen pixels).
+fn begin_drag(f: &Fixture, from: POINT) -> Rect {
+    f.pointer(from);
+    f.send(WM_ENTERSIZEMOVE, 0, 0);
+    f.layout_rect()
+}
+
+fn layout_point(p: POINT, scale: f64) -> (f64, f64) {
+    (f64::from(p.x) / scale, f64::from(p.y) / scale)
+}
+
+#[test]
+fn moving_snaps_from_where_the_drag_started() {
+    let f = window();
+    let host = f.host.borrow();
+    let (others, area) = (host.others.clone(), host.area);
+    drop(host);
+    let from = f.screen(60.0, 15.0);
+    let start = begin_drag(&f, from);
+
+    // Each step: the pointer moved; Windows proposes the last rectangle plus a step, which
+    // the window ignores in favour of the start plus how far the pointer has gone.
+    for (dx, dy) in [(3, 0), (5, 1), (40, 7), (-200, -60)] {
+        let now = POINT {
+            x: from.x + dx,
+            y: from.y + dy,
+        };
+        f.pointer(now);
+        let mut proposed = f.window_rect();
+        proposed.left += 1;
+        proposed.right += 1;
+        f.send(WM_MOVING, 0, &mut proposed as *mut RECT as LPARAM);
+
+        let (a, b) = (layout_point(from, f.scale), layout_point(now, f.scale));
+        let expected = snapping::follow(start, b.0 - a.0, b.1 - a.1, Edges::NONE, &others, area);
+        assert_eq!(
+            ltrb(proposed),
+            ltrb(to_px(expected, f.scale)),
+            "step ({dx}, {dy})"
+        );
+    }
+    f.send(WM_EXITSIZEMOVE, 0, 0);
+}
+
+#[test]
+fn each_sizing_edge_snaps_from_where_the_drag_started() {
+    let edges = [
+        (WMSZ_LEFT, Edges::LEFT),
+        (WMSZ_RIGHT, Edges::RIGHT),
+        (WMSZ_TOP, Edges::TOP),
+        (4, Edges::TOP | Edges::LEFT),
+        (5, Edges::TOP | Edges::RIGHT),
+        (WMSZ_BOTTOM, Edges::BOTTOM),
+        (7, Edges::BOTTOM | Edges::LEFT),
+        (WMSZ_BOTTOMRIGHT, Edges::BOTTOM | Edges::RIGHT),
+    ];
+    for (wmsz, e) in edges {
+        let f = window();
+        let (others, area) = (f.host.borrow().others.clone(), f.host.borrow().area);
+        let from = f.screen(5.0, 5.0);
+        let start = begin_drag(&f, from);
+        let now = POINT {
+            x: from.x + 9,
+            y: from.y - 7,
+        };
+        f.pointer(now);
+        let mut proposed = f.window_rect();
+        f.send(
+            WM_SIZING,
+            wmsz as WPARAM,
+            &mut proposed as *mut RECT as LPARAM,
+        );
+
+        let (a, b) = (layout_point(from, f.scale), layout_point(now, f.scale));
+        let expected = snapping::follow(start, b.0 - a.0, b.1 - a.1, e, &others, area);
+        assert_eq!(
+            ltrb(proposed),
+            ltrb(to_px(expected, f.scale)),
+            "edge {wmsz}"
+        );
+        f.send(WM_EXITSIZEMOVE, 0, 0);
+    }
+}
+
+#[test]
+fn a_rolled_up_nook_keeps_its_top_and_height_while_sized() {
+    let f = window_with(6, true, false);
+    let from = f.screen(5.0, 5.0);
+    let start_px = f.window_rect();
+    begin_drag(&f, from);
+    f.pointer(POINT {
+        x: from.x + 30,
+        y: from.y + 50,
+    });
+
+    let mut proposed = f.window_rect();
+    f.send(
+        WM_SIZING,
+        WMSZ_BOTTOMRIGHT as WPARAM,
+        &mut proposed as *mut RECT as LPARAM,
+    );
+    assert_eq!(
+        (proposed.top, proposed.bottom),
+        (start_px.top, start_px.bottom)
+    );
+    assert!(proposed.right > start_px.right);
+
+    // Only the top or bottom: nothing changes.
+    let mut proposed = f.window_rect();
+    proposed.top -= 40;
+    f.send(
+        WM_SIZING,
+        WMSZ_TOP as WPARAM,
+        &mut proposed as *mut RECT as LPARAM,
+    );
+    assert_eq!(ltrb(proposed), ltrb(start_px));
+}
+
+#[test]
+fn exit_size_move_commits_and_a_rolled_up_nook_keeps_its_open_height() {
+    let f = window_with(6, true, false);
+    let from = f.screen(5.0, 5.0);
+    begin_drag(&f, from);
+    f.send(WM_EXITSIZEMOVE, 0, 0);
+
+    let calls = f.calls();
+    let Some(Call::Commit(id, rect)) = calls.last() else {
+        panic!("no commit: {calls:?}");
+    };
+    assert_eq!(id, "nook-1");
+    assert!((rect.height - START.height).abs() < 1.0, "{rect:?}");
+    assert!((rect.x - START.x).abs() < 1.0 && (rect.width - START.width).abs() < 1.0);
+}
+
+// ---- DPI -------------------------------------------------------------------------------------------
+
+fn other_dpi(dpi: u32) -> u32 {
+    if dpi == 144 { 96 } else { 144 }
+}
+
+#[test]
+fn dpi_changed_remakes_the_surface_and_takes_the_suggested_rectangle() {
+    let f = window();
+    let new = other_dpi(f.window.probe().dpi);
+    let mut suggested = RECT {
+        left: 120,
+        top: 130,
+        right: 120 + 420,
+        bottom: 130 + 390,
+    };
+    f.send(
+        WM_DPICHANGED,
+        (new | new << 16) as WPARAM,
+        &mut suggested as *mut RECT as LPARAM,
+    );
+    let p = f.window.probe();
+    assert_eq!(p.dpi, new);
+    assert_eq!(p.surface.map(|s| (s.0, s.2)), Some((420, new)));
+    assert_eq!(ltrb(f.window_rect()), ltrb(suggested));
+}
+
+#[test]
+fn a_dpi_change_mid_animation_ends_at_the_new_title_height() {
+    let mut f = window();
+    f.window.update(&nook(6, true), items(6, false));
+    f.window.animate_roll();
+    assert!(nook_window::animating());
+    nook_window::wait_for_frame();
+    nook_window::tick_animations();
+
+    let new = other_dpi(f.window.probe().dpi);
+    let w = f.window_rect();
+    let mut suggested = RECT {
+        left: w.left,
+        top: w.top,
+        right: w.left + 400,
+        bottom: w.top + 200,
+    };
+    f.send(
+        WM_DPICHANGED,
+        (new | new << 16) as WPARAM,
+        &mut suggested as *mut RECT as LPARAM,
+    );
+    f.finish_animations();
+    let rect = f.window_rect();
+    assert_eq!(
+        rect.bottom - rect.top,
+        px(TITLE_HEIGHT, f64::from(new) / 96.0)
+    );
+    // A zero suggestion is held at the minimum and still drawn.
+    let mut zero = RECT {
+        left: 10,
+        top: 10,
+        right: 10,
+        bottom: 10,
+    };
+    f.send(
+        WM_DPICHANGED,
+        (96 | 96 << 16) as WPARAM,
+        &mut zero as *mut RECT as LPARAM,
+    );
+    assert!(
+        f.window
+            .probe()
+            .surface
+            .is_some_and(|(w, h, _)| w > 0 && h > 0)
+    );
+}
+
+// ---- the roll animation and peek --------------------------------------------------------------------
+
+#[test]
+fn the_roll_animation_ends_at_the_exact_height_and_stops() {
+    let mut f = window();
+    let open = f.window_rect();
+    f.window.update(&nook(6, true), items(6, false));
+    f.window.animate_roll();
+    assert!(f.window.probe().animating);
+    f.finish_animations();
+
+    let rect = f.window_rect();
+    assert_eq!(rect.bottom - rect.top, px(TITLE_HEIGHT, f.dpi_scale()));
+    let p = f.window.probe();
+    assert!(!p.animating && !p.peek_timer);
+    assert_eq!(p.height, TITLE_HEIGHT);
+
+    f.window.update(&nook(6, false), items(6, false));
+    f.window.animate_roll();
+    f.finish_animations();
+    assert_eq!(ltrb(f.window_rect()), ltrb(open));
+}
+
+#[test]
+fn frames_are_paced_by_the_compositor_without_a_gpu_driver() {
+    let clock = nook_window::frame_clock();
+    assert_ne!(clock, FrameClock::Sleep);
+    let started = Instant::now();
+    for _ in 0..5 {
+        nook_window::wait_for_frame();
+    }
+    // Five frames at 30 Hz or faster, and not instantly: it waited for the display (at
+    // most 500 Hz).
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(5 * 34 + 50), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(5 * 2), "{elapsed:?}");
+    assert!(gpu_drivers().is_empty(), "{:?}", gpu_drivers());
+}
+
+fn gpu_drivers() -> Vec<String> {
+    use windows_sys::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleBaseNameW};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const DRIVERS: [&str; 8] = [
+        "nvwgf2umx",
+        "nvldumdx",
+        "amdxx64",
+        "atidxx64",
+        "aticfx64",
+        "igd10iumd64",
+        "igd12umd64",
+        "igdumdim64",
+    ];
+    let mut modules = vec![std::ptr::null_mut(); 1024];
+    let mut needed = 0u32;
+    let process = unsafe { GetCurrentProcess() };
+    unsafe {
+        EnumProcessModules(
+            process,
+            modules.as_mut_ptr(),
+            (modules.len() * size_of::<usize>()) as u32,
+            &mut needed,
+        )
+    };
+    modules.truncate(needed as usize / size_of::<usize>());
+    modules
+        .iter()
+        .map(|&m| {
+            let mut name = [0u16; 260];
+            let n = unsafe { GetModuleBaseNameW(process, m, name.as_mut_ptr(), 260) };
+            String::from_utf16_lossy(&name[..n as usize]).to_lowercase()
+        })
+        .filter(|n| DRIVERS.iter().any(|d| n.starts_with(d)))
+        .collect()
+}
+
+#[test]
+fn hovering_a_rolled_up_nook_arms_the_peek_timer_and_it_peeks() {
+    let f = window_with(6, true, false);
+    assert!(!f.window.probe().peek_timer);
+    let inside = f.screen(60.0, 15.0);
+    f.pointer(inside);
+    f.send(WM_MOUSEMOVE, 0, f.client(60.0, 15.0));
+    assert!(f.window.probe().peek_timer);
+
+    std::thread::sleep(Duration::from_millis(400));
+    f.send(WM_TIMER, nook_window::PEEK_TIMER, 0);
+    let p = f.window.probe();
+    assert!(p.peeking && p.animating && !p.peek_timer);
+    f.finish_animations();
+    let rect = f.window_rect();
+    assert_eq!(
+        rect.bottom - rect.top,
+        to_px(START, f.scale).bottom - to_px(START, f.scale).top
+    );
+}
+
+// ---- clicks, keys and the wheel ----------------------------------------------------------------------
+
+#[test]
+fn the_chevron_toggles_the_roll_and_the_banner_button_hides_shared_items() {
+    let f = window_with(6, false, true);
+    let w = START.width * f.scale / f.dpi_scale();
+    let h = START.height * f.scale / f.dpi_scale();
+    f.send(WM_LBUTTONDOWN, 0, f.client(w - 1.0 - 8.0 - 11.0, 18.0));
+    f.send(WM_LBUTTONUP, 0, f.client(w - 1.0 - 8.0 - 11.0, 18.0));
+    // The "Hide them" button: bottom right, inside the banner's padding.
+    let button = f.client(w - 1.0 - 10.0 - 30.0, h - 1.0 - 6.0 - 8.0);
+    f.send(WM_LBUTTONDOWN, 0, button);
+    assert_eq!(f.calls(), vec![Call::Toggle("nook-1".into())]);
+    f.send(WM_LBUTTONUP, 0, button);
+    assert_eq!(
+        f.calls(),
+        vec![Call::Toggle("nook-1".into()), Call::HideShared]
+    );
+}
+
+#[test]
+fn a_double_click_on_an_item_opens_it_and_enter_opens_the_selection() {
+    let f = window();
+    let (x, y) = first_item_centre();
+    f.send(WM_LBUTTONDOWN, 0, f.client(x, y));
+    f.send(WM_LBUTTONUP, 0, f.client(x, y));
+    assert_eq!(f.window.probe().selected, vec![0]);
+    f.send(WM_LBUTTONDBLCLK, 0, f.client(x, y));
+    f.send(WM_KEYDOWN, 0x27, 0); // Right
+    assert_eq!(f.window.probe().selected, vec![1]);
+    f.send(WM_KEYDOWN, 0x0D, 0); // Enter
+    assert_eq!(
+        f.calls(),
+        vec![Call::Open(vec![path(0)]), Call::Open(vec![path(1)])]
+    );
+}
+
+#[test]
+fn a_right_click_on_the_title_or_empty_space_opens_the_nook_menu_but_not_on_an_item() {
+    let f = window_with(2, false, false);
+    let (x, y) = first_item_centre();
+    f.send(WM_RBUTTONUP, 0, f.client(x, y));
+    assert!(f.calls().is_empty());
+
+    let h = START.height * f.scale / f.dpi_scale();
+    f.send(WM_RBUTTONUP, 0, f.client(100.0, h - 30.0));
+    let at = f.screen(100.0, h - 30.0);
+    assert_eq!(f.calls(), vec![Call::Menu("nook-1".into(), (at.x, at.y))]);
+}
+
+#[test]
+fn the_wheel_scrolls_within_range() {
+    let f = window_with(40, false, false);
+    let notch_down = ((-120i32 as u16 as u32) << 16) as WPARAM;
+    f.send(WM_MOUSEWHEEL, notch_down, 0);
+    let one = f.window.probe().scroll;
+    assert!(one > 0.0);
+    for _ in 0..200 {
+        f.send(WM_MOUSEWHEEL, notch_down, 0);
+    }
+    let max = f.window.probe().scroll;
+    assert!(max > one);
+    f.send(WM_MOUSEWHEEL, ((120u32) << 16) as WPARAM, 0);
+    assert!((f.window.probe().scroll - (max - one)).abs() < 1e-6);
+}
