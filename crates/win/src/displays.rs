@@ -14,6 +14,7 @@ use windows_sys::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
     GetDpiForSystem, GetThreadDpiAwarenessContext, MDT_EFFECTIVE_DPI,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows_sys::core::BOOL;
 
 /// The DPI Windows means by 100%.
@@ -65,7 +66,7 @@ pub fn current(scale: f64) -> Vec<Display> {
                 id: String::from_utf16_lossy(&info.szDevice[..len]),
                 bounds: from_px(info.monitorInfo.rcMonitor, scale),
                 work_area: from_px(info.monitorInfo.rcWork, scale),
-                is_primary: info.monitorInfo.dwFlags & 1 != 0, // MONITORINFOF_PRIMARY
+                is_primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
             }
         })
         .collect()
@@ -90,9 +91,10 @@ pub fn is_per_monitor_v2() -> bool {
     }
 }
 
-/// A layout rectangle in physical pixels, each edge rounded to the nearest pixel.
+/// A layout rectangle in physical pixels, each edge rounded to the nearest pixel, halves
+/// upwards on both sides of zero so a rectangle keeps its size wherever it is.
 pub fn to_px(r: Rect, scale: f64) -> RECT {
-    let px = |v: f64| (v * scale).round() as i32;
+    let px = |v: f64| (v * scale + 0.5).floor() as i32;
     RECT {
         left: px(r.x),
         top: px(r.y),

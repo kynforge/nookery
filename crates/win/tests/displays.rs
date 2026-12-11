@@ -2,9 +2,38 @@
 
 use nookery_core::model::Rect;
 use nookery_win::displays;
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetThreadDpiAwarenessContext,
+};
+
+/// Test executables have no manifest, so they start DPI-unaware and Windows would hand
+/// them scaled figures. Each test runs this thread Per-Monitor v2, as nookery.exe runs.
+fn per_monitor_v2() {
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    assert!(displays::is_per_monitor_v2());
+}
+
+/// What Windows itself says the DPI of the monitor nearest a rectangle is.
+fn real_dpi(r: RECT) -> u32 {
+    let (mut x, mut y) = (0u32, 0u32);
+    let hr = unsafe {
+        GetDpiForMonitor(
+            MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST),
+            MDT_EFFECTIVE_DPI,
+            &mut x,
+            &mut y,
+        )
+    };
+    assert!(hr >= 0);
+    x
+}
 
 #[test]
 fn monitors_are_reported_with_one_primary() {
+    per_monitor_v2();
     let displays = displays::current(1.0);
 
     assert!(!displays.is_empty());
@@ -18,6 +47,7 @@ fn monitors_are_reported_with_one_primary() {
 
 #[test]
 fn monitors_are_scaled_into_layout_units() {
+    per_monitor_v2();
     let at_one = displays::current(1.0);
     let at_two = displays::current(2.0);
 
@@ -31,14 +61,18 @@ fn monitors_are_scaled_into_layout_units() {
 
 #[test]
 fn the_system_scale_is_at_least_one() {
+    per_monitor_v2();
     assert!(displays::system_scale() >= 1.0);
 }
 
 #[test]
 fn every_monitor_has_a_dpi() {
+    per_monitor_v2();
     for d in displays::current(1.0) {
-        let dpi = displays::monitor_dpi(displays::to_px(d.bounds, 1.0));
+        let px = displays::to_px(d.bounds, 1.0);
+        let dpi = displays::monitor_dpi(px);
         assert!(dpi >= 96, "{} reports {dpi} dpi", d.id);
+        assert_eq!(dpi, real_dpi(px), "{}", d.id);
     }
     // A rectangle on no monitor still gets the nearest one's DPI.
     let far = Rect {
@@ -54,6 +88,7 @@ const SCALES: [f64; 4] = [1.0, 1.25, 1.5, 1.75];
 
 #[test]
 fn layout_rectangles_round_trip_through_pixels_within_one_pixel() {
+    per_monitor_v2();
     let rects = [
         Rect {
             x: 0.0,
@@ -103,7 +138,7 @@ fn layout_rectangles_round_trip_through_pixels_within_one_pixel() {
 
 #[test]
 fn pixel_rectangles_round_trip_exactly() {
-    use windows_sys::Win32::Foundation::RECT;
+    per_monitor_v2();
     let rects = [
         RECT {
             left: 0,
@@ -133,5 +168,22 @@ fn pixel_rectangles_round_trip_exactly() {
                 "at {scale}"
             );
         }
+    }
+}
+
+#[test]
+fn halves_round_the_same_way_on_both_sides_of_zero() {
+    per_monitor_v2();
+    for x in [-0.5, 0.5] {
+        let r = Rect {
+            x,
+            y: x,
+            width: 1.0,
+            height: 1.0,
+        };
+        let px = displays::to_px(r, 1.0);
+        assert_eq!(px.right - px.left, 1, "at x = {x}");
+        assert_eq!(px.bottom - px.top, 1, "at y = {x}");
+        assert_eq!(px.left, (x + 0.5) as i32, "at x = {x}");
     }
 }
