@@ -108,6 +108,10 @@ pub fn tidy_note(shared: usize) -> String {
     note
 }
 
+/// Above the plan when the desktop changed before Tidy could run.
+pub const DESKTOP_CHANGED_NOTICE: &str =
+    "Your desktop changed, so nothing was tidied yet. This is the plan as it is now.";
+
 /// "All tidy"'s line: `items` in `nooks` nooks.
 pub fn tidy_done_body(items: usize, nooks: usize) -> String {
     format!(

@@ -187,6 +187,18 @@ fn main() {
             tidy_the_plan_follows_the_status_and_keys_work,
         ),
         (
+            "tidy_sends_one_tidy_until_its_outcome",
+            tidy_sends_one_tidy_until_its_outcome,
+        ),
+        (
+            "tidy_a_changed_desktop_shows_the_new_plan_and_says_so",
+            tidy_a_changed_desktop_shows_the_new_plan_and_says_so,
+        ),
+        (
+            "tidy_asked_for_again_while_all_tidy_keeps_undo",
+            tidy_asked_for_again_while_all_tidy_keeps_undo,
+        ),
+        (
             "welcome_sends_welcomed_once_however_it_closes",
             welcome_sends_welcomed_once_however_it_closes,
         ),
@@ -1770,4 +1782,74 @@ fn welcome_sends_welcomed_once_however_it_closes() {
     windows.open(Kind::Welcome).unwrap();
     windows.close_all();
     assert_eq!(welcomed(&sent), 1);
+}
+
+fn tidy_sends_one_tidy_until_its_outcome() {
+    let (windows, w, sent) = tidy_with(loose_status());
+    tap(&w, "Tidy my desktop");
+    assert!(w.global::<TidyModel>().get_busy());
+    assert_eq!(
+        control(&w, "Tidy my desktop").unwrap().accessible_enabled(),
+        Some(false),
+        "the button is off while it waits"
+    );
+    // Enter and the button's own callback do nothing meanwhile.
+    key(&w, Key::Return);
+    w.global::<TidyModel>().invoke_tidy();
+    assert_eq!(*sent.borrow(), [Command::Tidy]);
+
+    windows.answered(&Outcome::NothingToDo);
+    pump();
+    assert!(!w.global::<TidyModel>().get_busy());
+    key(&w, Key::Return);
+    assert_eq!(*sent.borrow(), [Command::Tidy, Command::Tidy]);
+}
+
+fn tidy_a_changed_desktop_shows_the_new_plan_and_says_so() {
+    let (windows, w, sent) = tidy_with(loose_status());
+    tap(&w, "Tidy my desktop");
+    // The main process tells the plan as it is now, then refuses.
+    let mut more = loose_status();
+    more.tidy.rows[0].1 = 4;
+    more.tidy.loose = 7;
+    windows.show_status(more);
+    windows.answered(&Outcome::Refused(
+        nookery_ui::windows::DESKTOP_CHANGED.into(),
+    ));
+    pump();
+    let m = w.global::<TidyModel>();
+    assert_eq!(m.get_state(), "plan");
+    assert_eq!(
+        m.get_body(),
+        "Nookery will sort your 7 desktop items like this:"
+    );
+    assert_eq!(m.get_notice(), nookery_ui::words::DESKTOP_CHANGED_NOTICE);
+    assert!(
+        ElementHandle::find_by_accessible_label(&w, nookery_ui::words::DESKTOP_CHANGED_NOTICE)
+            .next()
+            .is_some(),
+        "read out"
+    );
+    // Tidy again goes ahead, and the notice goes.
+    tap(&w, "Tidy my desktop");
+    assert_eq!(*sent.borrow(), [Command::Tidy, Command::Tidy]);
+    assert_eq!(w.global::<TidyModel>().get_notice(), "");
+    // Another refusal says nothing about the desktop.
+    windows.answered(&Outcome::Refused("no monitor was reported".into()));
+    pump();
+    assert_eq!(w.global::<TidyModel>().get_notice(), "");
+}
+
+fn tidy_asked_for_again_while_all_tidy_keeps_undo() {
+    let (windows, w, _sent) = tidy_with(loose_status());
+    tap(&w, "Tidy my desktop");
+    windows.show_status(tidied_status());
+    windows.answered(&Outcome::Done);
+    pump();
+
+    windows.open(Kind::Tidy).unwrap();
+    pump();
+
+    assert_eq!(w.global::<TidyModel>().get_state(), "done");
+    assert!(control(&w, "Undo").is_some());
 }

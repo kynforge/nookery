@@ -1813,11 +1813,13 @@ fn without_the_ui_tidy_my_desktop_shows_no_dialog_and_the_tray_says_so() {
     assert_eq!(run_command(hwnd, COMMAND_OPEN_TIDY), REFUSED);
 
     assert!(
-        notifications(&sb).contains("Nookery couldn't open that window"),
+        notifications(&sb).contains(
+            "Nookery couldn't open Tidy my desktop: Choose Tidy my desktop… from the tray icon to try again."
+        ),
         "{}",
         notifications(&sb)
     );
-    assert!(log_text(&sb).contains("Couldn't start the settings window."));
+    assert!(log_text(&sb).contains("Couldn't start the UI process."));
     std::thread::sleep(Duration::from_millis(500));
     assert!(dialogs(app.pid()).is_empty(), "no dialog");
     // Nothing was tidied, and the app still answers.
@@ -1985,7 +1987,7 @@ fn status_counts_match_the_layout_and_desktop_and_each_change_reports_one() {
 }
 
 #[test]
-fn undo_is_refused_after_a_tidy_that_tidied_nothing_or_any_change_since() {
+fn a_tidy_that_tidied_nothing_keeps_undo_and_any_change_since_forgets_it() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let sb = sandbox();
     no_nooks(&sb);
@@ -1995,10 +1997,9 @@ fn undo_is_refused_after_a_tidy_that_tidied_nothing_or_any_change_since() {
 
     assert_eq!(run_command(hwnd, COMMAND_TIDY), DONE);
     assert!(status(&sb, hwnd).contains("can_undo=true"));
-    // A Tidy that tidies nothing forgets the one before.
+    // A Tidy that tidies nothing changes nothing: the one before can still be undone.
     assert_eq!(run_command(hwnd, COMMAND_TIDY), NOTHING_TO_DO);
-    assert!(status(&sb, hwnd).contains("can_undo=false"));
-    assert_eq!(run_command(hwnd, COMMAND_UNDO_TIDY), NO_UNDO);
+    assert!(status(&sb, hwnd).contains("can_undo=true"));
     assert!(eventually(Duration::from_secs(5), || layout(&sb)
         .is_some_and(|l| l.nooks.len() == 3)));
 

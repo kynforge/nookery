@@ -22,6 +22,10 @@ export global TidyModel {
     in property <[TidyRow]> rows;
     in property <string> note;
     in property <bool> can-undo;
+    // A Tidy waits for its outcome: "Tidy my desktop" and Enter do nothing meanwhile.
+    in property <bool> busy;
+    // Why the plan is shown again (the desktop changed), or "".
+    in property <string> notice;
     // "Tidy my desktop".
     callback tidy();
     // "New empty nook", or Welcome's "Start with an empty nook".
@@ -80,7 +84,9 @@ export component TidyContent inherits FocusScope {
     }
     function primary() {
         if TidyModel.state == "plan" {
-            TidyModel.tidy();
+            if !TidyModel.busy {
+                TidyModel.tidy();
+            }
         } else {
             TidyModel.close();
         }
@@ -115,6 +121,16 @@ export component TidyContent inherits FocusScope {
             padding-top: 10px;
             SecondaryText {
                 text: TidyModel.body;
+            }
+        }
+        if TidyModel.notice != "": VerticalLayout {
+            padding-top: 10px;
+            Text {
+                text: TidyModel.notice;
+                wrap: word-wrap;
+                font-weight: 600;
+                color: Palette.foreground;
+                accessible-role: text;
             }
         }
         if TidyModel.state == "plan": VerticalLayout {
@@ -152,6 +168,7 @@ export component TidyContent inherits FocusScope {
             if TidyModel.state == "plan": Button {
                 text: "Tidy my desktop";
                 primary: true;
+                enabled: !TidyModel.busy;
                 min-width: 150px;
                 clicked => {
                     TidyModel.tidy();

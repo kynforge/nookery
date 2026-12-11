@@ -144,6 +144,11 @@ pub struct Windows {
     unanswered: Rc<RefCell<VecDeque<Option<Kind>>>>,
     /// Tidy and Welcome show "All tidy": their Tidy ran.
     tidy_done: Cell<[bool; 3]>,
+    /// Tidy and Welcome wait for their Tidy's outcome: no second Tidy meanwhile.
+    tidy_busy: Cell<[bool; 3]>,
+    /// The main process refused their Tidy because the desktop changed: they say so above
+    /// the new plan.
+    tidy_replanned: Cell<[bool; 3]>,
     /// A title typed and not saved yet: (nook id, text).
     title_draft: RefCell<Option<(String, String)>>,
     /// A page asked for that Settings can't show yet (it isn't made, or the nook isn't in a
@@ -183,6 +188,8 @@ impl Windows {
             ahead: RefCell::new(HashMap::new()),
             unanswered,
             tidy_done: Cell::new([false; 3]),
+            tidy_busy: Cell::new([false; 3]),
+            tidy_replanned: Cell::new([false; 3]),
             title_draft: RefCell::new(None),
             pending_page: RefCell::new(None),
             me: me.clone(),
@@ -206,12 +213,14 @@ impl Windows {
     /// `Status`.
     pub fn answered(&self, outcome: &Outcome) {
         let asked = self.unanswered.borrow_mut().pop_front().flatten();
-        if let Some(kind) = asked
-            && *outcome == Outcome::Done
-        {
-            let mut done = self.tidy_done.get();
-            done[kind.index()] = true;
-            self.tidy_done.set(done);
+        if let Some(kind) = asked {
+            set(&self.tidy_busy, kind, false);
+            set(&self.tidy_done, kind, *outcome == Outcome::Done);
+            set(
+                &self.tidy_replanned,
+                kind,
+                matches!(outcome, Outcome::Refused(why) if why == DESKTOP_CHANGED),
+            );
             self.fill_tidy(kind);
         }
         let left = self.unanswered.borrow().len();
@@ -342,6 +351,16 @@ impl Windows {
             )));
             m.set_note(view.note.as_str().into());
             m.set_can_undo(view.can_undo);
+            m.set_busy(self.tidy_busy.get()[kind.index()]);
+            m.set_notice(
+                if self.tidy_replanned.get()[kind.index()] && view.state != present::TidyState::Done
+                {
+                    crate::words::DESKTOP_CHANGED_NOTICE
+                } else {
+                    ""
+                }
+                .into(),
+            );
         });
     }
 
@@ -350,10 +369,17 @@ impl Windows {
         let me = self.me.clone();
         m.on_tidy(move || {
             if let Some(w) = me.upgrade() {
+                // One Tidy at a time: the next waits for this one's outcome.
+                if w.tidy_busy.get()[kind.index()] {
+                    return;
+                }
+                set(&w.tidy_busy, kind, true);
+                set(&w.tidy_replanned, kind, false);
                 w.send(Command::Tidy);
                 if let Some(last) = w.unanswered.borrow_mut().back_mut() {
                     *last = Some(kind);
                 }
+                w.fill_tidy(kind);
             }
         });
         let me = self.me.clone();
@@ -734,11 +760,13 @@ impl Windows {
             made[i] += 1;
             self.made.set(made);
         }
-        // Each time it opens, Tidy (and Welcome) starts at its plan.
+        // Each time it opens, Tidy (and Welcome) starts at its plan; asked for again while
+        // open, it stays as it is ("All tidy" keeps its Undo).
         if kind != Kind::Settings {
-            let mut done = self.tidy_done.get();
-            done[i] = false;
-            self.tidy_done.set(done);
+            if !self.is_open(kind) {
+                set(&self.tidy_done, kind, false);
+                set(&self.tidy_replanned, kind, false);
+            }
             self.fill_tidy(kind);
             match &self.slots.borrow()[i] {
                 Some(Slot::Tidy(w)) => w.invoke_focus_content(),
@@ -901,6 +929,17 @@ impl Windows {
             .map(|s| f(s.window()))
     }
 }
+
+/// Sets `kind`'s flag in `flags`.
+fn set(flags: &Cell<[bool; 3]>, kind: Kind, value: bool) {
+    let mut all = flags.get();
+    all[kind.index()] = value;
+    flags.set(all);
+}
+
+/// The main process's `Refused` text when the desktop changed since the plan Tidy showed
+/// (its `app::DESKTOP_CHANGED`).
+pub const DESKTOP_CHANGED: &str = "the desktop changed";
 
 /// A slider's percent, as the main process takes it (it clamps and rounds again).
 fn percent(t: i32) -> u8 {

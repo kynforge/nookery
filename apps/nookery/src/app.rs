@@ -40,9 +40,10 @@
 //! Settings, or a left-click on the icon), a nook's menu, a second start, or the UI itself.
 //! Its commands arrive at the hidden window (`WM_UI`) and run when the app is free, as the
 //! tray's do; each new [`Status`] is sent to it from `on_status_changed`. If the UI can't be
-//! started, the tray says so ("Nookery couldn't open that window") and the log has the code:
-//! the main process itself shows no dialog. Welcome opens at the start when Nookery hasn't
-//! welcomed anyone yet, or when there are no nooks and the start isn't `--background`.
+//! started, the tray says which window ("Nookery couldn't open its Welcome window") and the
+//! log has the code: the main process itself shows no dialog. Welcome opens at the start
+//! when Nookery hasn't welcomed anyone yet, or when there are no nooks and the start isn't
+//! `--background`.
 //!
 //! Still to come with the ship plan: Start with Windows and the 0.1.4 import, refused here
 //! until then.
@@ -158,6 +159,8 @@ const TEST_MENU_CLOSE_TIMER: usize = 5;
 /// builds one status. Runs only while a change waits to be told.
 const STATUS_TIMER: usize = 7;
 const STATUS_MS: u32 = 50;
+/// Tidy's refusal when the desktop changed since its plan was told (the UI shows the new plan).
+pub const DESKTOP_CHANGED: &str = "the desktop changed";
 /// The longest nook title, in characters.
 const MAX_TITLE: usize = 256;
 
@@ -698,7 +701,7 @@ pub struct App {
     next_listener: u64,
     /// The loose count the listeners last heard, so a desktop-only change that alters it is
     /// told too.
-    last_loose: Option<usize>,
+    last_plan: Option<TidyPlan>,
     /// A change waits for [`STATUS_TIMER`] to be told to the listeners.
     status_waiting: bool,
     /// Only looks changed since the listeners last heard: the last status, with the looks
@@ -771,6 +774,12 @@ impl App {
                     if let Some(l) = pending.borrow_mut().take() {
                         save_layout_to(&layout_path, &l);
                     }
+                    // Development builds: a sandbox test declines the prompt without one.
+                    #[cfg(debug_assertions)]
+                    if declines_admin() {
+                        log::line("Admin helper declined (test).");
+                        return false;
+                    }
                     let outcome = elevated::run(&exe, hide, show, &log::report);
                     log::line(&format!(
                         "Admin helper (hide {}, show {}): {outcome:?}.",
@@ -842,7 +851,7 @@ impl App {
                 before_tidy: None,
                 status_listeners: Vec::new(),
                 next_listener: 0,
-                last_loose: None,
+                last_plan: None,
                 status_waiting: false,
                 status_looks_only: false,
                 last_status: None,
@@ -889,12 +898,10 @@ impl App {
             let events = std::mem::take(&mut *self.events.borrow_mut());
             if events.is_empty() {
                 if any_change {
-                    // Undo only undoes the latest Tidy with nothing changed since.
-                    if self
-                        .before_tidy
-                        .as_ref()
-                        .is_some_and(|(_, after)| after != self.engine.layout())
-                    {
+                    // Undo only undoes the latest Tidy with nothing changed since, looks apart.
+                    if self.before_tidy.as_ref().is_some_and(|(_, after)| {
+                        without_looks(after) != without_looks(self.engine.layout())
+                    }) {
                         self.before_tidy = None;
                     }
                     self.status_changed();
@@ -1062,11 +1069,11 @@ impl App {
             self.after_engine();
             desktop_changed = true;
         }
-        // A file arriving or going on the desktop changes the loose count without changing
-        // the layout: the listeners hear of it too.
+        // A file arriving or going on the desktop changes Tidy's plan without changing the
+        // layout: the listeners hear of it too.
         if desktop_changed
             && !self.status_listeners.is_empty()
-            && self.last_loose != Some(self.engine.loose_items().len())
+            && self.last_plan.as_ref() != Some(&self.tidy_plan())
         {
             self.status_changed();
         }
@@ -1127,6 +1134,7 @@ impl App {
                                     sender.send_latest(nookery_ipc::ToUi::Status(status.clone()))
                                 })));
                             // What it was greeted with, so a change of looks is told cheaply.
+                            self.last_plan = Some(greeted.tidy.clone());
                             self.last_status = Some(greeted);
                         }
                     }
@@ -1165,6 +1173,7 @@ impl App {
     /// Opens a window of the UI process, starting it if needed. If it can't start, "Tidy my
     /// desktop…" falls back to its task dialog.
     fn open_window(&mut self, window: WindowRequest) -> Outcome {
+        let window_for_notice = window.clone();
         if self.closed {
             return Outcome::Refused("Nookery is closing".to_owned());
         }
@@ -1175,15 +1184,13 @@ impl App {
             Ok(()) => Outcome::Started,
             Err(e) => {
                 log::report(
-                    "Couldn't start the settings window.",
+                    "Couldn't start the UI process.",
                     e.raw_os_error().map(|c| c as u32),
                 );
                 // No dialog of the main process stands in for it.
-                self.notify(
-                    "Nookery couldn't open that window",
-                    "Try again. If it keeps happening, reinstalling Nookery should fix it.",
-                );
-                Outcome::Refused("the settings window couldn't start".to_owned())
+                let (title, body) = couldnt_open(&window_for_notice);
+                self.notify(title, body);
+                Outcome::Refused("the window couldn't start".to_owned())
             }
         }
     }
@@ -2427,6 +2434,7 @@ impl App {
         self.status_listeners.retain(|(i, _)| *i != id);
         if self.status_listeners.is_empty() {
             self.last_status = None;
+            self.last_plan = None;
         }
     }
 
@@ -2439,7 +2447,21 @@ impl App {
             return;
         }
         self.status_waiting = true;
-        unsafe { SetTimer(self.hwnd, STATUS_TIMER, STATUS_MS, None) };
+        unsafe { SetTimer(self.hwnd, STATUS_TIMER, self.status_ms(), None) };
+    }
+
+    /// [`STATUS_MS`]; a development build's sandbox can wait longer
+    /// (`NOOKERY_TEST_STATUS_MS`), so a test can act before a change is told.
+    fn status_ms(&self) -> u32 {
+        #[cfg(debug_assertions)]
+        if self.sandbox
+            && let Some(ms) = std::env::var("NOOKERY_TEST_STATUS_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        {
+            return ms;
+        }
+        STATUS_MS
     }
 
     /// Tells the listeners a fresh status now, if a change waits.
@@ -2465,7 +2487,7 @@ impl App {
             }
             _ => self.status(),
         };
-        self.last_loose = Some(status.loose);
+        self.last_plan = Some(status.tidy.clone());
         for (_, f) in &mut self.status_listeners {
             f(&status);
         }
@@ -2483,7 +2505,7 @@ impl App {
         } else if !self.status_waiting {
             self.status_waiting = true;
             self.status_looks_only = true;
-            unsafe { SetTimer(self.hwnd, STATUS_TIMER, STATUS_MS, None) };
+            unsafe { SetTimer(self.hwnd, STATUS_TIMER, self.status_ms(), None) };
         }
     }
 
@@ -2552,12 +2574,27 @@ impl App {
     }
 
     /// `NookManager.Tidy`: every loose item goes into a nook for its category, asking for
-    /// admin once if shared ones need it. The layout before is kept for Undo.
+    /// admin once if shared ones need it. The layout before is kept for Undo. Whatever it
+    /// comes to, the listeners hear the status after it.
     fn tidy(&mut self) -> Outcome {
         // Its Undo puts back the layout as it stands, looks set ahead included.
         self.commit_looks();
-        // Whatever happens, an older Tidy can't be undone after this one.
-        self.before_tidy = None;
+        let outcome = self.tidy_now();
+        self.status_changed();
+        outcome
+    }
+
+    fn tidy_now(&mut self) -> Outcome {
+        // Tidy does what its window showed, or nothing: a desktop changed since the last plan
+        // told is refused, and the status that follows shows the plan as it is now.
+        if self
+            .last_plan
+            .as_ref()
+            .is_some_and(|told| *told != self.tidy_plan())
+        {
+            log::line("The desktop changed since Tidy's plan was shown, so nothing was tidied.");
+            return Outcome::Refused(DESKTOP_CHANGED.to_owned());
+        }
         let loose = self.engine.loose_items();
         if loose.is_empty() {
             return Outcome::NothingToDo;
@@ -2567,6 +2604,8 @@ impl App {
             return Outcome::Refused("no monitor was reported".to_owned());
         };
         let before = self.engine.layout().clone();
+        // An older Tidy can't be undone after this one.
+        self.before_tidy = None;
         // Tidy's new nooks take the default look, as new nooks do.
         let look = self.settings.default_look;
         self.change(
@@ -2586,17 +2625,15 @@ impl App {
         if self.hidden {
             self.toggle_hidden();
         }
-        // So `can_undo` is told.
-        self.status_changed();
         Outcome::Done
     }
 
     /// `NookManager.Undo`: the layout goes back to before the last Tidy, once what it added
-    /// can leave its nooks (shared items need Windows' OK to show again).
+    /// can leave its nooks (shared items need Windows' OK to show again). Looks changed since
+    /// stay: Undo puts back where things were, not how the nooks look.
     fn undo_tidy(&mut self) -> Outcome {
-        // Looks changed since the Tidy are a change like any other: no Undo after them.
         self.commit_looks();
-        let Some((before, _)) = self.before_tidy.take() else {
+        let Some(before) = self.before_tidy.as_ref().map(|(b, _)| b.clone()) else {
             return Outcome::NoUndo;
         };
         let had = before.claimed();
@@ -2609,11 +2646,21 @@ impl App {
             .map(|p| p.as_str().to_owned())
             .collect();
         if !self.engine.ensure_releasable(&added) {
+            // Nothing changed: Undo can be tried again.
             self.after_engine();
+            self.status_changed();
             self.notify(SHARED_STAY_PUT.0, SHARED_STAY_PUT.1);
             return Outcome::SharedStayPut;
         }
-        self.change(|_| before, false);
+        self.before_tidy = None;
+        let looks: HashMap<String, Looks> = self
+            .engine
+            .layout()
+            .nooks
+            .iter()
+            .map(|n| (n.id.clone(), Looks::of(n)))
+            .collect();
+        self.change(|_| with_looks(&before, &looks), false);
         log::line("Undid the last Tidy.");
         Outcome::Done
     }
@@ -3078,6 +3125,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_ENDSESSION => {
             if wparam != 0 {
+                // Looks set ahead go in too, if the app is free; if not, only they can be lost.
+                if let Some(app) = app()
+                    && let Ok(mut a) = app.try_borrow_mut()
+                {
+                    a.commit_looks();
+                }
                 flush_pending_save();
                 flag(|i| &i.end_session);
                 unsafe { EndMenu() };
@@ -3522,6 +3575,49 @@ fn menu_kind(path: &str) -> String {
 }
 
 /// The layout with the looks set ahead put in.
+/// Development builds, sandbox only: `NOOKERY_TEST_ADMIN=decline` answers "no" to every
+/// admin prompt, so a test sees what a declined prompt does without raising one.
+#[cfg(debug_assertions)]
+fn declines_admin() -> bool {
+    std::env::var_os("NOOKERY_SANDBOX").is_some()
+        && std::env::var("NOOKERY_TEST_ADMIN").is_ok_and(|v| v == "decline")
+}
+
+/// The tray's notice when the UI process can't start for `window`: which window, and how to
+/// try again.
+fn couldnt_open(window: &WindowRequest) -> (&'static str, &'static str) {
+    match window {
+        WindowRequest::Welcome => (
+            "Nookery couldn't open its Welcome window",
+            "Choose Tidy my desktop… from the tray icon to try again.",
+        ),
+        WindowRequest::Tidy => (
+            "Nookery couldn't open Tidy my desktop",
+            "Choose Tidy my desktop… from the tray icon to try again.",
+        ),
+        _ => (
+            "Nookery couldn't open its settings",
+            "Choose Settings from the tray icon to try again.",
+        ),
+    }
+}
+
+/// The layout with every nook's looks left out: looks changed after a Tidy don't stop its
+/// Undo, which keeps them.
+fn without_looks(layout: &Layout) -> Layout {
+    let mut layout = layout.clone();
+    let plain = Looks {
+        look: Look::default(),
+        tint: NookTint::None,
+        gradient: None,
+        transparency: 0,
+    };
+    for n in &mut layout.nooks {
+        plain.put(n);
+    }
+    layout
+}
+
 fn with_looks(layout: &Layout, looks: &HashMap<String, Looks>) -> Layout {
     let mut layout = layout.clone();
     for n in &mut layout.nooks {

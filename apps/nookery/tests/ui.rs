@@ -153,6 +153,7 @@ mod tests {
     const TEST_NOOK_SETTINGS: u32 = WM_APP + 46;
     const TEST_UI_PID: u32 = WM_APP + 47;
     const TEST_TRAY_TIDY: u32 = WM_APP + 48;
+    const TEST_STATUS: u32 = WM_APP + 44;
     const COMMAND_NEW_NOOK: usize = 0;
     const COMMAND_TIDY: usize = 3;
     const COMMAND_EXIT: usize = 7;
@@ -180,6 +181,22 @@ mod tests {
             (
                 "looks_are_told_at_once_and_go_in_with_the_next_change",
                 looks_are_told_at_once_and_go_in_with_the_next_change,
+            ),
+            (
+                "a_second_tidy_does_nothing_and_keeps_the_first_ones_undo",
+                a_second_tidy_does_nothing_and_keeps_the_first_ones_undo,
+            ),
+            (
+                "looks_changed_after_a_tidy_keep_its_undo",
+                looks_changed_after_a_tidy_keep_its_undo,
+            ),
+            (
+                "a_tidy_after_the_desktop_changed_is_refused_with_the_new_plan",
+                a_tidy_after_the_desktop_changed_is_refused_with_the_new_plan,
+            ),
+            (
+                "an_undo_windows_wont_allow_yet_can_be_tried_again",
+                an_undo_windows_wont_allow_yet_can_be_tried_again,
             ),
             (
                 "a_first_start_opens_welcome",
@@ -836,6 +853,158 @@ mod tests {
             (n.gradient, n.look, n.transparency),
             (Some(Gradient::Aurora), Look::Neon, 40)
         );
+        sb.release_all(app);
+    }
+
+    /// The last `Status` stub `pid` got before its outcome for `seq`.
+    fn status_before(sb: &Sandbox, pid: u32, seq: u32) -> Value {
+        outcome(sb, pid, seq);
+        let got = received(sb, pid);
+        let at = got
+            .iter()
+            .position(|m| m["type"] == "Outcome" && m["Seq"] == seq)
+            .unwrap();
+        got[..at]
+            .iter()
+            .rev()
+            .find(|m| m["type"] == "Status")
+            .cloned()
+            .expect("a status before the outcome")
+    }
+
+    fn a_second_tidy_does_nothing_and_keeps_the_first_ones_undo() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        sb.file("loose.txt");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        send(&sb, pid, 1, Command::Tidy);
+        send(&sb, pid, 2, Command::Tidy);
+
+        assert_eq!(outcome(&sb, pid, 1), "Done");
+        assert_eq!(outcome(&sb, pid, 2), "NothingToDo");
+        assert_eq!(status_before(&sb, pid, 2)["CanUndo"], true);
+        send(&sb, pid, 3, Command::UndoTidy);
+        assert_eq!(outcome(&sb, pid, 3), "Done");
+        sb.layout_when(|l| l.nooks.len() == 2);
+        sb.release_all(app);
+    }
+
+    fn looks_changed_after_a_tidy_keep_its_undo() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        sb.file("loose.txt");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+        send(&sb, pid, 1, Command::Tidy);
+        assert_eq!(outcome(&sb, pid, 1), "Done");
+
+        send(
+            &sb,
+            pid,
+            2,
+            Command::SetNook {
+                id: "group".into(),
+                change: NookChange::Transparency(70),
+            },
+        );
+        assert_eq!(outcome(&sb, pid, 2), "Done");
+        assert_eq!(status_before(&sb, pid, 2)["CanUndo"], true);
+        send(&sb, pid, 3, Command::UndoTidy);
+
+        assert_eq!(outcome(&sb, pid, 3), "Done");
+        // Back to the group and the folder view, and the group keeps its new looks.
+        let layout = sb.layout_when(|l| l.nooks.len() == 2 && l.nooks[0].transparency == 70);
+        assert!(
+            layout.nooks[0]
+                .items
+                .iter()
+                .all(|p| !p.ends_with("loose.txt"))
+        );
+        sb.release_all(app);
+    }
+
+    fn a_tidy_after_the_desktop_changed_is_refused_with_the_new_plan() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        sb.file("loose.txt");
+        // Statuses wait long enough for the test to act before the change is told.
+        let app = sb.start(&[("NOOKERY_TEST_STATUS_MS", "4000")]);
+        let pid = app.open_settings(&sb);
+        assert!(eventually(Duration::from_secs(5), || received(&sb, pid)
+            .iter()
+            .any(|m| m["type"] == "Status" && m["Tidy"]["Loose"] == 1)));
+
+        sb.file("arrived.txt");
+        assert!(
+            eventually(Duration::from_secs(3), || {
+                app.ask(TEST_STATUS, 0);
+                fs::read_to_string(sb.data("test-status.txt"))
+                    .unwrap_or_default()
+                    .contains(" loose=2 ")
+            }),
+            "the app saw it"
+        );
+        assert!(
+            !received(&sb, pid)
+                .iter()
+                .any(|m| m["type"] == "Status" && m["Tidy"]["Loose"] == 2),
+            "not yet told"
+        );
+        send(&sb, pid, 1, Command::Tidy);
+
+        assert_eq!(outcome(&sb, pid, 1)["Refused"], "the desktop changed");
+        assert_eq!(status_before(&sb, pid, 1)["Tidy"]["Loose"], 2);
+        assert_eq!(sb.layout_when(|_| true).nooks.len(), 2, "nothing tidied");
+        // The window shows the new plan: Tidy goes ahead.
+        send(&sb, pid, 2, Command::Tidy);
+        assert_eq!(outcome(&sb, pid, 2), "Done");
+        sb.release_all(app);
+    }
+
+    fn an_undo_windows_wont_allow_yet_can_be_tried_again() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        let shared = sb.path().join("shared").join("shared.txt");
+        fs::write(&shared, "x").unwrap();
+        let app = sb.start(&[("NOOKERY_TEST_ADMIN", "decline")]);
+        let pid = app.open_settings(&sb);
+        send(&sb, pid, 1, Command::Tidy);
+        assert_eq!(outcome(&sb, pid, 1), "Done");
+        assert!(eventually(Duration::from_secs(5), || hider::is_hidden(
+            shared.to_str().unwrap()
+        )));
+
+        // Windows won't let it show again without admin rights, and the prompt is declined.
+        let deny = |on: bool| {
+            let file = shared.to_str().unwrap();
+            let args: &[&str] = if on {
+                &[file, "/deny", "*S-1-1-0:(WA)"]
+            } else {
+                &[file, "/remove:d", "*S-1-1-0"]
+            };
+            assert!(
+                Process::new("icacls")
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        deny(true);
+        send(&sb, pid, 2, Command::UndoTidy);
+        let refused = outcome(&sb, pid, 2);
+        deny(false);
+        assert_eq!(refused, "SharedStayPut");
+        assert_eq!(status_before(&sb, pid, 2)["CanUndo"], true);
+
+        send(&sb, pid, 3, Command::UndoTidy);
+        assert_eq!(outcome(&sb, pid, 3), "Done");
+        assert!(eventually(Duration::from_secs(5), || !hider::is_hidden(
+            shared.to_str().unwrap()
+        )));
         sb.release_all(app);
     }
 
