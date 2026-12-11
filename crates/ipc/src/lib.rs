@@ -33,7 +33,7 @@ pub use messages::{
 ///
 /// A new unit variant, or a new field whose default is right, needs no bump. `Hello` and
 /// `Close` never change shape, so any two builds can always tell they differ.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// The peer speaks another protocol: the connection closes (and the UI is started afresh).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

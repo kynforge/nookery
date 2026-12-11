@@ -250,10 +250,11 @@ fn tidy_shows_its_plan_then_already_tidy_or_all_tidy() {
             rows: vec![(Category::Documents, 2), (Category::Pictures, 1)],
             loose: 3,
             shared: 1,
+            id: 7,
         },
         ..Status::default()
     };
-    let plan = present::tidy_view(&s, false, false);
+    let plan = present::tidy_view(Some(&s), false, false);
     assert_eq!(plan.state, TidyState::Plan);
     assert_eq!(
         plan.body,
@@ -267,7 +268,7 @@ fn tidy_shows_its_plan_then_already_tidy_or_all_tidy() {
     );
     assert!(plan.note.contains("1 of these are shortcuts shared"));
     assert!(
-        present::tidy_view(&s, true, false)
+        present::tidy_view(Some(&s), true, false)
             .body
             .starts_with("Nookery keeps your desktop tidy")
     );
@@ -279,14 +280,41 @@ fn tidy_shows_its_plan_then_already_tidy_or_all_tidy() {
     ];
     s.can_undo = true;
     s.start_with_windows = Some(false);
-    let done = present::tidy_view(&s, false, true);
+    let done = present::tidy_view(Some(&s), false, true);
     assert_eq!(done.state, TidyState::Done);
     assert_eq!(done.body, "5 items are now in 2 nooks.");
     assert!(done.can_undo);
     assert!(done.note.ends_with("You can switch it on in Settings."));
 
     s.tidy = TidyPlan::default();
-    let tidy = present::tidy_view(&s, false, false);
+    let tidy = present::tidy_view(Some(&s), false, false);
     assert_eq!(tidy.state, TidyState::AlreadyTidy);
     assert!(tidy.rows.is_empty() && tidy.note.is_empty());
+}
+
+#[test]
+fn before_the_first_status_tidy_and_welcome_say_nothing() {
+    let wait = present::tidy_view(None, true, false);
+    assert_eq!(wait.state, present::TidyState::Waiting);
+    assert!(wait.body.is_empty() && wait.rows.is_empty() && wait.note.is_empty());
+}
+
+#[test]
+fn copying_again_is_offered_only_while_the_import_is_available() {
+    use nookery_ipc::OldNooks;
+    let view = |import_available, copy_taken| {
+        let s = Status {
+            old_nooks: Some(OldNooks {
+                import_available,
+                copy_taken,
+                leftovers: 0,
+            }),
+            ..Status::default()
+        };
+        present::tidy_view(Some(&s), true, false)
+    };
+    assert!(view(false, true).copy_taken.is_empty());
+    assert!(view(false, true).import.is_empty());
+    assert!(!view(true, true).copy_taken.is_empty());
+    assert!(view(true, true).import.is_empty());
 }

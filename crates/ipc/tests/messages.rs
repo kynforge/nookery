@@ -73,14 +73,8 @@ fn all_commands() -> Vec<Command> {
         Command::DeleteNook { id: id() },
         Command::DeleteNookNow { id: String::new() },
         Command::OpenTidy,
-        Command::Tidy { shown: None },
-        Command::Tidy {
-            shown: Some(TidyPlan {
-                rows: vec![(Category::Documents, 2), (Category::Apps, 1)],
-                loose: 3,
-                shared: 1,
-            }),
-        },
+        Command::Tidy { plan: 0 },
+        Command::Tidy { plan: u64::MAX },
         Command::UndoTidy,
         Command::ReleaseEverything,
         Command::OpenNookFolder { id: id() },
@@ -141,6 +135,7 @@ fn status(nooks: Vec<NookSummary>) -> Status {
             rows: vec![(Category::Apps, usize::MAX), (Category::Other, 0)],
             loose: 7,
             shared: 2,
+            id: u64::MAX,
         },
         version: "0.2.0-dev+ünï".into(),
         start_with_windows: None,
@@ -260,6 +255,7 @@ fn an_empty_status_round_trips_on_its_own() {
         rows: vec![],
         loose: 0,
         shared: 0,
+        id: 0,
     };
     round_trip(&empty);
 }
@@ -368,7 +364,8 @@ fn unknown_fields_are_ignored_and_missing_ones_take_their_defaults() {
         TidyPlan {
             rows: vec![],
             loose: 4,
-            shared: 0
+            shared: 0,
+            id: 0
         }
     );
     assert_eq!(
@@ -568,37 +565,17 @@ fn kinds_name_the_message_and_nothing_else() {
 }
 
 #[test]
-fn tidy_carries_the_plan_it_showed_and_a_bare_tidy_still_reads() {
-    let shown = TidyPlan {
-        rows: vec![(Category::Pictures, 4)],
-        loose: 4,
-        shared: 0,
-    };
-    let json = serde_json::to_value(Command::Tidy {
-        shown: Some(shown.clone()),
-    })
-    .unwrap();
-    assert_eq!(json["Tidy"]["Shown"]["Loose"], 4);
-
-    // An older UI's Tidy: no plan.
-    let bare: Command = serde_json::from_str(r#""Tidy""#).unwrap();
-    assert_eq!(bare, Command::Tidy { shown: None });
-    let empty: Command = serde_json::from_str(r#"{"Tidy": {}}"#).unwrap();
-    assert_eq!(empty, Command::Tidy { shown: None });
-    // Inside a frame, as the UI sends it.
-    let framed: ToMain =
-        serde_json::from_str(r#"{"type":"Command","Seq":3,"Command":"Tidy"}"#).unwrap();
-    assert_eq!(
-        framed,
-        ToMain::Command {
-            seq: 3,
-            command: Command::Tidy { shown: None }
-        }
-    );
-    // Other commands read as before.
-    let other: Command = serde_json::from_str(r#""UndoTidy""#).unwrap();
-    assert_eq!(other, Command::UndoTidy);
-    let unknown: Command = serde_json::from_str(r#""Fly""#).unwrap();
-    assert_eq!(unknown, Command::Unknown);
-    assert_eq!(Command::Tidy { shown: Some(shown) }.kind(), "Tidy");
+fn tidy_echoes_the_plans_id_and_a_bare_tidy_is_refused() {
+    assert_eq!(PROTOCOL, 2, "Tidy changed shape");
+    let json = serde_json::to_value(Command::Tidy { plan: 42 }).unwrap();
+    assert_eq!(json, serde_json::json!({"Tidy": {"Plan": 42}}));
+    let back: Command = serde_json::from_value(json).unwrap();
+    assert_eq!(back, Command::Tidy { plan: 42 });
+    // Protocol 1's bare Tidy carried no plan: not read as one.
+    assert!(serde_json::from_str::<Command>(r#""Tidy""#).is_err());
+    // The id comes from the main process and goes back as it came.
+    let plan: TidyPlan =
+        serde_json::from_str(r#"{"Id": 18446744073709551615, "Loose": 2}"#).unwrap();
+    assert_eq!(plan.id, u64::MAX);
+    assert_eq!(serde_json::to_value(&plan).unwrap()["Id"], u64::MAX);
 }

@@ -186,8 +186,8 @@ mod tests {
                 looks_are_told_at_once_and_go_in_with_the_next_change,
             ),
             (
-                "a_second_tidy_does_nothing_and_keeps_the_first_ones_undo",
-                a_second_tidy_does_nothing_and_keeps_the_first_ones_undo,
+                "a_second_tidy_of_the_same_plan_does_nothing_and_keeps_undo",
+                a_second_tidy_of_the_same_plan_does_nothing_and_keeps_undo,
             ),
             (
                 "looks_changed_after_a_tidy_keep_its_undo",
@@ -216,6 +216,14 @@ mod tests {
             (
                 "guard_mode_release_all_ends_it_at_once",
                 guard_mode_release_all_ends_it_at_once,
+            ),
+            (
+                "guard_mode_replaces_a_stuck_welcome_and_keeps_running",
+                guard_mode_replaces_a_stuck_welcome_and_keeps_running,
+            ),
+            (
+                "guard_mode_at_sign_in_exits_2_at_once",
+                guard_mode_at_sign_in_exits_2_at_once,
             ),
             (
                 "guard_mode_without_the_ui_exits_2",
@@ -989,7 +997,14 @@ mod tests {
         assert!(files.iter().all(|f| !hider::is_hidden(f)), "nothing hidden");
 
         // Everything but Welcomed is refused.
-        send(&sb, pid, 1, Command::Tidy { shown: None });
+        send(
+            &sb,
+            pid,
+            1,
+            Command::Tidy {
+                plan: told_plan(&sb, pid),
+            },
+        );
         assert_eq!(
             outcome(&sb, pid, 1)["Refused"],
             "Nooks 0.1.4 is still installed"
@@ -1055,6 +1070,75 @@ mod tests {
         assert_eq!(release.wait().unwrap().code(), Some(0));
     }
 
+    /// Asks the running copy to show itself, as a second start does (the lock's event).
+    fn signal_show(sb: &Sandbox) {
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+        let name = format!(
+            r"Local\{}.Show",
+            nookery_win::instance::sandbox_name(sb.path())
+        );
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let event = CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr());
+            assert!(!event.is_null());
+            SetEvent(event);
+            CloseHandle(event);
+        }
+    }
+
+    fn guard_mode_replaces_a_stuck_welcome_and_keeps_running() {
+        let sb = Sandbox::new();
+        // The first UI reads nothing: once the pipe is full, an Open stays unread.
+        sb.init("noread");
+        let mut app = start_guard(&sb, &[("NOOKERY_TEST_UI_OPEN_MS", "300")]);
+        let mut first = 0;
+        assert!(eventually(Duration::from_secs(10), || {
+            first = app.ask(TEST_UI_PID, 0) as u32;
+            first != 0
+        }));
+        // It has read its flags (it writes its arguments after).
+        assert!(eventually(Duration::from_secs(5), || got(&sb, first)
+            .starts_with("args ")));
+        sb.init("");
+
+        // Welcome asked for again and again, as second starts would.
+        let mut second = 0;
+        let replaced = eventually(Duration::from_secs(20), || {
+            signal_show(&sb);
+            std::thread::sleep(Duration::from_millis(10));
+            second = app.ask(TEST_UI_PID, 0) as u32;
+            second != 0 && second != first
+        });
+
+        assert!(replaced, "a fresh UI replaced the stuck one");
+        assert_eq!(app.child.try_wait().unwrap(), None, "guard mode still runs");
+        assert!(eventually(Duration::from_secs(5), || !alive(first)));
+        assert!(eventually(Duration::from_secs(5), || received(&sb, second)
+            .iter()
+            .any(|m| m["type"] == "Open" && m["Window"] == "Welcome")
+            || got(&sb, second).starts_with("args --window welcome ")));
+        let pid = second;
+        tell(&sb, pid, "exit");
+        assert_eq!(exit_code_within(&mut app, Duration::from_secs(5)), Some(2));
+    }
+
+    fn guard_mode_at_sign_in_exits_2_at_once() {
+        let sb = Sandbox::new();
+        let before = data_files(&sb);
+        let began = Instant::now();
+
+        let status = guard_command(&sb, &["--background"]).status().unwrap();
+
+        assert_eq!(status.code(), Some(2));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(stub_pids(&sb).is_empty(), "no Welcome at sign-in");
+        assert_eq!(data_files(&sb), before);
+        assert!(
+            !sb.path().join("data").join("logs").exists(),
+            "not even a log line"
+        );
+    }
+
     fn guard_mode_without_the_ui_exits_2() {
         let sb = Sandbox::new();
         let before = data_files(&sb);
@@ -1075,6 +1159,21 @@ mod tests {
         assert_eq!(data_files(&sb), before);
     }
 
+    /// The id of the last plan stub `pid` was told (waiting for a first `Status`), as a
+    /// Tidy window echoes it.
+    fn told_plan(sb: &Sandbox, pid: u32) -> u64 {
+        let mut id = None;
+        assert!(eventually(Duration::from_secs(5), || {
+            id = received(sb, pid)
+                .iter()
+                .rev()
+                .find(|m| m["type"] == "Status")
+                .and_then(|m| m["Tidy"]["Id"].as_u64());
+            id.is_some()
+        }));
+        id.unwrap()
+    }
+
     /// The last `Status` stub `pid` got before its outcome for `seq`.
     fn status_before(sb: &Sandbox, pid: u32, seq: u32) -> Value {
         outcome(sb, pid, seq);
@@ -1091,18 +1190,33 @@ mod tests {
             .expect("a status before the outcome")
     }
 
-    fn a_second_tidy_does_nothing_and_keeps_the_first_ones_undo() {
+    fn a_second_tidy_of_the_same_plan_does_nothing_and_keeps_undo() {
         let sb = Sandbox::new();
         sb.nooks(&[sb.file("a.txt")], "group");
         sb.file("loose.txt");
         let app = sb.start(&[]);
         let pid = app.open_settings(&sb);
 
-        send(&sb, pid, 1, Command::Tidy { shown: None });
-        send(&sb, pid, 2, Command::Tidy { shown: None });
+        send(
+            &sb,
+            pid,
+            1,
+            Command::Tidy {
+                plan: told_plan(&sb, pid),
+            },
+        );
+        send(
+            &sb,
+            pid,
+            2,
+            Command::Tidy {
+                plan: told_plan(&sb, pid),
+            },
+        );
 
         assert_eq!(outcome(&sb, pid, 1), "Done");
-        assert_eq!(outcome(&sb, pid, 2), "NothingToDo");
+        // The second still echoes the plan the first tidied: it changes nothing.
+        assert_eq!(outcome(&sb, pid, 2)["Refused"], "the desktop changed");
         assert_eq!(status_before(&sb, pid, 2)["CanUndo"], true);
         send(&sb, pid, 3, Command::UndoTidy);
         assert_eq!(outcome(&sb, pid, 3), "Done");
@@ -1116,7 +1230,14 @@ mod tests {
         sb.file("loose.txt");
         let app = sb.start(&[]);
         let pid = app.open_settings(&sb);
-        send(&sb, pid, 1, Command::Tidy { shown: None });
+        send(
+            &sb,
+            pid,
+            1,
+            Command::Tidy {
+                plan: told_plan(&sb, pid),
+            },
+        );
         assert_eq!(outcome(&sb, pid, 1), "Done");
 
         send(
@@ -1171,13 +1292,27 @@ mod tests {
                 .any(|m| m["type"] == "Status" && m["Tidy"]["Loose"] == 2),
             "not yet told"
         );
-        send(&sb, pid, 1, Command::Tidy { shown: None });
+        send(
+            &sb,
+            pid,
+            1,
+            Command::Tidy {
+                plan: told_plan(&sb, pid),
+            },
+        );
 
         assert_eq!(outcome(&sb, pid, 1)["Refused"], "the desktop changed");
         assert_eq!(status_before(&sb, pid, 1)["Tidy"]["Loose"], 2);
         assert_eq!(sb.layout_when(|_| true).nooks.len(), 2, "nothing tidied");
         // The window shows the new plan: Tidy goes ahead.
-        send(&sb, pid, 2, Command::Tidy { shown: None });
+        send(
+            &sb,
+            pid,
+            2,
+            Command::Tidy {
+                plan: told_plan(&sb, pid),
+            },
+        );
         assert_eq!(outcome(&sb, pid, 2), "Done");
         sb.release_all(app);
     }
@@ -1188,26 +1323,20 @@ mod tests {
         sb.file("loose.txt");
         let app = sb.start(&[]);
         let pid = app.open_settings(&sb);
-        let mut told = Value::Null;
-        assert!(eventually(Duration::from_secs(5), || {
-            told = received(&sb, pid)
-                .into_iter()
-                .rev()
-                .find(|m| m["type"] == "Status")
-                .map(|m| m["Tidy"].clone())
-                .unwrap_or(Value::Null);
-            told["Loose"] == 1
-        }));
-        let told: nookery_ipc::TidyPlan = serde_json::from_value(told).unwrap();
+        let told = told_plan(&sb, pid);
 
-        // The window still showed an older plan, though the main process had told this one.
-        let mut older = told.clone();
-        older.loose = 2;
-        send(&sb, pid, 1, Command::Tidy { shown: Some(older) });
+        // An id the main process didn't tell for the plan as it is (an older plan's, say).
+        send(&sb, pid, 1, Command::Tidy { plan: told ^ 1 });
         assert_eq!(outcome(&sb, pid, 1)["Refused"], "the desktop changed");
         assert_eq!(sb.layout_when(|_| true).nooks.len(), 2, "nothing tidied");
+        assert_eq!(
+            status_before(&sb, pid, 1)["Tidy"]["Id"],
+            told,
+            "the same plan, told again"
+        );
 
-        send(&sb, pid, 2, Command::Tidy { shown: Some(told) });
+        // The id as it was told: tidied.
+        send(&sb, pid, 2, Command::Tidy { plan: told });
         assert_eq!(outcome(&sb, pid, 2), "Done");
         sb.release_all(app);
     }
@@ -1219,7 +1348,14 @@ mod tests {
         fs::write(&shared, "x").unwrap();
         let app = sb.start(&[("NOOKERY_TEST_ADMIN", "decline")]);
         let pid = app.open_settings(&sb);
-        send(&sb, pid, 1, Command::Tidy { shown: None });
+        send(
+            &sb,
+            pid,
+            1,
+            Command::Tidy {
+                plan: told_plan(&sb, pid),
+            },
+        );
         assert_eq!(outcome(&sb, pid, 1), "Done");
         assert!(eventually(Duration::from_secs(5), || hider::is_hidden(
             shared.to_str().unwrap()
@@ -1373,7 +1509,14 @@ mod tests {
                 change: NookChange::Transparency(70),
             },
         );
-        send(&sb, pid, 2, Command::Tidy { shown: None });
+        send(
+            &sb,
+            pid,
+            2,
+            Command::Tidy {
+                plan: told_plan(&sb, pid),
+            },
+        );
         assert_eq!(outcome(&sb, pid, 2), "Done");
         send(&sb, pid, 3, Command::UndoTidy);
         assert_eq!(outcome(&sb, pid, 3), "Done");
@@ -1501,7 +1644,7 @@ mod tests {
         let mut pid = 0;
         assert!(eventually(Duration::from_secs(10), || {
             pid = app.ask(TEST_UI_PID, 0) as u32;
-            pid != 0 && sb.log().contains("Started the settings window's process.")
+            pid != 0 && sb.log().contains("Started the UI process.")
         }));
         std::thread::sleep(Duration::from_millis(500)); // its hello is answered
 
@@ -1600,7 +1743,7 @@ mod tests {
         assert_eq!(app.ask(TEST_UI_PID, 0), 0);
         let log = sb.log();
         assert_eq!(
-            log.matches("The settings window sent something unreadable.")
+            log.matches("The UI process sent something unreadable.")
                 .count(),
             1,
             "{log}"
@@ -1624,10 +1767,7 @@ mod tests {
         let got = received(&sb, pid);
         let kinds: Vec<&Value> = got.iter().map(|m| &m["type"]).collect();
         assert_eq!(kinds, ["Hello", "Close"]);
-        assert!(
-            sb.log()
-                .contains("The settings window is from another version.")
-        );
+        assert!(sb.log().contains("The UI process is from another version."));
         assert!(
             eventually(Duration::from_secs(5), || !alive(pid)),
             "the stub went"
@@ -1854,7 +1994,7 @@ mod tests {
         assert_eq!(app.ask(TEST_UI_PID, 0), 0);
         let log = sb.log();
         assert_eq!(
-            log.matches("The settings window sent too much at once: it was ended.")
+            log.matches("The UI process sent too much at once: it was ended.")
                 .count(),
             1,
             "{log}"
@@ -1920,7 +2060,7 @@ mod tests {
         assert_eq!(app.ask(TEST_UI_PID, 0), 0);
         assert_eq!(
             sb.log()
-                .matches("The settings window didn't say hello in time: it was ended.")
+                .matches("The UI process didn't say hello in time: it was ended.")
                 .count(),
             1
         );
@@ -1971,7 +2111,7 @@ mod tests {
         );
         assert_eq!(
             sb.log()
-                .matches("The settings window stopped answering: starting a new one.")
+                .matches("The UI process stopped answering: starting a new one.")
                 .count(),
             1
         );

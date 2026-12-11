@@ -118,11 +118,8 @@ pub enum WindowRequest {
 }
 
 /// What a person can ask the app for.
-///
-/// Read through [`Command`]'s own `Deserialize`, which also takes an older sender's bare
-/// `"Tidy"` (no plan); the derived impl is kept as `Command::deserialize` (`remote = "Self"`).
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self", rename_all_fields = "PascalCase")]
+#[serde(rename_all_fields = "PascalCase")]
 pub enum Command {
     /// A new empty nook, with its title's editor open.
     NewNook,
@@ -147,13 +144,12 @@ pub enum Command {
     },
     /// Opens "Tidy my desktop" (its preview, then the tidy and an undo).
     OpenTidy,
-    /// Tidies at once: what the preview's "Tidy my desktop" button does. `shown` is the plan
-    /// the preview showed: the main process refuses if the desktop's plan differs now, so
-    /// nothing is tidied differently from what was shown. `None` (an older sender, or no
-    /// preview) tidies what is loose now.
+    /// Tidies at once: what the preview's "Tidy my desktop" button does. `plan` is the
+    /// [`TidyPlan::id`] of the plan the preview showed, echoed as the main process sent it:
+    /// the main process refuses if the desktop's plan differs now, so nothing is tidied
+    /// differently from what was shown.
     Tidy {
-        #[serde(default)]
-        shown: Option<TidyPlan>,
+        plan: u64,
     },
     /// Undoes the last Tidy, while its layout is still kept (until the next Tidy or exit).
     UndoTidy,
@@ -215,25 +211,6 @@ impl Command {
             Command::ShowLeftovers => "ShowLeftovers",
             Command::Unknown => "Unknown",
         }
-    }
-}
-
-impl Serialize for Command {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        Command::serialize(self, s)
-    }
-}
-
-impl<'de> Deserialize<'de> for Command {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(d)?;
-        // A bare "Tidy" came before Tidy carried its plan.
-        let value = if value == "Tidy" {
-            serde_json::json!({ "Tidy": {} })
-        } else {
-            value
-        };
-        Command::deserialize(value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -455,6 +432,10 @@ pub struct OldNooks {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct TidyPlan {
+    /// The plan's fingerprint, the main process's own: opaque to the UI, which only echoes it
+    /// in [`Command::Tidy`] (it never re-encodes the plan, so a category it doesn't know
+    /// can't change it).
+    pub id: u64,
     pub rows: Vec<(Category, usize)>,
     pub loose: usize,
     /// Loose items shared with everyone on the PC: tidying them needs Windows' OK once.

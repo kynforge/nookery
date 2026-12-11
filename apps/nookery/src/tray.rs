@@ -12,6 +12,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
 
 const ID: u32 = 1;
 
+/// Whether this process has an icon in the notification area (for the test messages).
+static ADDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process has an icon in the notification area now.
+#[cfg(debug_assertions)]
+pub fn any_added() -> bool {
+    ADDED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub struct Tray {
     hwnd: HWND,
     message: u32,
@@ -20,12 +29,6 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// Whether the icon is in the notification area (for the test messages).
-    #[cfg(debug_assertions)]
-    pub fn is_added(&self) -> bool {
-        self.added
-    }
-
     /// Adds the icon. If the taskbar isn't there yet, [`add`](Self::add) again when Explorer
     /// broadcasts `TaskbarCreated`.
     pub fn new(hwnd: HWND, message: u32, tip: &str) -> Tray {
@@ -47,6 +50,7 @@ impl Tray {
         data.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
         fill(&mut data.szTip, &self.tip);
         self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
+        ADDED.store(self.added, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A notification from the icon (0.1.4's `Notify`), quiet while Windows' quiet time or
@@ -68,6 +72,7 @@ impl Tray {
             let data = self.data();
             unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
             self.added = false;
+            ADDED.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
 

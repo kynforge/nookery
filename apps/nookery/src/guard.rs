@@ -11,6 +11,11 @@
 //!   exit, and it does at once.
 //! - It exits with [`OLD_NOOKS_EXIT`] when Welcome closes, when the UI dies or can't start
 //!   (logged, with no message box), and when asked to.
+//! - A `--background` start (Start with Windows, at sign-in) doesn't reach it: `main.rs`
+//!   exits 2 at once, so no invisible copy waits in the background with no tray icon.
+//!
+//! TODO(ship plan): `places::old_nooks_installed` only looks for the `Clearpane.Nooks`
+//! folder, so one that an uninstall left partly behind keeps guard mode on.
 
 use crate::app::{Signals, WM_WAKE};
 use crate::commands::{Command, Outcome, Status, WindowRequest};
@@ -39,8 +44,8 @@ mod test_messages {
     use super::WM_APP;
     /// The UI process's id, or 0 when none runs (as the app's).
     pub const UI_PID: u32 = WM_APP + 47;
-    /// What runs: bit 0 guard mode, bit 1 a tray icon, bit 2 an engine, bit 3 a nook window.
-    /// Guard mode answers 1.
+    /// What runs (`app::what_runs`): bit 0 guard mode, bit 1 a tray icon, bit 2 an engine,
+    /// bit 3 a nook window.
     pub const WHAT_RUNS: u32 = WM_APP + 49;
 }
 
@@ -131,8 +136,11 @@ impl Guard {
         }
     }
 
+    /// Brings Welcome forward. A UI that stopped answering is replaced by a fresh one; guard
+    /// mode ends only if none can start.
     fn open_welcome(&mut self) {
-        if self.ui.replace_if_stuck() || self.ui.open(WindowRequest::Welcome).is_err() {
+        self.ui.replace_if_stuck();
+        if self.ui.open(WindowRequest::Welcome).is_err() {
             log::line("Couldn't bring Welcome forward, so guard mode ends.");
             self.quit();
         }
@@ -173,6 +181,12 @@ impl Guard {
         self.ui.close();
         unsafe { PostQuitMessage(OLD_NOOKS_EXIT) };
     }
+}
+
+/// Whether guard mode runs in this process.
+#[cfg(debug_assertions)]
+pub fn running() -> bool {
+    GUARD.with(|g| g.try_borrow().map_or(true, |g| g.is_some()))
 }
 
 /// Runs `f` with guard mode's state, if it's free (the window procedure can be reentered).
@@ -240,7 +254,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return pid as LRESULT;
         }
         #[cfg(debug_assertions)]
-        test_messages::WHAT_RUNS => return 1,
+        test_messages::WHAT_RUNS => return crate::app::what_runs(),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     0

@@ -146,7 +146,7 @@ pub fn start_with_windows_sentence(on: Option<bool>) -> Option<&'static str> {
 // ---- Welcome while 0.1.4 is installed (guard mode). Drafts: the ship plan may change them. --
 
 /// What Welcome says while Clearpane Nooks 0.1.4 is installed (its old message box's words).
-pub const GUARD_BODY: &str = "Clearpane Nooks 0.1.4 is still installed, and it looks after your desktop until it's uninstalled. Nookery hasn't changed anything.";
+pub const GUARD_BODY: &str = "Clearpane Nooks 0.1.4 is still installed, and it looks after your desktop until it's uninstalled. Nookery hasn't changed anything. Uninstall Clearpane Nooks from Installed apps, then start Nookery again.";
 
 /// Beside "Bring my nooks over".
 pub const IMPORT_EXPLANATION: &str = "Nookery copies your nooks' layout now. Uninstalling Clearpane Nooks then puts every file back on your desktop, and Nookery tidies them into the same nooks the next time it starts.";

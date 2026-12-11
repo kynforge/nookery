@@ -91,6 +91,11 @@ fn normal_start(background: bool) -> i32 {
     // Checked before the engine reads or writes anything. It only looks for a folder: while
     // 0.1.4 is installed, Nookery runs in guard mode (Welcome says why) and changes nothing.
     let old_nooks = places::old_nooks_installed();
+    // At sign-in (Start with Windows) guard mode would show Welcome unasked, or, with nothing
+    // to show, wait invisibly with no tray icon: it exits 2 at once instead, writing nothing.
+    if old_nooks && background {
+        return places::OLD_NOOKS_EXIT;
+    }
     // Requests from other starts arrive on the lock's own thread; the app picks them up.
     let signals = app::Signals::new();
     let (show, exit) = (signals.clone(), signals.clone());

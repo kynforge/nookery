@@ -4,7 +4,8 @@
 // - "tidy": nothing is loose, so the desktop is already tidy;
 // - "done": "All tidy", once the Tidy command's Outcome arrives;
 // - "guard": Clearpane Nooks 0.1.4 is installed (Welcome in guard mode), with the import
-//   offer's sections, each shown only when the main process reports it.
+//   offer's sections, each shown only when the main process reports it;
+// - "wait": no Status has come yet, so it says nothing but its heading (and Close).
 // Every sentence comes from words.rs; windows.rs fills `TidyModel` from each Status.
 
 import { Palette, Button } from "std-widgets.slint";
@@ -95,6 +96,8 @@ component OfferRow inherits VerticalLayout {
         }
         Button {
             text: root.button;
+            // A screen reader says what the button is for, not just its label.
+            accessible-description: root.text;
             clicked => {
                 root.clicked();
             }
@@ -247,7 +250,7 @@ export component TidyContent inherits FocusScope {
                     TidyModel.undo();
                 }
             }
-            if TidyModel.state == "guard": Button {
+            if TidyModel.state == "guard" || TidyModel.state == "wait": Button {
                 text: "Close";
                 primary: true;
                 min-width: 150px;

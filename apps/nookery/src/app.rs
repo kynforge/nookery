@@ -262,7 +262,8 @@ mod test_messages {
             || C::NewNook,
             || C::NewFolderView,
             || C::OpenTidy,
-            || C::Tidy { shown: None },
+            // Run with the plan as it stands (see `COMMAND`).
+            || C::Tidy { plan: 0 },
             || C::UndoTidy,
             || C::ReleaseEverything,
             || C::ToggleHidden,
@@ -1165,7 +1166,7 @@ impl App {
                     let outcome = if self.ui.greeted() {
                         self.run_command(command)
                     } else {
-                        Outcome::Refused("the settings window hasn't said hello".to_owned())
+                        Outcome::Refused("the UI process hasn't said hello".to_owned())
                     };
                     // A status always goes first: what the command changed, or, if it was
                     // refused or changed nothing, the status as it stands, so a switch the
@@ -2228,7 +2229,7 @@ impl App {
                 }
             }
             Command::OpenTidy => self.open_window(WindowRequest::Tidy),
-            Command::Tidy { shown } => self.tidy(shown.as_ref()),
+            Command::Tidy { plan } => self.tidy(plan),
             Command::UndoTidy => self.undo_tidy(),
             Command::ReleaseEverything => self.release_everything(),
             Command::SetSetting(change) => {
@@ -2426,11 +2427,14 @@ impl App {
     pub fn tidy_plan(&self) -> TidyPlan {
         let loose = self.engine.loose_items();
         let folders = self.engine.folders();
-        TidyPlan {
+        let mut plan = TidyPlan {
             rows: tidy::summary(&loose),
             loose: loose.len(),
             shared: loose.iter().filter(|e| folders.is_shared(&e.path)).count(),
-        }
+            id: 0,
+        };
+        plan.id = plan_id(&plan);
+        plan
     }
 
     /// Calls `f` with a fresh [`Status`] after each change: the layout, hiding the nooks, the
@@ -2594,7 +2598,7 @@ impl App {
     /// `NookManager.Tidy`: every loose item goes into a nook for its category, asking for
     /// admin once if shared ones need it. The layout before is kept for Undo. Whatever it
     /// comes to, the listeners hear the status after it.
-    fn tidy(&mut self, shown: Option<&TidyPlan>) -> Outcome {
+    fn tidy(&mut self, shown: u64) -> Outcome {
         // Its Undo puts back the layout as it stands, looks set ahead included.
         self.commit_looks();
         let outcome = self.tidy_now(shown);
@@ -2602,14 +2606,10 @@ impl App {
         outcome
     }
 
-    fn tidy_now(&mut self, shown: Option<&TidyPlan>) -> Outcome {
+    fn tidy_now(&mut self, shown: u64) -> Outcome {
         // Tidy does what its window showed, or nothing: a desktop whose plan differs from the
-        // one shown (or, from a sender that doesn't say, the last one told) is refused, and
-        // the status that follows shows the plan as it is now.
-        if shown
-            .or(self.last_plan.as_ref())
-            .is_some_and(|seen| *seen != self.tidy_plan())
-        {
+        // one shown is refused, and the status that follows shows the plan as it is now.
+        if shown != self.tidy_plan().id {
             log::line("The desktop changed since Tidy's plan was shown, so nothing was tidied.");
             return Outcome::Refused(DESKTOP_CHANGED.to_owned());
         }
@@ -3011,6 +3011,45 @@ impl NookHost for App {
     }
 }
 
+/// Development builds: `WHAT_RUNS`'s answer, from what this process has now: bit 0 guard
+/// mode, bit 1 a tray icon, bit 2 an app with its engine, bit 3 a nook window.
+#[cfg(debug_assertions)]
+pub(crate) fn what_runs() -> isize {
+    let mut bits = 0;
+    if crate::guard::running() {
+        bits |= 1;
+    }
+    if tray::any_added() {
+        bits |= 2;
+    }
+    if APP.with(|a| a.borrow().is_some()) {
+        bits |= 4;
+    }
+    if has_window_of_class(w!("Nookery.Nook")) {
+        bits |= 8;
+    }
+    bits
+}
+
+/// Whether this process has a top-level window of `class`.
+#[cfg(debug_assertions)]
+fn has_window_of_class(class: *const u16) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+    let me = std::process::id();
+    let mut after: HWND = std::ptr::null_mut();
+    loop {
+        after = unsafe { FindWindowExW(std::ptr::null_mut(), after, class, std::ptr::null()) };
+        if after.is_null() {
+            return false;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(after, &mut pid) };
+        if pid == me {
+            return true;
+        }
+    }
+}
+
 // ---- the hidden window's procedure -------------------------------------------------------------
 
 fn app() -> Option<Rc<RefCell<App>>> {
@@ -3397,6 +3436,11 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         }
         #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::COMMAND => match test_messages::COMMANDS.get(wparam) {
+            // Tidy as if its window showed the plan as it is now.
+            Some(_) if wparam == 3 => {
+                let plan = a.tidy_plan().id;
+                crate::commands::outcome_test_code(&a.run_command(Command::Tidy { plan }))
+            }
             Some(command) => crate::commands::outcome_test_code(&a.run_command(command())),
             None => -2,
         },
@@ -3426,11 +3470,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         #[cfg(debug_assertions)]
         test_messages::UI_PID => a.ui.pid().map_or(0, |p| p as LRESULT),
         #[cfg(debug_assertions)]
-        test_messages::WHAT_RUNS => {
-            let tray = if a.tray.is_added() { 2 } else { 0 };
-            let nooks = if a.windows.is_empty() { 0 } else { 8 };
-            tray | 4 | nooks
-        }
+        test_messages::WHAT_RUNS => what_runs(),
         #[cfg(debug_assertions)]
         test_messages::TRAY_TIDY => {
             a.run_tray_command(TrayCommand::Tidy);
@@ -3605,6 +3645,19 @@ fn menu_kind(path: &str) -> String {
 fn declines_admin() -> bool {
     std::env::var_os("NOOKERY_SANDBOX").is_some()
         && std::env::var("NOOKERY_TEST_ADMIN").is_ok_and(|v| v == "decline")
+}
+
+/// A plan's fingerprint ([`TidyPlan::id`]): the same plan always gives the same id. The UI
+/// only echoes it.
+fn plan_id(plan: &TidyPlan) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    for (category, count) in &plan.rows {
+        format!("{category:?}").hash(&mut h);
+        count.hash(&mut h);
+    }
+    (plan.loose, plan.shared).hash(&mut h);
+    h.finish()
 }
 
 /// The tray's notice when the UI process can't start for `window`: which window, and how to

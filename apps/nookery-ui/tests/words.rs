@@ -191,7 +191,7 @@ fn the_start_with_windows_sentence_shows_only_when_the_switch_is_known() {
 fn guard_mode_says_0_1_4_is_installed_and_counts_its_leftovers() {
     assert_eq!(
         words::GUARD_BODY,
-        "Clearpane Nooks 0.1.4 is still installed, and it looks after your desktop until it's uninstalled. Nookery hasn't changed anything."
+        "Clearpane Nooks 0.1.4 is still installed, and it looks after your desktop until it's uninstalled. Nookery hasn't changed anything. Uninstall Clearpane Nooks from Installed apps, then start Nookery again."
     );
     assert!(words::IMPORT_EXPLANATION.starts_with("Nookery copies your nooks' layout now."));
     assert_eq!(

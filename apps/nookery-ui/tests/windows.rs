@@ -203,6 +203,10 @@ fn main() {
             guard_welcome_shows_exactly_its_controls,
         ),
         (
+            "welcome_says_nothing_until_the_first_status",
+            welcome_says_nothing_until_the_first_status,
+        ),
+        (
             "guard_welcome_buttons_send_their_commands",
             guard_welcome_buttons_send_their_commands,
         ),
@@ -524,7 +528,7 @@ fn focus_goes_with_commands_that_show_things() {
         title: "b".into()
     }));
     assert!(gives_focus(&Command::OpenDataFolder));
-    assert!(!gives_focus(&Command::Tidy { shown: None }));
+    assert!(!gives_focus(&Command::Tidy { plan: 0 }));
     assert!(!gives_focus(&Command::Welcomed));
     assert!(!gives_focus(&Command::DeleteNookNow { id: "a".into() }));
 }
@@ -1557,6 +1561,7 @@ fn loose_status() -> Status {
             rows: vec![(Category::Documents, 2), (Category::Pictures, 3)],
             loose: 5,
             shared: 0,
+            id: 1,
         },
         loose: 5,
         start_with_windows: Some(true),
@@ -1707,6 +1712,7 @@ fn tidy_the_plan_follows_the_status_and_keys_work() {
     let mut more = loose_status();
     more.tidy.rows[0].1 = 4;
     more.tidy.loose = 7;
+    more.tidy.id = 2;
     windows.show_status(more.clone());
     pump();
     assert_eq!(
@@ -1732,12 +1738,7 @@ fn tidy_the_plan_follows_the_status_and_keys_work() {
 
     // Enter tidies (with the plan shown now); Esc closes.
     key(&w, Key::Return);
-    assert_eq!(
-        *sent.borrow(),
-        [Command::Tidy {
-            shown: Some(more.tidy)
-        }]
-    );
+    assert_eq!(*sent.borrow(), [Command::Tidy { plan: more.tidy.id }]);
     key(&w, Key::Escape);
     assert!(!windows.is_open(Kind::Tidy));
     // 520 wide, as tall as its content.
@@ -1825,6 +1826,7 @@ fn tidy_a_changed_desktop_shows_the_new_plan_and_says_so() {
     let mut more = loose_status();
     more.tidy.rows[0].1 = 4;
     more.tidy.loose = 7;
+    more.tidy.id = 2;
     windows.show_status(more.clone());
     windows.answered(&Outcome::Refused(
         nookery_ui::windows::DESKTOP_CHANGED.into(),
@@ -1847,12 +1849,7 @@ fn tidy_a_changed_desktop_shows_the_new_plan_and_says_so() {
     tap(&w, "Tidy my desktop");
     assert_eq!(
         *sent.borrow(),
-        [
-            tidy_shown(),
-            Command::Tidy {
-                shown: Some(more.tidy)
-            }
-        ]
+        [tidy_shown(), Command::Tidy { plan: more.tidy.id }]
     );
     assert_eq!(w.global::<TidyModel>().get_notice(), "");
     // Another refusal says nothing about the desktop.
@@ -1875,12 +1872,12 @@ fn tidy_asked_for_again_while_all_tidy_keeps_undo() {
     assert!(control(&w, "Undo").is_some());
 }
 
-const TIDY: Command = Command::Tidy { shown: None };
+const TIDY: Command = Command::Tidy { plan: 0 };
 
 /// The Tidy that Tidy sends for `loose_status()`: with the plan it shows.
 fn tidy_shown() -> Command {
     Command::Tidy {
-        shown: Some(loose_status().tidy),
+        plan: loose_status().tidy.id,
     }
 }
 
@@ -1919,11 +1916,13 @@ fn guard_welcome_shows_exactly_its_controls() {
         copy_taken,
         leftovers,
     };
-    let cases: [(OldNooks, &[&str]); 5] = [
+    let cases: [(OldNooks, &[&str]); 6] = [
         // This plan's only value: no import button.
         (old(false, false, 0), &["Close"]),
         (old(true, false, 0), &["Bring my nooks over", "Close"]),
         (old(true, true, 0), &["Copy them again", "Close"]),
+        // A copy taken, but no import now: nothing to copy again.
+        (old(false, true, 0), &["Close"]),
         (old(false, false, 3), &["Show them", "Close"]),
         (
             old(true, true, 2),
@@ -1950,7 +1949,10 @@ fn guard_welcome_shows_exactly_its_controls() {
             text(nookery_ui::words::IMPORT_EXPLANATION),
             o.import_available && !o.copy_taken
         );
-        assert_eq!(text(nookery_ui::words::COPY_TAKEN), o.copy_taken);
+        assert_eq!(
+            text(nookery_ui::words::COPY_TAKEN),
+            o.import_available && o.copy_taken
+        );
         assert_eq!(
             text(&nookery_ui::words::leftovers(o.leftovers)),
             o.leftovers > 0
@@ -1984,4 +1986,25 @@ fn guard_welcome_buttons_send_their_commands() {
     key(&w, Key::Return);
     assert!(!windows.is_open(Kind::Welcome));
     assert_eq!(*sent.borrow(), [Command::BringNooksOver, Command::Welcomed]);
+}
+
+fn welcome_says_nothing_until_the_first_status() {
+    let (windows, sent) = recording_windows();
+    windows.open(Kind::Welcome).unwrap();
+    let w = windows.welcome().unwrap();
+    pump();
+    let m = w.global::<TidyModel>();
+    assert_eq!(m.get_state(), "wait");
+    assert_eq!(m.get_body(), "");
+    let shown: Vec<&str> = GUARD_CONTROLS
+        .iter()
+        .copied()
+        .filter(|c| control(&w, c).is_some())
+        .collect();
+    assert_eq!(shown, ["Close"]);
+    // The first Status brings the content.
+    windows.show_status(loose_status());
+    pump();
+    assert_eq!(w.global::<TidyModel>().get_state(), "plan");
+    assert!(sent.borrow().is_empty());
 }

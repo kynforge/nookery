@@ -575,6 +575,8 @@ pub enum TidyState {
     Done,
     /// Clearpane Nooks 0.1.4 is installed: Welcome says so, with the import offer.
     Guard,
+    /// No `Status` yet: nothing is said until the main process has said how things stand.
+    Waiting,
 }
 
 impl TidyState {
@@ -584,6 +586,7 @@ impl TidyState {
             TidyState::AlreadyTidy => "tidy",
             TidyState::Done => "done",
             TidyState::Guard => "guard",
+            TidyState::Waiting => "wait",
         }
     }
 }
@@ -603,8 +606,8 @@ pub struct TidyView {
     pub leftovers: String,
 }
 
-pub fn tidy_view(status: &Status, welcome: bool, done: bool) -> TidyView {
-    let plan = &status.tidy;
+/// What Tidy (or Welcome) shows: `status` is the latest, `None` before the first.
+pub fn tidy_view(status: Option<&Status>, welcome: bool, done: bool) -> TidyView {
     let empty = TidyView {
         state: TidyState::Plan,
         body: String::new(),
@@ -615,6 +618,13 @@ pub fn tidy_view(status: &Status, welcome: bool, done: bool) -> TidyView {
         copy_taken: String::new(),
         leftovers: String::new(),
     };
+    let Some(status) = status else {
+        return TidyView {
+            state: TidyState::Waiting,
+            ..empty
+        };
+    };
+    let plan = &status.tidy;
     if let Some(old) = status.old_nooks {
         return TidyView {
             state: TidyState::Guard,
@@ -624,7 +634,8 @@ pub fn tidy_view(status: &Status, welcome: bool, done: bool) -> TidyView {
             } else {
                 String::new()
             },
-            copy_taken: if old.copy_taken {
+            // Copying again is part of the import: offered only while it's available.
+            copy_taken: if old.import_available && old.copy_taken {
                 words::COPY_TAKEN.to_owned()
             } else {
                 String::new()

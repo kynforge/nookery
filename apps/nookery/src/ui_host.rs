@@ -306,7 +306,7 @@ impl UiHost {
         {
             return false;
         }
-        log::line("The settings window stopped answering: starting a new one.");
+        log::line("The UI process stopped answering: starting a new one.");
         self.link = None;
         true
     }
@@ -382,7 +382,7 @@ impl UiHost {
                 on_closed.closed(generation, End::of(end.map(|e| e.kind())));
             },
         )?;
-        log::line("Started the settings window's process.");
+        log::line("Started the UI process.");
         let hello_wait = test_ms("NOOKERY_TEST_UI_HELLO_MS", self.sandbox).unwrap_or(HELLO_WAIT);
         // SAFETY: the hidden window is ours.
         unsafe { SetTimer(self.hwnd, HELLO_TIMER, hello_wait.as_millis() as u32, None) };
@@ -403,7 +403,7 @@ impl UiHost {
     pub fn hello_overdue(&mut self) {
         self.stop_hello_timer();
         if self.link.as_ref().is_some_and(|l| !l.greeted) {
-            log::line("The settings window didn't say hello in time: it was ended.");
+            log::line("The UI process didn't say hello in time: it was ended.");
             self.link = None;
         }
     }
@@ -441,7 +441,7 @@ impl UiHost {
                 let skipped = link.connection.skipped();
                 if skipped != link.skipped {
                     link.skipped = skipped;
-                    log::line("A message to the settings window was too big: it was left out.");
+                    log::line("A message to the UI process was too big: it was left out.");
                 }
             }
         }
@@ -473,7 +473,7 @@ impl UiHost {
         let Some(link) = self.link.take() else {
             return;
         };
-        log::line("The settings window is from another version.");
+        log::line("The UI process is from another version.");
         link.connection.send(ToUi::Hello {
             protocol: PROTOCOL,
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -513,11 +513,11 @@ impl UiHost {
             return;
         }
         log::line(match end {
-            End::Clean => "The settings window closed.",
-            End::Unreadable => "The settings window sent something unreadable.",
-            End::Broken => "The settings window's connection broke.",
-            End::SentTooMuch => "The settings window sent too much at once: it was ended.",
-            End::StoppedReading => "The settings window stopped reading: it was ended.",
+            End::Clean => "The UI process closed.",
+            End::Unreadable => "The UI process sent something unreadable.",
+            End::Broken => "The UI process's connection broke.",
+            End::SentTooMuch => "The UI process sent too much at once: it was ended.",
+            End::StoppedReading => "The UI process stopped reading: it was ended.",
         });
     }
 

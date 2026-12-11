@@ -337,7 +337,7 @@ impl Windows {
     fn fill_tidy(&self, kind: Kind) {
         let status = self.status.borrow();
         let view = present::tidy_view(
-            &status.clone().unwrap_or_default(),
+            status.as_ref(),
             kind == Kind::Welcome,
             self.tidy_done.get()[kind.index()],
         );
@@ -378,9 +378,10 @@ impl Windows {
                 }
                 set(&w.tidy_busy, kind, true);
                 set(&w.tidy_replanned, kind, false);
-                // The plan it shows: the main process refuses if the desktop's differs now.
-                let shown = w.status.borrow().as_ref().map(|s| s.tidy.clone());
-                w.send(Command::Tidy { shown });
+                // The plan it shows, by the main process's own id: it refuses if the desktop's
+                // plan differs now.
+                let plan = w.status.borrow().as_ref().map_or(0, |s| s.tidy.id);
+                w.send(Command::Tidy { plan });
                 if let Some(last) = w.unanswered.borrow_mut().back_mut() {
                     *last = Some(kind);
                 }
