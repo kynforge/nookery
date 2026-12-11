@@ -116,6 +116,13 @@ fn mix(dark: bool, base_alpha: u32, wash_alpha: u32) -> u32 {
     ((base_alpha + wash_alpha / 3).min(255) << 24) | (ch(base[0]) << 16) | (ch(base[1]) << 8) | ch(base[2])
 }
 
+/// The top-left corner of item `i`'s `CELL_W` × `CELL_H` cell, in DIPs.
+fn cell(i: usize) -> (f32, f32) {
+    let columns = (((WIDTH - 2.0 * PADDING) / CELL_W).floor() as usize).max(1);
+    let x0 = (WIDTH - columns as f32 * CELL_W) / 2.0;
+    (x0 + (i % columns) as f32 * CELL_W, HEADER + PADDING + (i / columns) as f32 * CELL_H)
+}
+
 fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
     D2D_RECT_F { left, top, right, bottom }
 }
@@ -229,6 +236,24 @@ impl Renderer {
         self.icons.iter_mut().for_each(|i| *i = None);
     }
 
+    /// The item under client point (`x`, `y`) in physical pixels, when the nook is `height` DIPs tall.
+    pub fn item_at(&self, x: i32, y: i32, height: f32) -> Option<usize> {
+        let (x, y) = (x as f32 / self.scale, y as f32 / self.scale);
+        if y < HEADER || y >= height {
+            return None;
+        }
+        (0..self.labels.len()).find(|&i| {
+            let (cx, cy) = cell(i);
+            (cx..cx + CELL_W).contains(&x) && (cy..cy + CELL_H).contains(&y)
+        })
+    }
+
+    /// The centre of item `i`'s icon, as a client point in physical pixels.
+    pub fn item_point(&self, i: usize) -> (i32, i32) {
+        let (x, y) = cell(i);
+        (self.px(x + CELL_W / 2.0), self.px(y + 6.0 + ICON_PX as f32 / self.scale / 2.0))
+    }
+
     /// Draws the nook at `height` DIPs (header-only at `HEADER`) into the top of the DIB.
     pub fn draw(&self, height: f32) -> Result<()> {
         let t = &self.target;
@@ -250,12 +275,9 @@ impl Renderer {
             // The grid: every item is drawn; the clip leaves out what falls below the current height.
             if height > HEADER + 1.0 {
                 t.PushAxisAlignedClip(&rect(1.0, HEADER, WIDTH - 1.0, height - 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
-                let columns = (((WIDTH - 2.0 * PADDING) / CELL_W).floor() as usize).max(1);
-                let x0 = (WIDTH - columns as f32 * CELL_W) / 2.0;
                 let icon = ICON_PX as f32 / self.scale;
                 for (i, label) in self.labels.iter().enumerate() {
-                    let x = x0 + (i % columns) as f32 * CELL_W;
-                    let y = HEADER + PADDING + (i / columns) as f32 * CELL_H;
+                    let (x, y) = cell(i);
                     if let Some(bitmap) = &self.icons[i] {
                         // Whole physical pixels, so the icon is copied 1:1.
                         let px = ((x + (CELL_W - icon) / 2.0) * self.scale).round() / self.scale;

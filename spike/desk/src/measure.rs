@@ -1,5 +1,5 @@
-//! Instrumentation: the log, private bytes, QPC timing, the frame CSV, the loaded-module check and the display.
-//! The log records counts, figures and error codes only, never paths or file names.
+//! Instrumentation: the log, private bytes, QPC timing, the frame CSV, the loaded-module check, the display, and the
+//! shell helper's CSV. The log and the CSV record counts, figures and error codes only, never paths or file names.
 
 use std::{
     fs::{File, OpenOptions},
@@ -13,8 +13,12 @@ use windows_sys::Win32::{
     Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
     System::{
         Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
-        ProcessStatus::{GetProcessMemoryInfo, K32EnumProcessModules, K32GetModuleBaseNameW, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
-        Threading::GetCurrentProcess,
+        ProcessStatus::{
+            GetProcessMemoryInfo, K32EnumProcessModules, K32GetModuleBaseNameW, K32GetModuleFileNameExW, PROCESS_MEMORY_COUNTERS,
+            PROCESS_MEMORY_COUNTERS_EX,
+        },
+        SystemInformation::{GetSystemTimePreciseAsFileTime, GetWindowsDirectoryW},
+        Threading::{GetCurrentProcess, GetCurrentProcessId},
     },
 };
 
@@ -32,7 +36,7 @@ pub fn elapsed_ms() -> u32 {
     START.get().map_or(0, |s| s.elapsed().as_millis() as u32)
 }
 
-fn temp(name: &str) -> PathBuf {
+pub fn temp(name: &str) -> PathBuf {
     std::env::temp_dir().join(name)
 }
 
@@ -40,15 +44,26 @@ fn temp(name: &str) -> PathBuf {
 pub fn log(line: &str) {
     let t = START.get().map_or(0.0, |s| s.elapsed().as_secs_f64());
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(temp("nookery-desk-log.txt")) {
-        let _ = writeln!(f, "[{t:7.3}s] {line}");
+        // One write per line: helper processes log here too.
+        let _ = f.write_all(format!("[{t:7.3}s] {line}\n").as_bytes());
     }
+}
+
+fn counters() -> PROCESS_MEMORY_COUNTERS_EX {
+    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), c.cb) };
+    if ok == 0 { PROCESS_MEMORY_COUNTERS_EX::default() } else { c }
 }
 
 /// Private bytes (what `Get-Process` calls PrivateMemorySize64) and the working set, in bytes.
 pub fn memory() -> (usize, usize) {
-    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
-    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), c.cb) };
-    if ok == 0 { (0, 0) } else { (c.PrivateUsage, c.WorkingSetSize) }
+    let c = counters();
+    (c.PrivateUsage, c.WorkingSetSize)
+}
+
+/// The peak of private bytes over the process's life (`PeakPagefileUsage`), in bytes.
+pub fn peak_private() -> usize {
+    counters().PeakPagefileUsage
 }
 
 pub fn mb(bytes: usize) -> f64 {
@@ -91,7 +106,8 @@ pub fn refresh_rate() -> u32 {
     }
 }
 
-fn module_names() -> Vec<String> {
+/// The loaded modules, the exe first.
+fn modules() -> Vec<HMODULE> {
     let process = unsafe { GetCurrentProcess() };
     let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 1024];
     let mut needed = 0u32;
@@ -101,6 +117,31 @@ fn module_names() -> Vec<String> {
     }
     modules.truncate(needed as usize / size_of::<HMODULE>());
     modules
+}
+
+/// How many modules are loaded, and how many of them (the exe aside) come from outside the Windows folder: other
+/// apps' shell add-ons and their libraries. Counts only; never names.
+pub fn module_counts() -> (usize, usize) {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let windows = format!("{}\\", String::from_utf16_lossy(&buf[..n.min(buf.len())]).to_lowercase());
+    let process = unsafe { GetCurrentProcess() };
+    let all = modules();
+    let outside = all
+        .iter()
+        .skip(1)
+        .filter(|&&m| {
+            let mut name = [0u16; 1024];
+            let n = unsafe { K32GetModuleFileNameExW(process, m, name.as_mut_ptr(), name.len() as u32) } as usize;
+            n > 0 && !String::from_utf16_lossy(&name[..n]).to_lowercase().starts_with(&windows)
+        })
+        .count();
+    (all.len(), outside)
+}
+
+fn module_names() -> Vec<String> {
+    let process = unsafe { GetCurrentProcess() };
+    modules()
         .iter()
         .filter_map(|&m| {
             let mut name = [0u16; 260];
@@ -175,4 +216,62 @@ pub fn log_frame_stats(frames: &[Frame], refresh: u32, rate: f64) {
         percentile(&work, 100.0),
         if p95 <= bar { "pass" } else { "FAIL" },
     ));
+}
+
+// ---- the shell helper's CSV ---------------------------------------------------------------------------------------
+
+/// `GetSystemTimePreciseAsFileTime`, in 100 ns units. Both processes read the same clock, so `t1 - t0` spans them.
+pub fn filetime_now() -> u64 {
+    let mut ft = windows_sys::Win32::Foundation::FILETIME::default();
+    unsafe { GetSystemTimePreciseAsFileTime(&mut ft) };
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+/// Who a row of `%TEMP%\nookery-helper.csv` belongs to: the window process's run (its PID), the operation, and a
+/// label for the step of a measured run ("a1", "c3", "copy", …, or "interactive").
+#[derive(Clone)]
+pub struct Tag {
+    pub run: u32,
+    pub op: String,
+    pub label: String,
+}
+
+pub const HELPER_CSV: &str = "nookery-helper.csv";
+
+/// Appends `run,pid,op,label,metric,value` to `%TEMP%\nookery-helper.csv`, with a header if the file is new.
+pub fn record(tag: &Tag, metric: &str, value: f64) {
+    let path = temp(HELPER_CSV);
+    let new = std::fs::metadata(&path).map_or(true, |m| m.len() == 0);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let header = if new { "run,pid,op,label,metric,value\n" } else { "" };
+        let pid = unsafe { GetCurrentProcessId() };
+        // One write per row, so rows from helpers that exit together don't interleave.
+        let row = format!("{header}{},{pid},{},{},{metric},{value:.3}\n", tag.run, tag.op, tag.label);
+        let _ = f.write_all(row.as_bytes());
+    }
+}
+
+/// One row of the helper CSV.
+pub struct Row {
+    pub op: String,
+    pub label: String,
+    pub metric: String,
+    pub value: f64,
+}
+
+/// The rows of `run`.
+pub fn read_rows(run: u32) -> Vec<Row> {
+    let Ok(text) = std::fs::read_to_string(temp(HELPER_CSV)) else { return Vec::new() };
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split(',').collect();
+            (f.len() == 6 && f[0].parse() == Ok(run)).then(|| Row {
+                op: f[2].to_string(),
+                label: f[3].to_string(),
+                metric: f[4].to_string(),
+                value: f[5].parse().unwrap_or(f64::NAN),
+            })
+        })
+        .collect()
 }
