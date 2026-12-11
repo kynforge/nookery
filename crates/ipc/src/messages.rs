@@ -173,7 +173,7 @@ pub enum Command {
     OpenLogFolder,
     /// Welcome closed: it won't open by itself again.
     Welcomed,
-    /// Refused until the ship plan handles it; its switch is hidden until then.
+    /// Settings' Start with Windows switch. Refused in guard mode.
     SetStartWithWindows(bool),
     /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Refused.
     BringNooksOver,
@@ -409,7 +409,8 @@ pub struct Status {
     pub tidy: TidyPlan,
     /// Nookery's version, for Settings' About card.
     pub version: String,
-    /// `None` until the ship plan: the switch is hidden.
+    /// Whether Nookery starts with Windows (on in the registry, and not switched off in Task
+    /// Manager). `None` in guard mode: the switch is hidden.
     pub start_with_windows: Option<bool>,
     /// `Some` only in guard mode (Clearpane Nooks 0.1.4 is installed).
     pub old_nooks: Option<OldNooks>,

@@ -2142,3 +2142,129 @@ fn the_tray_shows_nookerys_glyph_for_the_taskbars_theme() {
 
     release_all(&sb, &mut app, &files);
 }
+
+// ---- Start with Windows (the sandbox's registry file, never the real one) ----------------------
+
+/// Installs this build into the sandbox (`install\programs`), so the copy started from there
+/// is the installed copy. Returns its `nookery.exe`.
+fn install_into(sb: &TempDir) -> PathBuf {
+    let places = nookery_win::install::places(true, Some(sb.path())).unwrap();
+    let exe = fs::read(env!("CARGO_BIN_EXE_nookery")).unwrap();
+    let payload = nookery_win::install::Payload {
+        nookery: &exe,
+        nookery_ui: b"",
+        licence: "MIT",
+        notices: "",
+    };
+    let version = env!("CARGO_PKG_VERSION").parse().unwrap();
+    let dir = nookery_win::install::install(&places, &payload, &version, &mut |_| {}).unwrap();
+    dir.join("nookery.exe")
+}
+
+/// `command`, but starting `exe`.
+fn command_of(exe: &std::path::Path, sb: &TempDir, args: &[&str]) -> Command {
+    let base = command(sb, args);
+    let mut c = Command::new(exe);
+    c.args(base.get_args());
+    for (k, v) in base.get_envs() {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
+    c.stdout(Stdio::null()).stderr(Stdio::null());
+    c
+}
+
+/// The sandbox's Run value, as text.
+fn run_value(sb: &TempDir) -> Option<String> {
+    let places = nookery_win::install::places(true, Some(sb.path())).unwrap();
+    match places
+        .registry
+        .get(nookery_win::install::RUN_KEY, "Nookery")
+        .unwrap()
+    {
+        Some(nookery_win::install::registry::Value::String(s)) => Some(s),
+        None => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn settings(sb: &TempDir) -> Settings {
+    json_file::load(&data(sb, "settings.json"), Settings::default, &|_| {}).unwrap()
+}
+
+#[test]
+fn the_installed_copy_turns_start_with_windows_on_once_with_the_first_nook() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let installed = install_into(&sb);
+    let files = two_nooks(&sb);
+    let wanted = format!(r#""{}" --background"#, installed.display());
+
+    let mut app = App(command_of(&installed, &sb, &[BACKGROUND]).spawn().unwrap());
+    assert!(
+        eventually(Duration::from_secs(5), || run_value(&sb).as_deref()
+            == Some(wanted.as_str())
+            && settings(&sb).auto_start_decided),
+        "on, and decided: {:?}",
+        run_value(&sb)
+    );
+    assert!(log_text(&sb).contains("Start with Windows switched on with the first nook."));
+    release_all(&sb, &mut app, &files);
+    assert_eq!(run_value(&sb), None, "a complete release switches it off");
+
+    // Decided: a later start with nooks leaves it off.
+    let files = two_nooks(&sb);
+    let mut app = App(command_of(&installed, &sb, &[BACKGROUND]).spawn().unwrap());
+    assert!(eventually(Duration::from_secs(2), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(run_value(&sb), None);
+    release_all(&sb, &mut app, &files);
+    assert_eq!(nookery_win::install::registry::real_opens(), 0);
+}
+
+#[test]
+fn a_development_copy_never_turns_start_with_windows_on_by_itself() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = App::start(&sb);
+    assert!(eventually(Duration::from_secs(2), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(run_value(&sb), None);
+    assert!(!settings(&sb).auto_start_decided);
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn the_installed_copy_takes_start_with_windows_over_at_the_start() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let installed = install_into(&sb);
+    // Decided already, and on for a development build that still exists.
+    fs::write(
+        data(&sb, "settings.json"),
+        r#"{"QuickHide": false, "HasWelcomed": true, "AutoStartDecided": true}"#,
+    )
+    .unwrap();
+    let places = nookery_win::install::places(true, Some(sb.path())).unwrap();
+    nookery_win::autostart::AutoStart::new(places.registry.as_ref())
+        .enable(std::path::Path::new(env!("CARGO_BIN_EXE_nookery")))
+        .unwrap();
+    let files = two_nooks(&sb);
+
+    let mut app = App(command_of(&installed, &sb, &[BACKGROUND]).spawn().unwrap());
+    let wanted = format!(r#""{}" --background"#, installed.display());
+    assert!(
+        eventually(Duration::from_secs(5), || run_value(&sb).as_deref()
+            == Some(wanted.as_str())),
+        "{:?}",
+        run_value(&sb)
+    );
+    release_all(&sb, &mut app, &files);
+}

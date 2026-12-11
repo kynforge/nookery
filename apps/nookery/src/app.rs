@@ -45,8 +45,10 @@
 //! when Nookery hasn't welcomed anyone yet, or when there are no nooks and the start isn't
 //! `--background`.
 //!
-//! Still to come with the ship plan: Start with Windows and the 0.1.4 import, refused here
-//! until then.
+//! Start with Windows (`autostart`) is the main process's: Settings' switch, and once, with
+//! the first nook, the installed copy turns it on by itself (`turn_on_start_with_windows_once`).
+//! The installed copy also takes the Run value over from another copy at the start. Under the
+//! development rules it is the sandbox's registry file. Bringing 0.1.4's nooks over is refused.
 
 use crate::commands::{
     Command, ListenerId, NookChange, NookColour, NookSummary, Outcome, SettingChange, Status,
@@ -68,6 +70,7 @@ use nookery_core::paths::{PathKey, PathSet, fold};
 use nookery_core::placements;
 use nookery_core::tidy;
 use nookery_core::view::{Notice, ViewItem};
+use nookery_win::autostart::AutoStart;
 use nookery_win::collate::natural_names;
 use nookery_win::desktop_layer;
 use nookery_win::displays;
@@ -75,6 +78,7 @@ use nookery_win::dragdrop::{DragOutcome, DropData};
 use nookery_win::elevated;
 use nookery_win::engine::{DesktopEngine, EngineDeps, EngineEvent};
 use nookery_win::hider;
+use nookery_win::install;
 use nookery_win::instance::Instance;
 use nookery_win::nook_window::{self, NookHost, NookWindow};
 use nookery_win::quick_hide::QuickHide;
@@ -737,7 +741,39 @@ pub struct App {
     ui: UiHost,
     /// The status listener that sends the UI each new status.
     ui_listener: Option<ListenerId>,
+    /// Start with Windows, or None if its registry couldn't be found.
+    start_with_windows: Option<StartWithWindows>,
     closed: bool,
+}
+
+/// What Start with Windows needs: where the Run value lives, and which copy this is.
+struct StartWithWindows {
+    places: install::Places,
+    exe: PathBuf,
+    /// `nookery.exe` sits in the folder the Installed apps entry names.
+    installed_copy: bool,
+    /// The first nook's turn-on was tried this run: if Windows refused, it's tried again at
+    /// the next start, not on every change.
+    tried: bool,
+}
+
+impl StartWithWindows {
+    fn find() -> std::io::Result<StartWithWindows> {
+        let sandbox = places::sandbox_root();
+        let places = install::places(places::dev_rules(), sandbox.as_deref().map(Path::new))?;
+        let exe = std::env::current_exe()?;
+        let installed_copy = nookery_win::autostart::is_installed_copy(&exe, &places);
+        Ok(StartWithWindows {
+            places,
+            exe,
+            installed_copy,
+            tried: false,
+        })
+    }
+
+    fn auto(&self) -> AutoStart<'_> {
+        AutoStart::new(self.places.registry.as_ref())
+    }
 }
 
 impl App {
@@ -833,6 +869,16 @@ impl App {
             },
         );
         let (changes_sender, changes) = mpsc::channel();
+        let start_with_windows = match StartWithWindows::find() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log::report(
+                    "Couldn't find where Start with Windows is kept.",
+                    e.raw_os_error().map(|c| c as u32),
+                );
+                None
+            }
+        };
 
         Ok(Rc::new_cyclic(|me| {
             RefCell::new(App {
@@ -877,6 +923,7 @@ impl App {
                 looks_ahead: HashMap::new(),
                 ui: UiHost::new(hwnd, WM_UI, sandbox),
                 ui_listener: None,
+                start_with_windows,
                 closed: false,
             })
         }))
@@ -898,6 +945,81 @@ impl App {
         self.save_now();
         self.sync_windows();
         self.apply_quick_hide();
+        self.repair_start_with_windows();
+        self.turn_on_start_with_windows_once();
+    }
+
+    /// `AutoStart.RepairPath`: if the Run value starts another copy, the installed copy takes
+    /// it over, and any copy does once that one is gone.
+    fn repair_start_with_windows(&mut self) {
+        let Some(s) = &self.start_with_windows else {
+            return;
+        };
+        match s.auto().repair_path(&s.exe, s.installed_copy) {
+            Ok(true) => log::line("Start with Windows now starts this copy."),
+            Ok(false) => {}
+            Err(e) => log::report(
+                "Couldn't point Start with Windows at this copy.",
+                e.raw_os_error().map(|c| c as u32),
+            ),
+        }
+    }
+
+    /// `TurnOnStartWithWindowsOnce`: while Nookery isn't running, items in nooks stay hidden,
+    /// so with the first nook the installed copy starts with Windows by itself, once.
+    fn turn_on_start_with_windows_once(&mut self) {
+        if self.settings.auto_start_decided || self.engine.layout().nooks.is_empty() {
+            return;
+        }
+        let Some(s) = &mut self.start_with_windows else {
+            return;
+        };
+        if s.tried || !s.installed_copy {
+            return;
+        }
+        s.tried = true;
+        match s.auto().enable(&s.exe) {
+            Ok(()) => {
+                log::line("Start with Windows switched on with the first nook.");
+                let mut settings = self.settings.clone();
+                settings.auto_start_decided = true;
+                self.update_settings(settings);
+            }
+            Err(e) => log::report(
+                "Couldn't switch on Start with Windows.",
+                e.raw_os_error().map(|c| c as u32),
+            ),
+        }
+    }
+
+    /// Settings' switch. Either way, Nookery won't turn it on by itself again.
+    fn set_start_with_windows(&mut self, on: bool) -> Outcome {
+        let Some(s) = &self.start_with_windows else {
+            return Outcome::Refused("Start with Windows isn't available".to_owned());
+        };
+        let auto = s.auto();
+        let result = if on {
+            auto.enable(&s.exe)
+        } else {
+            auto.disable()
+        };
+        if let Err(e) = result {
+            log::report(
+                "Couldn't change Start with Windows.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+            self.status_changed();
+            return Outcome::Refused("Windows didn't allow it".to_owned());
+        }
+        log::line(if on {
+            "Start with Windows switched on."
+        } else {
+            "Start with Windows switched off."
+        });
+        let mut settings = self.settings.clone();
+        settings.auto_start_decided = true;
+        self.update_settings(settings);
+        Outcome::Done
     }
 
     /// `OnStartup`'s rule: Welcome when no one has been welcomed yet, or when there are no
@@ -917,6 +1039,7 @@ impl App {
             let events = std::mem::take(&mut *self.events.borrow_mut());
             if events.is_empty() {
                 if any_change {
+                    self.turn_on_start_with_windows_once();
                     // Undo only undoes the latest Tidy with nothing changed since, looks apart.
                     if self.before_tidy.as_ref().is_some_and(|(_, after)| {
                         without_looks(after) != without_looks(self.engine.layout())
@@ -2295,10 +2418,9 @@ impl App {
                 }
                 Outcome::Done
             }
-            // The ship plan's: their controls stay hidden until it handles them.
-            Command::SetStartWithWindows(_) | Command::BringNooksOver | Command::ShowLeftovers => {
-                refused("not in this build yet")
-            }
+            Command::SetStartWithWindows(on) => self.set_start_with_windows(on),
+            // Bringing 0.1.4's nooks over isn't offered.
+            Command::BringNooksOver | Command::ShowLeftovers => refused("not in this build yet"),
             Command::Unknown => refused("this build doesn't know that command"),
         }
     }
@@ -2420,8 +2542,7 @@ impl App {
             can_undo: self.before_tidy.is_some(),
             tidy: self.tidy_plan(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            // The ship plan's: hidden until then.
-            start_with_windows: None,
+            start_with_windows: self.start_with_windows.as_ref().map(|s| s.auto().is_on()),
             old_nooks: None,
         }
     }

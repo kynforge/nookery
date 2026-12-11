@@ -591,3 +591,91 @@ fn the_log_holds_no_title_name_or_path() {
     let home = std::env::var("USERPROFILE").unwrap().to_lowercase();
     assert!(!lower.contains(&home), "{log}");
 }
+
+// ---- Start with Windows after a release (the sandbox's registry file, never the real one) ----
+
+/// The sandbox's Run value: Start with Windows pointing at a stand-in exe.
+fn start_with_windows_on(sb: &TempDir) {
+    let exe = sb.path().join("elsewhere").join("nookery.exe");
+    fs::write(&exe, "").unwrap();
+    let places = nookery_win::install::places(true, Some(sb.path())).unwrap();
+    nookery_win::autostart::AutoStart::new(places.registry.as_ref())
+        .enable(&exe)
+        .unwrap();
+}
+
+fn run_value(sb: &TempDir) -> Option<nookery_win::install::registry::Value> {
+    let places = nookery_win::install::places(true, Some(sb.path())).unwrap();
+    places
+        .registry
+        .get(
+            nookery_win::install::RUN_KEY,
+            nookery_win::install::RUN_VALUE,
+        )
+        .unwrap()
+}
+
+/// Hidden `paths` in one nook, journaled.
+fn hidden_in_a_nook(sb: &TempDir, paths: &[&str]) {
+    let mut journal = HiddenJournal::empty();
+    for p in paths {
+        set_hidden(p);
+        journal = journal.with(p, "n", None);
+    }
+    let layout = Layout {
+        nooks: vec![nook("n", paths)],
+        ..Layout::default()
+    };
+    json_file::save(&data(sb, "layout.json"), &layout).unwrap();
+    json_file::save(&data(sb, "hidden.json"), &journal).unwrap();
+}
+
+#[test]
+fn a_complete_release_switches_start_with_windows_off() {
+    let sb = sandbox();
+    let a = file(&sb, "user", "a.txt");
+    hidden_in_a_nook(&sb, &[&a]);
+    start_with_windows_on(&sb);
+    assert!(run_value(&sb).is_some());
+
+    assert_eq!(nookery(&sb, &["--release-all"]).code(), Some(0));
+
+    assert_eq!(run_value(&sb), None);
+    assert_eq!(nookery_win::install::registry::real_opens(), 0);
+}
+
+#[test]
+fn a_release_that_leaves_shared_items_keeps_start_with_windows() {
+    let sb = sandbox();
+    let a = file(&sb, "user", "a.txt");
+    let s = file(&sb, "shared", "s.lnk");
+    hidden_in_a_nook(&sb, &[&a, &s]);
+    start_with_windows_on(&sb);
+
+    // Windows won't let it show without admin rights, and the prompt is declined.
+    let icacls = |args: &[&str]| {
+        assert!(
+            Command::new("icacls")
+                .arg(&s)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    icacls(&["/deny", "*S-1-1-0:(WA)"]);
+    let status = Command::new(env!("CARGO_BIN_EXE_nookery"))
+        .arg("--release-all")
+        .env("NOOKERY_SANDBOX", sb.path())
+        .env("NOOKERY_TEST_ADMIN", "decline")
+        .env_remove("NOOKERY_OLD_NOOKS_ROOT")
+        .status()
+        .unwrap();
+    icacls(&["/remove:d", "*S-1-1-0"]);
+
+    assert_eq!(status.code(), Some(1));
+    assert!(!hider::is_hidden(&a));
+    assert!(hider::is_hidden(&s), "the shared item stays in its nook");
+    assert!(run_value(&sb).is_some());
+}

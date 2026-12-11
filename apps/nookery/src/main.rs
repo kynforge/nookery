@@ -87,6 +87,9 @@ fn normal_start(background: bool) -> i32 {
         eprintln!("A development build of Nookery needs NOOKERY_SANDBOX.");
         return 1;
     }
+    // The same AppUserModelID as the Start menu shortcut, so Windows groups the tray's
+    // notifications and the taskbar with it.
+    set_app_id();
     // Checked before the engine reads or writes anything. It only looks for a folder: while
     // 0.1.4 is installed, Nookery runs in guard mode (Welcome says why) and changes nothing.
     let old_nooks = places::old_nooks_installed();
@@ -129,6 +132,20 @@ fn normal_start(background: bool) -> i32 {
     let code = app::run(instance, signals, background);
     drop(ole);
     code
+}
+
+/// `SetCurrentProcessExplicitAppUserModelID(Nookery)`. Failing changes only the grouping.
+fn set_app_id() {
+    let id: Vec<u16> = nookery_win::install::APP_ID
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let hr = unsafe {
+        windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr())
+    };
+    if hr < 0 {
+        log::report("Couldn't set Nookery's app ID.", Some(hr as u32));
+    }
 }
 
 fn exit_code(code: i32) -> ExitCode {

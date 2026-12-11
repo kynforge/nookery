@@ -13,17 +13,19 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
     REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 
-/// A value: a string (`REG_SZ`) or a DWORD.
+/// A value: a string (`REG_SZ`), a DWORD, or bytes (`REG_BINARY`, such as Task Manager's
+/// `StartupApproved` switches).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Value {
     Dword(u32),
     String(String),
+    Binary(Vec<u8>),
 }
 
 pub trait Registry {
@@ -224,6 +226,7 @@ impl Registry for CurrentUser {
                 REG_DWORD if data.len() == 4 => Some(Value::Dword(u32::from_le_bytes(
                     data.try_into().expect("four bytes"),
                 ))),
+                REG_BINARY => Some(Value::Binary(data.to_vec())),
                 REG_SZ | REG_EXPAND_SZ => {
                     let units: Vec<u16> = data
                         .as_chunks::<2>()
@@ -244,6 +247,7 @@ impl Registry for CurrentUser {
         let name = wide(name);
         let (kind, bytes): (u32, Vec<u8>) = match value {
             Value::Dword(n) => (REG_DWORD, n.to_le_bytes().to_vec()),
+            Value::Binary(bytes) => (REG_BINARY, bytes.clone()),
             Value::String(s) => (
                 REG_SZ,
                 wide(s).iter().flat_map(|u| u.to_le_bytes()).collect(),

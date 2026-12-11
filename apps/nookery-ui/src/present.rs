@@ -60,7 +60,7 @@ pub struct General {
     pub summary: String,
     pub keep_tidy: bool,
     pub quick_hide: bool,
-    /// `None`: the switch is hidden.
+    /// `None` (guard mode): the switch is hidden.
     pub start_with_windows: Option<bool>,
     pub hidden_note: bool,
     /// Empty for none.

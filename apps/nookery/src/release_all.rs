@@ -9,16 +9,20 @@
 //! A running copy of Nookery is closed first, and the lock held to the end, so no engine
 //! runs beside the release.
 //!
-//! Still to come with the ship plan: switching off Start with Windows after a complete
-//! release.
+//! A complete release also switches off Start with Windows: while nothing is hidden, Nookery
+//! needn't start. One that leaves shared items in their nook keeps it, so the next sign-in
+//! starts Nookery and its journal.
 
 use crate::{log, places};
 use nookery_core::journal::HiddenJournal;
 use nookery_core::json_file;
 use nookery_core::model::Layout;
+use nookery_win::autostart::AutoStart;
 use nookery_win::elevated::{self, Outcome};
 use nookery_win::engine::{DesktopEngine, EngineDeps};
+use nookery_win::install;
 use nookery_win::instance;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How long a running copy has to close for `--release-all`: long enough for it to finish
@@ -70,6 +74,7 @@ pub fn run(deadline: Option<Duration>) -> i32 {
     let done = match release(deadline) {
         Ok(Released::Everything) => {
             log::line("Everything is back on the desktop.");
+            switch_off_start_with_windows();
             true
         }
         Ok(Released::NotShared) => {
@@ -93,6 +98,20 @@ pub fn run(deadline: Option<Duration>) -> i32 {
         }
     };
     if done { 0 } else { 1 }
+}
+
+/// Deletes the Run value (the sandbox's registry file under the development rules).
+fn switch_off_start_with_windows() {
+    let sandbox = places::sandbox_root();
+    let result = install::places(places::dev_rules(), sandbox.as_deref().map(Path::new))
+        .and_then(|p| AutoStart::new(p.registry.as_ref()).disable());
+    match result {
+        Ok(()) => log::line("Start with Windows is off."),
+        Err(e) => log::report(
+            "Couldn't switch off Start with Windows.",
+            e.raw_os_error().map(|c| c as u32),
+        ),
+    }
 }
 
 /// Asks a running copy to close, again every second, until it has or `wait` is up.
@@ -170,6 +189,12 @@ fn run_admin_before(deadline: Option<Instant>, hide: &[String], show: &[String])
             return false;
         }
     };
+    // Development builds: a sandbox test declines the prompt without one.
+    #[cfg(debug_assertions)]
+    if places::is_sandbox() && std::env::var("NOOKERY_TEST_ADMIN").is_ok_and(|v| v == "decline") {
+        log::line("Admin helper declined (test).");
+        return false;
+    }
     // An unanswered prompt's waiting thread is left behind; the list file goes either way.
     match elevated::run_until(&exe, hide, show, deadline, log::report) {
         Outcome::Unanswered => {

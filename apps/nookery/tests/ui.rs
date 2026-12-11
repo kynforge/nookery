@@ -258,8 +258,16 @@ mod tests {
                 looks_set_just_before_tidy_survive_its_undo,
             ),
             (
-                "the_ship_plans_commands_are_refused_and_start_with_windows_is_hidden",
-                the_ship_plans_commands_are_refused_and_start_with_windows_is_hidden,
+                "bringing_old_nooks_over_is_refused",
+                bringing_old_nooks_over_is_refused,
+            ),
+            (
+                "settings_switches_start_with_windows_on_and_off",
+                settings_switches_start_with_windows_on_and_off,
+            ),
+            (
+                "start_with_windows_switched_off_in_settings_stays_off_after_a_restart",
+                start_with_windows_switched_off_in_settings_stays_off_after_a_restart,
             ),
             (
                 "a_burst_of_changes_while_the_ui_reads_nothing_keeps_the_app_free_and_queues_one_status",
@@ -509,6 +517,52 @@ mod tests {
             for (k, v) in extra {
                 c.env(k, v);
             }
+            self.start_process(c)
+        }
+
+        /// As `start`, but the copy installed into the sandbox (`install\programs`), which
+        /// is then the installed copy. Installs it first if it isn't there.
+        fn start_installed(&self) -> App {
+            let places = nookery_win::install::places(true, Some(self.path())).unwrap();
+            let exe = places.dir().join("nookery.exe");
+            if !exe.exists() {
+                let bytes = fs::read(env!("CARGO_BIN_EXE_nookery")).unwrap();
+                let payload = nookery_win::install::Payload {
+                    nookery: &bytes,
+                    nookery_ui: b"",
+                    licence: "MIT",
+                    notices: "",
+                };
+                let version = env!("CARGO_PKG_VERSION").parse().unwrap();
+                nookery_win::install::install(&places, &payload, &version, &mut |_| {}).unwrap();
+            }
+            let base = self.command(&[]);
+            let mut c = Process::new(exe);
+            for (k, v) in base.get_envs() {
+                match v {
+                    Some(v) => c.env(k, v),
+                    None => c.env_remove(k),
+                };
+            }
+            c.stdout(Stdio::null()).stderr(Stdio::null());
+            self.start_process(c)
+        }
+
+        /// The sandbox's Run value, as text.
+        fn run_value(&self) -> Option<String> {
+            let places = nookery_win::install::places(true, Some(self.path())).unwrap();
+            match places
+                .registry
+                .get(nookery_win::install::RUN_KEY, "Nookery")
+                .unwrap()
+            {
+                Some(nookery_win::install::registry::Value::String(s)) => Some(s),
+                None => None,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn start_process(&self, mut c: Process) -> App {
             let child = c.spawn().expect("start nookery.exe");
             let pid = child.id();
             let mut app = App {
@@ -1020,6 +1074,7 @@ mod tests {
             serde_json::json!({"ImportAvailable": false, "CopyTaken": false, "Leftovers": 0})
         );
         assert_eq!(status["Nooks"], serde_json::json!([]));
+        assert!(status["StartWithWindows"].is_null(), "the switch is hidden");
         // No engine, no tray icon, no nooks.
         assert_eq!(app.ask(TEST_WHAT_RUNS, 0), 1);
         assert!(windows_of(app.pid(), "Nookery.Nook").is_empty());
@@ -1639,7 +1694,7 @@ mod tests {
         sb.release_all(app);
     }
 
-    fn the_ship_plans_commands_are_refused_and_start_with_windows_is_hidden() {
+    fn bringing_old_nooks_over_is_refused() {
         let sb = Sandbox::new();
         sb.nooks(&[], "group");
         let app = sb.start(&[]);
@@ -1647,9 +1702,8 @@ mod tests {
 
         send(&sb, pid, 1, Command::BringNooksOver);
         send(&sb, pid, 2, Command::ShowLeftovers);
-        send(&sb, pid, 3, Command::SetStartWithWindows(true));
 
-        for seq in 1..=3 {
+        for seq in 1..=2 {
             assert_eq!(
                 outcome(&sb, pid, seq)["Refused"],
                 "not in this build yet",
@@ -1660,8 +1714,71 @@ mod tests {
             .into_iter()
             .find(|m| m["type"] == "Status")
             .unwrap();
-        assert!(status["StartWithWindows"].is_null());
         assert!(status["OldNooks"].is_null());
+        sb.release_all(app);
+    }
+
+    /// A development copy here: it doesn't turn it on by itself, but the switch works.
+    fn settings_switches_start_with_windows_on_and_off() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+        let first = received(&sb, pid)
+            .into_iter()
+            .find(|m| m["type"] == "Status")
+            .unwrap();
+        assert_eq!(first["StartWithWindows"], false);
+
+        send(&sb, pid, 1, Command::SetStartWithWindows(true));
+        assert_eq!(outcome(&sb, pid, 1), "Done");
+        assert_eq!(status_before(&sb, pid, 1)["StartWithWindows"], true);
+        let exe = std::path::absolute(env!("CARGO_BIN_EXE_nookery")).unwrap();
+        assert_eq!(
+            sb.run_value(),
+            Some(format!(r#""{}" --background"#, exe.display()))
+        );
+        assert!(
+            sb.log().contains("Start with Windows switched on."),
+            "{}",
+            sb.log()
+        );
+
+        send(&sb, pid, 2, Command::SetStartWithWindows(false));
+        assert_eq!(outcome(&sb, pid, 2), "Done");
+        assert_eq!(status_before(&sb, pid, 2)["StartWithWindows"], false);
+        assert_eq!(sb.run_value(), None);
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(sb.data("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["AutoStartDecided"], true);
+        sb.release_all(app);
+        assert_eq!(nookery_win::install::registry::real_opens(), 0);
+    }
+
+    fn start_with_windows_switched_off_in_settings_stays_off_after_a_restart() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start_installed();
+        // The first nook turned it on.
+        assert!(
+            eventually(Duration::from_secs(5), || sb.run_value().is_some()),
+            "on with the first nook"
+        );
+        let pid = app.open_settings(&sb);
+        send(&sb, pid, 1, Command::SetStartWithWindows(false));
+        assert_eq!(outcome(&sb, pid, 1), "Done");
+        assert_eq!(sb.run_value(), None);
+        // Ended without a release (which would switch it off anyway).
+        drop(app);
+
+        let app = sb.start_installed();
+        let pid = app.open_settings(&sb);
+        let status = received(&sb, pid)
+            .into_iter()
+            .find(|m| m["type"] == "Status")
+            .unwrap();
+        assert_eq!(status["StartWithWindows"], false);
+        assert_eq!(sb.run_value(), None);
         sb.release_all(app);
     }
 
