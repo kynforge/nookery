@@ -1,0 +1,1113 @@
+// The installer's and uninstaller's screens (`nookery-ui.exe --setup` / `--uninstall`), in
+// three looks for Matt to pick from (ship plan, Task 6). One window, 560 × 420, fixed. Every
+// screen is the same page model drawn three ways; the look changes colours and art, never the
+// flow. No logic yet: Rust sets the screen and its data, and the buttons only call back.
+//
+// - A, "Glass desk": the Aurora gradient fills the left two-fifths, with three nooks floating
+//   on it; the words sit on the Fluent surface to the right.
+// - B, "Quiet Fluent": Settings' own surfaces, a small desk card centred above the words, and
+//   the buttons in a command bar along the bottom, as Windows' own dialogs have.
+// - C, "Night shift": a deep navy desk across the top, nooks with a Neon glow, the words below
+//   and a Cyber-gradient button.
+
+import { Palette, Button, CheckBox, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { Theme, Shell, NookeryWindow } from "theme.slint";
+import { LookCard, FocusRing } from "looks.slint";
+
+export enum SetupLook { glass-desk, quiet-fluent, night-shift }
+
+export enum SetupScreen {
+    welcome,
+    // Welcome, with the line about Clearpane Nooks 0.1.4.
+    welcome-old-nooks,
+    installing,
+    finished,
+    already-installed,
+    // An older version is installed.
+    update,
+    // The update's finish.
+    updated,
+    newer-installed,
+    // Run as administrator: refused.
+    elevated,
+    failed,
+    licence,
+    uninstall-confirm,
+    putting-back,
+    uninstalled,
+    // Shared shortcuts are still hidden after the release.
+    still-hidden,
+    // The release failed: nothing is removed.
+    release-failed,
+}
+
+// What the art shows.
+export enum SetupArt { desk, returning, done, caution, error, none }
+
+// What the progress slot shows instead of the buttons.
+export enum SetupProgress { none, steps, working }
+
+// One screen's words and parts. Empty strings are left out.
+export struct SetupPage {
+    heading: string,
+    body: string,
+    // An InfoBar-style caution line (0.1.4, shared shortcuts).
+    alert: string,
+    // Ticked result lines.
+    ticks: [string],
+    checkbox: string,
+    // A code line, for failures ("Error 0x…").
+    code: string,
+    // Small print under the words.
+    note: string,
+    link: string,
+    art: SetupArt,
+    progress: SetupProgress,
+    primary: string,
+    secondary: string,
+    // The licence and notices, scrolling, in place of the body.
+    licence: bool,
+}
+
+// ---- shared parts ----------------------------------------------------------------------------
+
+// The colours a look draws its words and controls with.
+struct Ink {
+    text: color,
+    soft: color,
+    link: color,
+    success: color,
+    alert-back: color,
+    alert-edge: color,
+    caution: color,
+    // The mark on a caution badge.
+    on-caution: color,
+    error: color,
+}
+
+// A tick, as drawn by a check mark that draws itself: `drawn` runs 0 to 1.
+component Tick inherits Rectangle {
+    in property <color> stroke;
+    in property <length> thickness: 2px;
+    in property <float> drawn: 1;
+    clip: true;
+    Rectangle {
+        x: 0;
+        width: parent.width * root.drawn;
+        clip: true;
+        Path {
+            x: 0;
+            width: root.width;
+            height: root.height;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            commands: "M 5.5 12.5 L 10 17 L 18.5 7.5";
+            stroke: root.stroke;
+            stroke-width: root.thickness;
+        }
+    }
+}
+
+// An exclamation mark.
+component Bang inherits Rectangle {
+    in property <color> ink;
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height * 0.22;
+        width: parent.width * 0.1;
+        height: parent.height * 0.36;
+        border-radius: self.width / 2;
+        background: root.ink;
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height * 0.68;
+        width: parent.width * 0.11;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.ink;
+    }
+}
+
+// A round badge with a tick or an exclamation mark.
+component Badge inherits Rectangle {
+    in property <SetupArt> art;
+    in property <brush> fill;
+    in property <brush> ring: transparent;
+    in property <color> ink;
+    in property <float> drawn: 1;
+    in property <color> glow: transparent;
+    width: 64px;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: root.fill;
+    border-width: root.ring == transparent ? 0 : 2px;
+    border-color: root.ring;
+    drop-shadow-blur: root.glow == transparent ? 0 : 24px;
+    drop-shadow-color: root.glow;
+    accessible-role: none;
+    if root.art == SetupArt.done: Tick {
+        x: parent.width * 0.2;
+        y: parent.height * 0.2;
+        width: parent.width * 0.6;
+        height: parent.height * 0.6;
+        stroke: root.ink;
+        thickness: root.width / 18;
+        drawn: root.drawn;
+    }
+    if root.art == SetupArt.caution || root.art == SetupArt.error: Bang {
+        width: parent.width;
+        height: parent.height;
+        ink: root.ink;
+    }
+}
+
+// A nook, as one of the three looks draws it, holding six icon blanks.
+component NookArt inherits Rectangle {
+    in property <LookCard> card;
+    in property <string> title;
+    in property <bool> emptied;
+    in property <bool> glow;
+    property <length> icon: min(self.height * 0.2, 16px);
+    border-radius: root.card.radius;
+    drop-shadow-blur: root.glow ? 22px : 14px;
+    drop-shadow-offset-y: root.glow ? 0 : 6px;
+    drop-shadow-color: root.glow ? root.card.edge-from.transparentize(0.35) : #0000004d;
+    // The shadow needs a fill of its own; a faint one, so the glass still shows the desk.
+    background: root.card.body-to.transparentize(0.9);
+    Rectangle {
+        border-radius: root.card.radius;
+        clip: true;
+        background: @linear-gradient(135deg, root.card.body-from 0%, root.card.body-to 100%);
+        border-width: root.card.edge-width;
+        border-color: root.card.edge-vertical ? @linear-gradient(180deg, root.card.edge-from 0%, root.card.edge-to 100%) : @linear-gradient(135deg, root.card.edge-from 0%, root.card.edge-to 100%);
+        Rectangle {
+            y: 0;
+            height: root.icon + 6px;
+            background: root.card.has-title ? @linear-gradient(135deg, root.card.title-from 0%, root.card.title-to 100%) : transparent;
+        }
+        Text {
+            x: 8px;
+            y: 3px;
+            width: parent.width - 12px;
+            text: root.title;
+            font-size: max(9px, root.icon * 0.7);
+            font-weight: 600;
+            color: root.card.text;
+            overflow: elide;
+            accessible-role: none;
+        }
+        Rectangle {
+            x: 6px;
+            y: root.icon + 6px;
+            width: parent.width - 12px;
+            height: root.card.rule-thickness;
+            background: @linear-gradient(135deg, root.card.rule-from 0%, root.card.rule-to 100%);
+        }
+        for i in (root.emptied ? 0 : 6): Rectangle {
+            x: 8px + mod(i, 3) * (root.icon + 8px);
+            y: root.icon + 14px + floor(i / 3) * (root.icon + 10px);
+            width: root.icon;
+            height: root.icon;
+            border-radius: root.icon / 4;
+            background: root.card.text.transparentize(0.72);
+        }
+    }
+}
+
+// A loose desktop icon: a tile and its label bar.
+component LooseIcon inherits Rectangle {
+    in property <length> size: 14px;
+    in property <color> ink: #ffffff;
+    width: root.size * 1.6;
+    height: root.size * 1.7;
+    Rectangle {
+        x: root.size * 0.3;
+        width: root.size;
+        height: root.size;
+        border-radius: root.size / 4;
+        background: root.ink.transparentize(0.15);
+        drop-shadow-blur: 4px;
+        drop-shadow-color: #00000040;
+    }
+    Rectangle {
+        x: root.size * 0.1;
+        y: root.size * 1.3;
+        width: root.size * 1.4;
+        height: max(2px, root.size * 0.2);
+        border-radius: 1px;
+        background: root.ink.transparentize(0.3);
+    }
+}
+
+// The desk: three nooks (Fluent, Glass, Neon) on a wallpaper. `tall` stacks them for A's
+// panel; otherwise they sit in a row. Returning: the nooks empty and the icons sit loose on
+// the desktop again. Dimmed: a badge sits on top.
+component Desk inherits Rectangle {
+    in property <[LookCard]> cards;
+    in property <bool> tall;
+    in property <bool> returning;
+    in property <bool> dimmed;
+    in property <bool> glow;
+    in property <length> radius;
+    in property <brush> wallpaper;
+    // The loose icons' colour.
+    in property <color> icon-ink: #ffffff;
+    property <length> nw: root.tall ? root.width * 0.62 : root.width * 0.27;
+    property <length> nh: root.tall ? root.height * 0.19 : root.height * 0.6;
+    property <length> icon: min(root.nh * 0.18, 14px);
+    border-radius: root.radius;
+    clip: true;
+    background: root.wallpaper;
+    accessible-role: none;
+    Rectangle {
+        opacity: root.dimmed ? 0.4 : root.returning ? 0.55 : 1;
+        NookArt {
+            x: root.tall ? root.width * 0.1 : root.width * 0.08;
+            y: root.tall ? root.height * 0.13 : root.height * 0.24;
+            width: root.nw;
+            height: root.nh;
+            card: root.cards[0];
+            title: "Projects";
+            emptied: root.returning;
+            glow: root.glow;
+        }
+        NookArt {
+            x: root.tall ? root.width * 0.28 : root.width * 0.37;
+            y: root.tall ? root.height * 0.4 : root.height * 0.12;
+            width: root.nw;
+            height: root.nh;
+            card: root.cards[1];
+            title: "Documents";
+            emptied: root.returning;
+            glow: root.glow;
+        }
+        NookArt {
+            x: root.tall ? root.width * 0.14 : root.width * 0.66;
+            y: root.tall ? root.height * 0.67 : root.height * 0.3;
+            width: root.nw;
+            height: root.nh;
+            card: root.cards[2];
+            title: "Downloads";
+            emptied: root.returning;
+            glow: root.glow;
+        }
+    }
+    // The icons, back on the desktop in a column down the left.
+    // Two columns down A's tall panel; one down the left of a row, clear of the first nook.
+    for i in (root.returning ? (root.tall ? 10 : 4) : 0): LooseIcon {
+        size: root.tall ? 16px : root.icon;
+        ink: root.icon-ink;
+        x: root.tall ? 14px + mod(i, 2) * self.width * 1.05 : 2px;
+        y: root.tall ? 22px + floor(i / 2) * self.height * 1.1 : 4px + i * self.height * 1.05;
+    }
+}
+
+// The words: heading, body (or the licence), caution line, ticks, checkbox, code, note.
+component Words inherits VerticalLayout {
+    in property <SetupPage> page;
+    in property <Ink> ink;
+    in property <TextHorizontalAlignment> align: left;
+    in property <length> heading-size: 28px;
+    in property <int> heading-weight: 600;
+    in property <string> licence-text;
+    in-out property <bool> remove-settings;
+    spacing: 8px;
+    Text {
+        text: root.page.heading;
+        font-family: "Segoe UI Variable Display";
+        font-size: root.heading-size;
+        font-weight: root.heading-weight;
+        color: root.ink.text;
+        horizontal-alignment: root.align;
+        wrap: word-wrap;
+        accessible-role: text;
+    }
+    if root.page.body != "": Text {
+        text: root.page.body;
+        color: root.ink.soft;
+        horizontal-alignment: root.align;
+        wrap: word-wrap;
+    }
+    if root.page.licence: ScrollView {
+        vertical-stretch: 1;
+        min-height: 120px;
+        VerticalLayout {
+            padding-right: 12px;
+            Text {
+                text: root.licence-text;
+                font-size: Theme.caption-size;
+                color: root.ink.soft;
+                wrap: word-wrap;
+            }
+        }
+    }
+    if root.page.alert != "": Rectangle {
+        background: root.ink.alert-back;
+        border-color: root.ink.alert-edge;
+        border-width: 1px;
+        border-radius: 6px;
+        HorizontalLayout {
+            padding: 10px;
+            padding-left: 12px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Badge {
+                    width: 16px;
+                    art: SetupArt.caution;
+                    fill: root.ink.caution;
+                    ink: root.ink.on-caution;
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.page.alert;
+                font-size: Theme.caption-size;
+                color: root.ink.text;
+                wrap: word-wrap;
+            }
+        }
+    }
+    if root.page.ticks.length > 0: VerticalLayout {
+        padding-top: 4px;
+        spacing: 6px;
+        for line in root.page.ticks: HorizontalLayout {
+            spacing: 10px;
+            alignment: root.align == TextHorizontalAlignment.center ? center : start;
+            Tick {
+                width: 18px;
+                height: 18px;
+                stroke: root.ink.success;
+                thickness: 2.2px;
+            }
+            Text {
+                text: line;
+                color: root.ink.text;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+    if root.page.checkbox != "": HorizontalLayout {
+        alignment: root.align == TextHorizontalAlignment.center ? center : start;
+        CheckBox {
+            text: root.page.checkbox;
+            checked <=> root.remove-settings;
+        }
+    }
+    if root.page.code != "": Text {
+        text: root.page.code;
+        font-size: Theme.caption-size;
+        color: root.ink.soft;
+        horizontal-alignment: root.align;
+    }
+    if root.page.note != "": Text {
+        text: root.page.note;
+        font-size: Theme.caption-size;
+        color: root.ink.soft;
+        horizontal-alignment: root.align;
+        wrap: word-wrap;
+    }
+}
+
+// A link: accent words that act as a button.
+component Link inherits Text {
+    callback clicked();
+    font-size: Theme.caption-size;
+    vertical-alignment: center;
+    accessible-role: button;
+    accessible-action-default => {
+        root.clicked();
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// C's button: the Cyber gradient with a soft glow, or a quiet outline.
+component GlowButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> dark;
+    callback clicked();
+    min-width: max(96px, label.preferred-width + 36px);
+    height: 32px;
+    border-radius: 16px;
+    background: root.primary ? @linear-gradient(90deg, #22d3ee 0%, #ec4899 100%) : (root.dark ? #ffffff12 : #0b122008);
+    border-width: root.primary ? 0 : 1px;
+    border-color: root.dark ? #ffffff38 : #0b122038;
+    drop-shadow-blur: root.primary ? 18px : 0;
+    drop-shadow-color: root.dark ? #22d3ee59 : #ec489940;
+    opacity: touch.pressed ? 0.85 : 1;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+    label := Text {
+        text: root.text;
+        font-weight: 600;
+        color: root.primary ? #071023 : (root.dark ? #e8eff5 : #0b1220);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if focus.has-focus: FocusRing {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        radius: 19px;
+    }
+}
+
+// C's progress: a thin Cyber-gradient line, glowing.
+component GlowBar inherits Rectangle {
+    in property <float> progress;
+    in property <bool> working;
+    in property <bool> dark;
+    in property <float> sweep;
+    height: 4px;
+    border-radius: 2px;
+    background: root.dark ? #ffffff1a : #0b12201a;
+    Rectangle {
+        x: root.working ? (parent.width * 1.3) * root.sweep - parent.width * 0.3 : 0;
+        width: root.working ? parent.width * 0.3 : parent.width * root.progress;
+        border-radius: 2px;
+        background: @linear-gradient(90deg, #22d3ee 0%, #ec4899 100%);
+        drop-shadow-blur: 8px;
+        drop-shadow-color: #22d3ee99;
+    }
+}
+
+// The bottom of every screen: the link and the buttons, or the step line and a progress bar.
+component Actions inherits HorizontalLayout {
+    in property <SetupPage> page;
+    in property <Ink> ink;
+    in property <bool> glow;
+    in property <bool> dark;
+    in property <string> step;
+    in property <float> progress;
+    in property <float> sweep;
+    callback primary-clicked();
+    callback secondary-clicked();
+    callback link-clicked();
+    spacing: 8px;
+    if root.page.progress != SetupProgress.none: VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 8px;
+        alignment: end;
+        if root.page.progress == SetupProgress.steps: Text {
+            text: root.step;
+            font-size: Theme.caption-size;
+            color: root.ink.soft;
+        }
+        if root.glow: GlowBar {
+            progress: root.progress;
+            working: root.page.progress == SetupProgress.working;
+            dark: root.dark;
+            sweep: root.sweep;
+        }
+        if !root.glow: ProgressIndicator {
+            progress: root.progress;
+            indeterminate: root.page.progress == SetupProgress.working;
+        }
+    }
+    if root.page.progress == SetupProgress.none && root.page.link != "": Link {
+        text: root.page.link;
+        color: root.ink.link;
+        clicked => {
+            root.link-clicked();
+        }
+    }
+    if root.page.progress == SetupProgress.none: Rectangle {
+        horizontal-stretch: 1;
+    }
+    if root.page.progress == SetupProgress.none && root.page.secondary != "" && !root.glow: Button {
+        text: root.page.secondary;
+        clicked => {
+            root.secondary-clicked();
+        }
+    }
+    if root.page.progress == SetupProgress.none && root.page.primary != "" && !root.glow: Button {
+        text: root.page.primary;
+        primary: true;
+        clicked => {
+            root.primary-clicked();
+        }
+    }
+    if root.page.progress == SetupProgress.none && root.page.secondary != "" && root.glow: GlowButton {
+        text: root.page.secondary;
+        dark: root.dark;
+        clicked => {
+            root.secondary-clicked();
+        }
+    }
+    if root.page.progress == SetupProgress.none && root.page.primary != "" && root.glow: GlowButton {
+        text: root.page.primary;
+        primary: true;
+        dark: root.dark;
+        clicked => {
+            root.primary-clicked();
+        }
+    }
+}
+
+// What each look's screen gets.
+component LookBase inherits Rectangle {
+    in property <SetupPage> page;
+    in property <[LookCard]> cards;
+    in property <bool> dark;
+    in property <string> step;
+    in property <float> progress;
+    in property <float> sweep;
+    in property <float> drawn;
+    in property <string> licence-text;
+    in-out property <bool> remove-settings;
+    // The smallest size its layout fits in.
+    in-out property <length> need-width;
+    in-out property <length> need-height;
+    callback primary-clicked();
+    callback secondary-clicked();
+    callback link-clicked();
+}
+
+// ---- A: Glass desk ---------------------------------------------------------------------------
+
+component GlassDesk inherits LookBase {
+    property <Ink> ink: {
+        text: Palette.foreground,
+        soft: Palette.foreground.transparentize(0.3),
+        link: Palette.accent-background,
+        success: root.dark ? #6ccb5f : #0f7b0f,
+        alert-back: root.dark ? #433519 : #fff4ce,
+        alert-edge: root.dark ? #ffffff14 : #0000000f,
+        caution: root.dark ? #fce100 : #9d5d00,
+        on-caution: root.dark ? #000000e6 : #ffffff,
+        error: root.dark ? #ff99a4 : #c42b1c,
+    };
+    property <bool> badged: root.page.art == SetupArt.done || root.page.art == SetupArt.caution || root.page.art == SetupArt.error;
+    need-width: lay.min-width;
+    need-height: lay.min-height;
+    lay := HorizontalLayout {
+        // Two-fifths: the Aurora desk.
+        Desk {
+            width: 224px;
+            tall: true;
+            cards: root.cards;
+            returning: root.page.art == SetupArt.returning;
+            dimmed: root.badged;
+            wallpaper: root.dark ? @linear-gradient(150deg, #14b8a6 0%, #6d28d9 100%) : @linear-gradient(150deg, #2dd4bf 0%, #8b5cf6 100%);
+            if root.badged: Badge {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 76px;
+                art: root.page.art;
+                fill: #ffffffeb;
+                ink: root.page.art == SetupArt.done ? #0f766e : (root.page.art == SetupArt.error ? #c42b1c : #b45309);
+                drawn: root.drawn;
+                glow: #00000059;
+            }
+        }
+        VerticalLayout {
+            padding: 32px;
+            padding-top: 40px;
+            padding-bottom: 28px;
+            spacing: 20px;
+            Words {
+                vertical-stretch: root.page.licence ? 1 : 0;
+                page: root.page;
+                ink: root.ink;
+                heading-size: 30px;
+                licence-text: root.licence-text;
+                remove-settings <=> root.remove-settings;
+            }
+            if !root.page.licence: Rectangle {
+                vertical-stretch: 1;
+            }
+            Actions {
+                page: root.page;
+                ink: root.ink;
+                dark: root.dark;
+                step: root.step;
+                progress: root.progress;
+                sweep: root.sweep;
+                primary-clicked => {
+                    root.primary-clicked();
+                }
+                secondary-clicked => {
+                    root.secondary-clicked();
+                }
+                link-clicked => {
+                    root.link-clicked();
+                }
+            }
+        }
+    }
+}
+
+// ---- B: Quiet Fluent -------------------------------------------------------------------------
+
+component QuietFluent inherits LookBase {
+    property <Ink> ink: {
+        text: Palette.foreground,
+        soft: Palette.foreground.transparentize(0.3),
+        link: Palette.accent-background,
+        success: root.dark ? #6ccb5f : #0f7b0f,
+        alert-back: root.dark ? #433519 : #fff4ce,
+        alert-edge: root.dark ? #ffffff14 : #0000000f,
+        caution: root.dark ? #fce100 : #9d5d00,
+        on-caution: root.dark ? #000000e6 : #ffffff,
+        error: root.dark ? #ff99a4 : #c42b1c,
+    };
+    need-width: lay.min-width;
+    need-height: lay.min-height;
+    lay := VerticalLayout {
+        VerticalLayout {
+            padding: 32px;
+            padding-top: 28px;
+            padding-bottom: 16px;
+            spacing: 18px;
+            vertical-stretch: 1;
+            alignment: root.page.licence ? stretch : center;
+            if root.page.art == SetupArt.desk || root.page.art == SetupArt.returning: HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 236px;
+                    height: 92px;
+                    border-radius: 8px;
+                    background: Palette.alternate-background;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    Desk {
+                        x: 6px;
+                        y: 6px;
+                        width: parent.width - 12px;
+                        height: parent.height - 12px;
+                        radius: 4px;
+                        cards: root.cards;
+                        returning: root.page.art == SetupArt.returning;
+                        wallpaper: root.dark ? @linear-gradient(135deg, #1f3b63 0%, #3a2d5c 100%) : @linear-gradient(135deg, #a9c7ee 0%, #d8c6ef 100%);
+                    }
+                }
+            }
+            if root.page.art == SetupArt.done || root.page.art == SetupArt.caution || root.page.art == SetupArt.error: HorizontalLayout {
+                alignment: center;
+                padding-top: 12px;
+                Badge {
+                    width: 56px;
+                    art: root.page.art;
+                    fill: root.page.art == SetupArt.done ? root.ink.success : (root.page.art == SetupArt.error ? root.ink.error : root.ink.caution);
+                    ink: root.dark ? #000000e6 : #ffffff;
+                    drawn: root.drawn;
+                }
+            }
+            Words {
+                vertical-stretch: root.page.licence ? 1 : 0;
+                page: root.page;
+                ink: root.ink;
+                align: root.page.licence ? TextHorizontalAlignment.left : TextHorizontalAlignment.center;
+                heading-size: 24px;
+                licence-text: root.licence-text;
+                remove-settings <=> root.remove-settings;
+            }
+        }
+        // The command bar.
+        Rectangle {
+            background: Palette.alternate-background;
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Palette.border;
+            }
+            HorizontalLayout {
+                padding: 24px;
+                padding-top: 18px;
+                padding-bottom: 18px;
+                Actions {
+                    page: root.page;
+                    ink: root.ink;
+                    dark: root.dark;
+                    step: root.step;
+                    progress: root.progress;
+                    sweep: root.sweep;
+                    primary-clicked => {
+                        root.primary-clicked();
+                    }
+                    secondary-clicked => {
+                        root.secondary-clicked();
+                    }
+                    link-clicked => {
+                        root.link-clicked();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- C: Night shift --------------------------------------------------------------------------
+
+component NightShift inherits LookBase {
+    property <Ink> ink: {
+        text: root.dark ? #e8eff5 : #0b1220,
+        soft: root.dark ? #93a4bf : #4a5873,
+        link: root.dark ? #22d3ee : #0891b2,
+        success: root.dark ? #22d3ee : #0891b2,
+        alert-back: root.dark ? #f59e0b1f : #f59e0b1a,
+        alert-edge: root.dark ? #f59e0b59 : #f59e0b66,
+        caution: #f59e0b,
+        on-caution: #0a1024,
+        error: #f43f5e,
+    };
+    property <bool> badged: root.page.art == SetupArt.done || root.page.art == SetupArt.caution || root.page.art == SetupArt.error;
+    need-width: lay.min-width;
+    need-height: lay.min-height;
+    background: root.dark ? @linear-gradient(170deg, #0a1024 0%, #0d1631 55%, #160f2c 100%) : @linear-gradient(170deg, #f5f7fd 0%, #eef2fb 55%, #f4eefb 100%);
+    lay := VerticalLayout {
+        // The desk, across the top, on a faint grid.
+        Rectangle {
+            height: root.page.licence ? 72px : 136px;
+            clip: true;
+            for i in 24: Rectangle {
+                x: i * 24px;
+                width: 1px;
+                background: root.dark ? #22d3ee0f : #0891b212;
+            }
+            for i in 6: Rectangle {
+                y: i * 24px;
+                height: 1px;
+                background: root.dark ? #22d3ee0f : #0891b212;
+            }
+            Desk {
+                x: 28px;
+                width: parent.width - 56px;
+                y: 0;
+                height: parent.height;
+                cards: root.cards;
+                glow: true;
+                returning: root.page.art == SetupArt.returning;
+                dimmed: root.badged || root.page.licence;
+                wallpaper: transparent;
+                icon-ink: root.dark ? #ffffff : #3b4a66;
+            }
+            if root.badged: Badge {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 68px;
+                art: root.page.art;
+                fill: root.dark ? #0a1024e6 : #ffffffe6;
+                ring: root.page.art == SetupArt.done ? @linear-gradient(135deg, #22d3ee 0%, #ec4899 100%) : (root.page.art == SetupArt.error ? root.ink.error : root.ink.caution);
+                ink: root.page.art == SetupArt.done ? root.ink.success : (root.page.art == SetupArt.error ? root.ink.error : root.ink.caution);
+                glow: root.page.art == SetupArt.done ? #22d3ee66 : (root.page.art == SetupArt.error ? #f43f5e55 : #f59e0b55);
+                drawn: root.drawn;
+            }
+            // The horizon: where the desk meets the words.
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: @linear-gradient(90deg, #22d3ee00 0%, #22d3ee80 30%, #ec489980 70%, #ec489900 100%);
+            }
+        }
+        VerticalLayout {
+            padding: 32px;
+            padding-top: 20px;
+            padding-bottom: 24px;
+            spacing: 16px;
+            vertical-stretch: 1;
+            Words {
+                vertical-stretch: root.page.licence ? 1 : 0;
+                page: root.page;
+                ink: root.ink;
+                heading-size: 30px;
+                heading-weight: 350;
+                licence-text: root.licence-text;
+                remove-settings <=> root.remove-settings;
+            }
+            if !root.page.licence: Rectangle {
+                vertical-stretch: 1;
+            }
+            Actions {
+                page: root.page;
+                ink: root.ink;
+                glow: true;
+                dark: root.dark;
+                step: root.step;
+                progress: root.progress;
+                sweep: root.sweep;
+                primary-clicked => {
+                    root.primary-clicked();
+                }
+                secondary-clicked => {
+                    root.secondary-clicked();
+                }
+                link-clicked => {
+                    root.link-clicked();
+                }
+            }
+        }
+    }
+}
+
+// ---- the window ------------------------------------------------------------------------------
+
+export component SetupWindow inherits NookeryWindow {
+    window-title: "Nookery Setup";
+    natural-width: 560px;
+    natural-height: 420px;
+    width: 560px;
+    height: 420px;
+    in property <SetupLook> look;
+    in property <SetupScreen> screen;
+    // The nook looks' previews (present::look_cards): Fluent, Glass and Neon are drawn.
+    in property <[LookCard]> cards;
+    // This setup's version, and the installed one it updates or meets.
+    in property <string> version;
+    in property <string> other-version;
+    // Items in nooks, and how many of them are shortcuts shared with everyone.
+    in property <int> items;
+    in property <int> shared;
+    in property <string> code;
+    in property <string> step;
+    in property <float> progress;
+    in property <string> licence-text;
+    in-out property <bool> remove-settings;
+    // The check mark draws itself (200 ms) as this runs 0 to 1. Rust animates it.
+    in property <float> drawn: 1;
+    // The working bar's sweep, 0 to 1.
+    in property <float> sweep: 0.45;
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <SetupPage> page: root.words(root.screen);
+    out property <length> need-width: root.look == SetupLook.glass-desk ? a.need-width : root.look == SetupLook.quiet-fluent ? b.need-width : c.need-width;
+    out property <length> need-height: root.look == SetupLook.glass-desk ? a.need-height : root.look == SetupLook.quiet-fluent ? b.need-height : c.need-height;
+    callback primary-clicked();
+    callback secondary-clicked();
+    callback link-clicked();
+
+    pure function items-line(n: int, tail: string) -> string {
+        return (n == 1 ? "1 item" : n + " items") + tail;
+    }
+
+    pure function shortcuts(n: int) -> string {
+        return n == 1 ? "1 shortcut" : n + " shortcuts";
+    }
+
+    pure function words(s: SetupScreen) -> SetupPage {
+        if s == SetupScreen.welcome || s == SetupScreen.welcome-old-nooks || s == SetupScreen.installing {
+            return {
+                heading: "Nookery",
+                body: "Glass nooks that keep your desktop tidy.",
+                alert: s == SetupScreen.welcome-old-nooks ? "Clearpane Nooks 0.1.4 is installed. Nookery will wait until you uninstall it." : "",
+                note: "Installs just for you, in a second. No admin needed. Free and open source (MIT).",
+                link: "Licence and notices",
+                art: SetupArt.desk,
+                progress: s == SetupScreen.installing ? SetupProgress.steps : SetupProgress.none,
+                primary: "Install",
+                secondary: "Cancel",
+            };
+        }
+        if s == SetupScreen.finished {
+            return {
+                heading: "Nookery is ready",
+                body: "Find it in Start, or in the tray by the clock.",
+                art: SetupArt.done,
+                primary: "Open Nookery",
+            };
+        }
+        if s == SetupScreen.already-installed {
+            return {
+                heading: "Nookery",
+                body: "Nookery " + root.version + " is already installed.",
+                art: SetupArt.desk,
+                primary: "Open Nookery",
+                secondary: "Reinstall",
+            };
+        }
+        if s == SetupScreen.update {
+            return {
+                heading: "Update Nookery",
+                body: "Update Nookery " + root.version + " to " + root.other-version + ".",
+                note: "Nookery closes for a moment and opens again. Your nooks stay as they are.",
+                art: SetupArt.desk,
+                primary: "Update",
+                secondary: "Cancel",
+            };
+        }
+        if s == SetupScreen.updated {
+            return {
+                heading: "Nookery is up to date",
+                body: "Nookery " + root.other-version + " is running. Find it in the tray by the clock.",
+                art: SetupArt.done,
+                primary: "Close",
+            };
+        }
+        if s == SetupScreen.newer-installed {
+            return {
+                heading: "Nookery",
+                body: "A newer Nookery (" + root.other-version + ") is already installed.",
+                art: SetupArt.desk,
+                primary: "Open Nookery",
+            };
+        }
+        if s == SetupScreen.elevated {
+            return {
+                heading: "Run Setup normally",
+                body: "Nookery installs just for you, so run Setup without \u{201C}Run as administrator\u{201D}.",
+                art: SetupArt.caution,
+                primary: "Close",
+            };
+        }
+        if s == SetupScreen.failed {
+            return {
+                heading: "Nookery couldn\u{2019}t be installed",
+                body: "Nothing was changed.",
+                code: "Error " + root.code,
+                art: SetupArt.error,
+                primary: "Close",
+                secondary: "Copy details",
+            };
+        }
+        if s == SetupScreen.licence {
+            return {
+                heading: "Licence and notices",
+                licence: true,
+                art: SetupArt.desk,
+                primary: "Back",
+            };
+        }
+        if s == SetupScreen.uninstall-confirm {
+            return {
+                heading: "Uninstall Nookery?",
+                body: "Everything in your nooks goes back on your desktop, exactly where it is now. Nothing is deleted.",
+                checkbox: "Also remove my Nookery settings",
+                art: SetupArt.desk,
+                // Keep Nookery is the default, so Enter doesn't uninstall.
+                primary: "Keep Nookery",
+                secondary: "Uninstall",
+            };
+        }
+        if s == SetupScreen.putting-back {
+            return {
+                heading: "Putting things back",
+                body: root.items-line(root.items, " going back on your desktop\u{2026}"),
+                alert: root.shared > 0 ? "Windows will ask once, for " + root.shortcuts(root.shared) + " shared with everyone on this PC." : "",
+                art: SetupArt.returning,
+                progress: SetupProgress.working,
+            };
+        }
+        if s == SetupScreen.uninstalled {
+            return {
+                heading: "Nookery is uninstalled",
+                ticks: root.remove-settings ? [
+                    root.items-line(root.items, root.items == 1 ? " is back on your desktop" : " are back on your desktop"),
+                    "Removed from Start and Startup",
+                    "Your settings were removed"
+                ] : [
+                    root.items-line(root.items, root.items == 1 ? " is back on your desktop" : " are back on your desktop"),
+                    "Removed from Start and Startup"
+                ],
+                art: SetupArt.done,
+                primary: "Close",
+            };
+        }
+        if s == SetupScreen.still-hidden {
+            return {
+                heading: "Some shortcuts are still hidden",
+                body: (root.shared == 1 ? "1 shared shortcut is" : root.shared + " shared shortcuts are") + " still hidden, because Windows\u{2019} prompt was declined.",
+                note: "If you finish now, they stay hidden until you reinstall Nookery.",
+                art: SetupArt.caution,
+                primary: "Try again",
+                secondary: "Finish uninstalling",
+            };
+        }
+        return {
+            heading: "Nookery is still installed",
+            body: "Nookery couldn\u{2019}t put everything back, so it is still installed.",
+            code: "Error " + root.code,
+            art: SetupArt.error,
+            primary: "Close",
+        };
+    }
+
+    a := GlassDesk {
+        visible: root.look == SetupLook.glass-desk;
+        page: root.page;
+        cards: root.cards;
+        dark: root.dark;
+        step: root.step;
+        progress: root.progress;
+        sweep: root.sweep;
+        drawn: root.drawn;
+        licence-text: root.licence-text;
+        remove-settings <=> root.remove-settings;
+        primary-clicked => {
+            root.primary-clicked();
+        }
+        secondary-clicked => {
+            root.secondary-clicked();
+        }
+        link-clicked => {
+            root.link-clicked();
+        }
+    }
+    b := QuietFluent {
+        visible: root.look == SetupLook.quiet-fluent;
+        page: root.page;
+        cards: root.cards;
+        dark: root.dark;
+        step: root.step;
+        progress: root.progress;
+        sweep: root.sweep;
+        drawn: root.drawn;
+        licence-text: root.licence-text;
+        remove-settings <=> root.remove-settings;
+        primary-clicked => {
+            root.primary-clicked();
+        }
+        secondary-clicked => {
+            root.secondary-clicked();
+        }
+        link-clicked => {
+            root.link-clicked();
+        }
+    }
+    c := NightShift {
+        visible: root.look == SetupLook.night-shift;
+        page: root.page;
+        cards: root.cards;
+        dark: root.dark;
+        step: root.step;
+        progress: root.progress;
+        sweep: root.sweep;
+        drawn: root.drawn;
+        licence-text: root.licence-text;
+        remove-settings <=> root.remove-settings;
+        primary-clicked => {
+            root.primary-clicked();
+        }
+        secondary-clicked => {
+            root.secondary-clicked();
+        }
+        link-clicked => {
+            root.link-clicked();
+        }
+    }
+}
