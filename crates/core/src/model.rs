@@ -137,6 +137,10 @@ impl Look {
 }
 
 /// A gradient colour theme, kept apart from [`NookTint`] so 0.1.4 can still read the file.
+///
+/// Rollback: 0.1.4's `JsonFile` options leave `UnmappedMemberHandling` at its default (skip),
+/// so 0.1.4 reads a layout with `Look`, `Gradient` and `Transparency` (and settings with
+/// `DefaultLook`) and ignores them; saving from 0.1.4 then drops them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Gradient {
     Aurora,
@@ -199,6 +203,14 @@ enum Loose {
     Real(f64),
     #[allow(dead_code)]
     Other(serde::de::IgnoredAny),
+}
+
+fn is_opaque(t: &u8) -> bool {
+    normalize_transparency(f64::from(*t)) == 0
+}
+
+fn write_transparency<S: Serializer>(t: &u8, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u8(normalize_transparency(f64::from(*t)))
 }
 
 /// A known name gives its value; anything else gives the default.
@@ -277,11 +289,15 @@ pub struct Nook {
     )]
     pub gradient: Option<Gradient>,
     /// How see-through the body and title are, in percent: 0 to
-    /// [`TRANSPARENCY_MAX`], in steps of [`TRANSPARENCY_STEP`].
+    /// [`TRANSPARENCY_MAX`], in steps of [`TRANSPARENCY_STEP`]. Set it with
+    /// [`Nook::set_transparency`], which normalises; any value that comes from outside (the UI
+    /// process's messages included) must go through it. Reading and writing the file, and
+    /// drawing, normalise as well, so a stray value can't reach the screen or the disk.
     #[serde(
         default,
         deserialize_with = "lenient_transparency",
-        skip_serializing_if = "is_default"
+        serialize_with = "write_transparency",
+        skip_serializing_if = "is_opaque"
     )]
     pub transparency: u8,
     #[serde(default)]
@@ -291,6 +307,20 @@ pub struct Nook {
     /// "Keep tidy": new desktop files of this category go into this nook automatically.
     #[serde(default)]
     pub collects: Option<Category>,
+}
+
+impl Nook {
+    /// Sets the transparency from any number: clamped to 0..=[`TRANSPARENCY_MAX`] and rounded
+    /// to the nearest step of [`TRANSPARENCY_STEP`] (see [`normalize_transparency`]).
+    pub fn set_transparency(&mut self, percent: f64) {
+        self.transparency = normalize_transparency(percent);
+    }
+
+    /// This nook with its transparency set as [`Nook::set_transparency`] sets it.
+    pub fn with_transparency(mut self, percent: f64) -> Self {
+        self.set_transparency(percent);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

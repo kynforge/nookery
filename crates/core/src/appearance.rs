@@ -4,8 +4,22 @@
 //!
 //! Fluent is 0.1.4's nook and draws exactly as before. The other looks' numbers are defaults
 //! until Matt picks from screenshots.
+//!
+//! **Readable on any wallpaper.** The body's text and the title, drawn as they are (the title at
+//! its `title_opacity`, over the title strip), reach at least [`MIN_CONTRAST`] (4.5:1, WCAG AA)
+//! over mid-grey and over the worst wallpaper for the theme: pure white under a dark nook, pure
+//! black under a light one. That holds for every look, tint and gradient and **at every
+//! transparency, 0, 45 and 90 included**. Where the panel alone can't give it, [`NookStyle`]'s
+//! `text_halo` is set and the renderer must draw it: a soft glow behind the title and labels,
+//! as Explorer shadows desktop icon labels. With no halo drawn, the guarantee is only that of
+//! the panel: at 0 transparency Fluent and Neon reach 4.5:1 alone (save Fluent's Amber in the
+//! dark theme, 4.46:1, which is 0.1.4's colour and gets the halo); Glass and Minimal, the clear
+//! looks, take the halo. At 45, and at 90 where the panel is barely there, the panel alone
+//! guarantees nothing on a white or black wallpaper: there the halo carries the 4.5:1 (the
+//! halo alone gives about 8:1 under white text over white, and the title at Minimal's 0.75
+//! still clears 4.5:1). The tests check 0, 25, 45, 70 and 90.
 
-use crate::model::{Gradient, Look, Nook, NookTint};
+use crate::model::{Gradient, Look, Nook, NookTint, normalize_transparency};
 use crate::view::{Argb, tints};
 
 pub use crate::model::{TRANSPARENCY_MAX, TRANSPARENCY_STEP};
@@ -100,7 +114,14 @@ pub struct NookStyle {
     pub thumb: Argb,
     pub item_radius: f32,
     pub accent: AccentMode,
+    /// When set, the renderer draws a soft glow of this colour behind the title and the item
+    /// labels. Set exactly when the text, drawn as it is, would fall below [`MIN_CONTRAST`]
+    /// on the worst wallpaper (see the module's docs).
+    pub text_halo: Option<Argb>,
 }
+
+/// The contrast every nook's text reaches (WCAG AA for body text).
+pub const MIN_CONTRAST: f64 = 4.5;
 
 const fn argb(v: u32) -> Argb {
     Argb {
@@ -157,8 +178,9 @@ const DARK: Theme = Theme {
     focus_inner: argb(0xB300_0000),
 };
 
-/// Fluent's gradient body alpha; its title strip is `TITLE_EXTRA` more opaque.
-const FLUENT_GRADIENT_ALPHA: u8 = 0xB3;
+/// Fluent's gradient body alpha (the plan's `B3`, raised so white text reads on the dark
+/// stops over a white wallpaper); its title strip is `TITLE_EXTRA` more opaque.
+const FLUENT_GRADIENT_ALPHA: u8 = 0xCC;
 const TITLE_EXTRA: u8 = 0x26;
 /// Neon's glow: the edge's stops at 25%.
 const GLOW_ALPHA: u8 = 0x40;
@@ -199,6 +221,7 @@ pub fn style_for(
         thumb: theme.thumb,
         item_radius: 6.0,
         accent: AccentMode::Acrylic,
+        text_halo: None,
     };
     let pick = |d: u32, l: u32| argb(if dark { d } else { l });
     // The body at a look's alpha: the gradient's stops, else the tint mixed as 0.1.4 mixed it.
@@ -315,7 +338,84 @@ pub fn style_for(
             ..fluent
         },
     };
-    faded(s, transparency)
+    let s = faded(s, transparency);
+    NookStyle {
+        text_halo: needs_halo(&s, dark).then(|| halo(dark)),
+        ..s
+    }
+}
+
+/// The glow behind text: black under a dark nook's white text, white under a light one's.
+fn halo(dark: bool) -> Argb {
+    argb(if dark { 0xB300_0000 } else { 0xB3FF_FFFF })
+}
+
+/// Mid-grey, and the worst wallpaper for the theme.
+fn backdrops(dark: bool) -> [[f64; 3]; 2] {
+    [[128.0; 3], if dark { [255.0; 3] } else { [0.0; 3] }]
+}
+
+/// The worst contrast of the body's text and the title, as drawn, over `backdrops`, with or
+/// without a halo behind the text.
+pub fn worst_contrast(s: &NookStyle, dark: bool, halo: Option<Argb>) -> f64 {
+    let stops = |f: Fill| match f {
+        Fill::Solid(c) => [c, c],
+        Fill::Linear { from, to } => [from, to],
+    };
+    let body = stops(s.body);
+    let title = s.title.map(stops);
+    let behind_text = |under: [f64; 3]| match halo {
+        Some(h) => over(h, under),
+        None => under,
+    };
+    let title_text = Argb {
+        a: (f64::from(s.text.a) * f64::from(s.title_opacity)).round() as u8,
+        ..s.text
+    };
+    let mut worst = f64::INFINITY;
+    for backdrop in backdrops(dark) {
+        for i in 0..2 {
+            let b = over(body[i], backdrop);
+            let under = behind_text(b);
+            worst = worst.min(contrast(over(s.text, under), under));
+            let t = title.map_or(b, |t| over(t[i], b));
+            let under = behind_text(t);
+            worst = worst.min(contrast(over(title_text, under), under));
+        }
+    }
+    worst
+}
+
+fn needs_halo(s: &NookStyle, dark: bool) -> bool {
+    worst_contrast(s, dark, None) < MIN_CONTRAST
+}
+
+/// `top` composited over an opaque colour.
+fn over(top: Argb, under: [f64; 3]) -> [f64; 3] {
+    let a = f64::from(top.a) / 255.0;
+    let mix = |c: u8, u: f64| f64::from(c) * a + u * (1.0 - a);
+    [
+        mix(top.r, under[0]),
+        mix(top.g, under[1]),
+        mix(top.b, under[2]),
+    ]
+}
+
+/// WCAG's contrast ratio of two opaque colours.
+fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let lum = |c: [f64; 3]| {
+        let lin = |v: f64| {
+            let v = v / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    };
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
 /// 0.1.4's wash: none for no colour, `0x30` for a tint.
@@ -326,7 +426,7 @@ fn wash(tint: NookTint) -> u8 {
 /// Transparency multiplies the alpha of the body, the title strip and the line under it by
 /// `1 - t/100`. The edge, text, icons and highlights stay as they are.
 fn faded(s: NookStyle, transparency: u8) -> NookStyle {
-    let t = u32::from(transparency.min(TRANSPARENCY_MAX));
+    let t = u32::from(normalize_transparency(f64::from(transparency)));
     if t == 0 {
         return s;
     }
@@ -349,18 +449,19 @@ fn faded(s: NookStyle, transparency: u8) -> NookStyle {
     }
 }
 
-/// A gradient's body stops (opaque; the look sets the alpha).
+/// A gradient's body stops (opaque; the look sets the alpha). The dark stops are a shade
+/// darker than the plan's first table, so white text reads on them over a white wallpaper.
 pub fn gradient_stops(g: Gradient, dark: bool) -> (Argb, Argb) {
     let (from, to) = match (g, dark) {
-        (Gradient::Aurora, true) => (0x0F766E, 0x5B21B6),
+        (Gradient::Aurora, true) => (0x134E4A, 0x4C1D95),
         (Gradient::Aurora, false) => (0xCCFBF1, 0xEDE9FE),
-        (Gradient::Cyber, true) => (0x155E75, 0x9D174D),
+        (Gradient::Cyber, true) => (0x164E63, 0x831843),
         (Gradient::Cyber, false) => (0xCFFAFE, 0xFCE7F3),
-        (Gradient::Ember, true) => (0x92400E, 0x9F1239),
+        (Gradient::Ember, true) => (0x78350F, 0x881337),
         (Gradient::Ember, false) => (0xFEF3C7, 0xFFE4E6),
-        (Gradient::DeepSpace, true) => (0x1E1B4B, 0x0C4A6E),
+        (Gradient::DeepSpace, true) => (0x1E1B4B, 0x082F49),
         (Gradient::DeepSpace, false) => (0xE0E7FF, 0xE0F2FE),
-        (Gradient::Matrix, true) => (0x052E16, 0x134E4A),
+        (Gradient::Matrix, true) => (0x052E16, 0x042F2E),
         (Gradient::Matrix, false) => (0xDCFCE7, 0xCCFBF1),
     };
     (argb(0xFF00_0000 | from), argb(0xFF00_0000 | to))

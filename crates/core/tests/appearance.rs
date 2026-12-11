@@ -1,8 +1,8 @@
 mod common;
 
 use nookery_core::appearance::{
-    AccentMode, Fill, Glow, NookStyle, Rule, Stroke, TRANSPARENCY_MAX, TitleFont, gradient_name,
-    gradient_stops, gradient_vivid, look_name, style, style_for,
+    AccentMode, Fill, Glow, MIN_CONTRAST, NookStyle, Rule, Stroke, TRANSPARENCY_MAX, TitleFont,
+    gradient_name, gradient_stops, gradient_vivid, look_name, style, style_for, worst_contrast,
 };
 use nookery_core::model::{Gradient, Look, Nook, NookTint};
 use nookery_core::view::{Argb, tints};
@@ -150,6 +150,8 @@ fn fluent_with_no_gradient_and_no_transparency_is_exactly_todays_nook() {
                     button_border: argb(t.button_border),
                     thumb: argb(t.thumb),
                     accent: AccentMode::Acrylic,
+                    // 0.1.4's Amber in the dark reads 4.46:1 over a white wallpaper.
+                    text_halo: (dark && tint == NookTint::Amber).then_some(argb(0xB300_0000)),
                 },
                 "{tint:?} dark={dark}"
             );
@@ -168,23 +170,100 @@ fn style_for_matches_style() {
 
 // ---- every combination ------------------------------------------------------------------------
 
+/// The worst contrast of the body text and the title as drawn (the title at its opacity over
+/// the title strip, both over the halo when there is one), over mid-grey and over the worst
+/// wallpaper: white under a dark nook, black under a light one.
+fn as_drawn(s: &NookStyle, dark: bool, halo: Option<Argb>) -> f64 {
+    let pair = |f: &Fill| match *f {
+        Fill::Solid(c) => [c, c],
+        Fill::Linear { from, to } => [from, to],
+    };
+    let worst_wallpaper = if dark {
+        (255.0, 255.0, 255.0)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let title_text = Argb {
+        a: (f64::from(s.text.a) * f64::from(s.title_opacity)).round() as u8,
+        ..s.text
+    };
+    let with_halo = |c| halo.map_or(c, |h| over(h, c));
+    let mut worst = f64::MAX;
+    for wallpaper in [GREY, worst_wallpaper] {
+        for i in 0..2 {
+            let body = over(pair(&s.body)[i], wallpaper);
+            let under = with_halo(body);
+            worst = worst.min(contrast(over(s.text, under), under));
+            let strip = s.title.as_ref().map_or(body, |t| over(pair(t)[i], body));
+            let under = with_halo(strip);
+            worst = worst.min(contrast(over(title_text, under), under));
+        }
+    }
+    worst
+}
+
 #[test]
-fn every_look_colour_and_theme_has_readable_text_over_mid_grey() {
+fn text_as_drawn_reads_on_any_wallpaper_at_every_transparency() {
     for look in Look::ALL {
         for (tint, gradient) in colours() {
             for dark in [false, true] {
-                let s = style(&nook(look, tint, gradient, 0), dark);
-                for body in fill_colours(&s.body) {
-                    let behind = over(body, GREY);
-                    let ratio = contrast(over(s.text, behind), behind);
+                for transparency in [0, 25, 45, 70, 90] {
+                    let s = style(&nook(look, tint, gradient, transparency), dark);
+                    let ratio = as_drawn(&s, dark, s.text_halo);
                     assert!(
-                        ratio >= 4.5,
-                        "{look:?} {tint:?} {gradient:?} dark={dark}: {ratio:.2}:1"
+                        ratio >= MIN_CONTRAST,
+                        "{look:?} {tint:?} {gradient:?} dark={dark} t={transparency}: {ratio:.2}:1"
+                    );
+                    // The halo is there exactly when the text alone wouldn't read.
+                    assert_eq!(
+                        s.text_halo.is_some(),
+                        as_drawn(&s, dark, None) < MIN_CONTRAST,
+                        "{look:?} {tint:?} {gradient:?} dark={dark} t={transparency}"
+                    );
+                    assert!(
+                        (worst_contrast(&s, dark, s.text_halo) - ratio).abs() < 1e-9,
+                        "core and the test disagree"
                     );
                 }
             }
         }
     }
+}
+
+#[test]
+fn fluent_and_neon_read_without_a_halo_when_opaque() {
+    for look in [Look::Fluent, Look::Neon] {
+        for (tint, gradient) in colours() {
+            for dark in [false, true] {
+                let s = style(&nook(look, tint, gradient, 0), dark);
+                let todays_amber = look == Look::Fluent && dark && tint == NookTint::Amber;
+                assert_eq!(
+                    s.text_halo.is_some(),
+                    todays_amber,
+                    "{look:?} {tint:?} {gradient:?} dark={dark}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_clear_looks_take_a_halo_on_the_worst_wallpaper() {
+    for look in [Look::Glass, Look::Minimal] {
+        let s = style(&nook(look, NookTint::None, None, 0), true);
+        assert_eq!(s.text_halo, Some(argb(0xB300_0000)), "{look:?}");
+    }
+    let s = style(&nook(Look::Minimal, NookTint::None, None, 0), false);
+    assert_eq!(s.text_halo, Some(argb(0xB3FF_FFFF)));
+}
+
+#[test]
+fn a_stray_transparency_draws_as_its_nearest_step() {
+    let n = nook(Look::Glass, NookTint::None, None, 33);
+    assert_eq!(
+        style(&n, true),
+        style(&nook(Look::Glass, NookTint::None, None, 35), true)
+    );
 }
 
 #[test]
@@ -270,6 +349,7 @@ fn transparency_fades_the_body_title_and_rule_and_nothing_else() {
                         body: solid.body,
                         title: solid.title,
                         title_rule: solid.title_rule,
+                        text_halo: solid.text_halo,
                         ..half
                     },
                     solid,
@@ -305,18 +385,18 @@ fn a_gradient_overrides_the_tint() {
 }
 
 #[test]
-fn fluent_gradients_use_b3_and_a_title_0x26_more_opaque() {
+fn fluent_gradients_use_cc_and_a_title_0x26_more_opaque() {
     for g in Gradient::ALL {
         for dark in [false, true] {
             let s = style(&nook(Look::Fluent, NookTint::None, Some(g), 0), dark);
             let Fill::Linear { from, .. } = s.body else {
                 panic!()
             };
-            assert_eq!(from.a, 0xB3);
+            assert_eq!(from.a, 0xCC);
             let Some(Fill::Linear { from: tf, to: tt }) = s.title else {
                 panic!("{g:?}: Fluent's title strip isn't a gradient")
             };
-            assert_eq!((tf.a, tt.a), (0xB3 + 0x26, 0xB3 + 0x26));
+            assert_eq!((tf.a, tt.a), (0xCC + 0x26, 0xCC + 0x26));
         }
     }
 }

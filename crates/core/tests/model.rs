@@ -97,3 +97,35 @@ fn normalize_transparency_always_gives_a_step_in_range() {
     }
     assert_eq!(normalize_transparency(f64::NAN), 0);
 }
+
+#[test]
+fn set_transparency_normalises_every_value() {
+    let mut n = nook_with("");
+    for (v, want) in [
+        (33.0, 35),
+        (-5.0, 0),
+        (250.0, 90),
+        (f64::NAN, 0),
+        (45.0, 45),
+    ] {
+        n.set_transparency(v);
+        assert_eq!(n.transparency, want, "{v}");
+    }
+    assert_eq!(nook_with("").with_transparency(61.0).transparency, 60);
+}
+
+#[test]
+fn a_stray_transparency_is_written_normalised() {
+    let mut n = nook_with("");
+    n.transparency = 33;
+    assert_eq!(serde_json::to_value(&n).unwrap()["Transparency"], 35);
+    n.transparency = 200;
+    assert_eq!(serde_json::to_value(&n).unwrap()["Transparency"], 90);
+    n.transparency = 2;
+    assert!(
+        serde_json::to_value(&n)
+            .unwrap()
+            .get("Transparency")
+            .is_none()
+    );
+}
