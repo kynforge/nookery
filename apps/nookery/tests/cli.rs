@@ -349,5 +349,8 @@ fn the_built_exe_runs_per_monitor_v2() {
         .expect("run nookery.exe");
 
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "per-monitor-v2");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "per-monitor-v2"
+    );
 }

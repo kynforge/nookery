@@ -2,6 +2,7 @@
 
 pub mod collate;
 pub mod desktop_folders;
+pub mod displays;
 pub mod elevated;
 pub mod engine;
 pub mod hider;
