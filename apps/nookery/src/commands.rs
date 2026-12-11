@@ -48,6 +48,47 @@ pub enum Command {
     Exit,
 }
 
+/// What a [`Command`] came to.
+// The UI plan's pipe reads the variants nothing here looks at yet.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    /// Something of its own is showing (the folder picker, the Tidy dialog, the "Delete this
+    /// nook?" notice): its answer comes later.
+    Started,
+    /// Tidy found nothing loose.
+    NothingToDo,
+    /// UndoTidy with no Tidy to undo: none yet, or something changed since.
+    NoUndo,
+    /// Shared shortcuts stayed in their nook: Windows didn't give its OK to show them.
+    SharedStayPut,
+    /// Every nook went, but some hidden item couldn't be reached to show it yet.
+    NotAllBack,
+    /// Not done, and why (no such nook, no monitor, closing).
+    Refused(&'static str),
+}
+
+#[cfg(debug_assertions)]
+impl Outcome {
+    /// Development builds: the test message's answer for this outcome.
+    pub fn test_code(self) -> isize {
+        match self {
+            Outcome::Done => 0,
+            Outcome::Started => 1,
+            Outcome::NothingToDo => 2,
+            Outcome::NoUndo => 3,
+            Outcome::SharedStayPut => 4,
+            Outcome::NotAllBack => 5,
+            Outcome::Refused(_) => 6,
+        }
+    }
+}
+
+/// Names a status listener, to remove it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenerId(pub u64);
+
 /// One nook, as Settings lists it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NookSummary {
@@ -76,6 +117,8 @@ pub struct Status {
     /// Explorer shows hidden files, so a nook's items still show on the desktop, faded.
     pub shows_hidden_files: bool,
     pub nooks_hidden: bool,
+    /// The last Tidy can still be undone (nothing changed since).
+    pub can_undo: bool,
 }
 
 #[cfg(debug_assertions)]
@@ -84,7 +127,7 @@ impl Status {
     /// each nook.
     pub fn test_line(&self) -> String {
         let mut text = format!(
-            "nooks={} claimed={} loose={} shared_loose={} stuck={} hidden={} quick_hide={} keep_tidy={} shows_hidden_files={}",
+            "nooks={} claimed={} loose={} shared_loose={} stuck={} hidden={} quick_hide={} keep_tidy={} shows_hidden_files={} can_undo={}",
             self.nooks.len(),
             self.claimed,
             self.loose,
@@ -94,6 +137,7 @@ impl Status {
             self.settings.quick_hide,
             self.settings.keep_tidy,
             self.shows_hidden_files,
+            self.can_undo,
         );
         for n in &self.nooks {
             text.push_str(&format!(

@@ -40,7 +40,9 @@
 //! Still to come with the UI and ship plans: Welcome, Settings and Start with Windows. Each
 //! slots in as a command here.
 
-use crate::commands::{self, Command, NookSummary, Status, TidyChoice, TidyPlan};
+use crate::commands::{
+    self, Command, ListenerId, NookSummary, Outcome, Status, TidyChoice, TidyPlan,
+};
 use crate::menus::{self, ItemCommand, NookCommand, TrayCommand};
 use crate::tray::{self, Tray};
 use crate::{log, places};
@@ -59,7 +61,7 @@ use nookery_win::collate::natural_names;
 use nookery_win::desktop_layer;
 use nookery_win::displays;
 use nookery_win::dragdrop::{DragOutcome, DropData};
-use nookery_win::elevated::{self, Outcome};
+use nookery_win::elevated;
 use nookery_win::engine::{DesktopEngine, EngineDeps, EngineEvent};
 use nookery_win::hider;
 use nookery_win::instance::Instance;
@@ -608,11 +610,16 @@ pub struct App {
     force_place: bool,
     /// The housekeeping timer runs.
     ticking: bool,
-    /// The layout before the last Tidy, for its Undo: kept until the next Tidy or exit, as
-    /// 0.1.4's Tidy window kept it.
-    before_tidy: Option<Layout>,
-    /// Called with a fresh [`Status`] after each change (`on_status_changed`).
-    status_listeners: Vec<StatusListener>,
+    /// The last Tidy, for its Undo: the layout before it and the layout it made. Undo is
+    /// offered only while the layout is still the one it made: any other change, a later
+    /// Tidy that tidied nothing, a release or exit forgets it.
+    before_tidy: Option<(Layout, Layout)>,
+    /// Called with a fresh [`Status`] after each change (`on_status_changed`), by id.
+    status_listeners: Vec<(ListenerId, StatusListener)>,
+    next_listener: u64,
+    /// The loose count the listeners last heard, so a desktop-only change that alters it is
+    /// told too.
+    last_loose: Option<usize>,
     closed: bool,
 }
 
@@ -675,7 +682,7 @@ impl App {
                         hide.len(),
                         show.len()
                     ));
-                    outcome == Outcome::Done
+                    outcome == elevated::Outcome::Done
                 }
             }),
             keep_tidy: Box::new({
@@ -739,6 +746,8 @@ impl App {
                 ticking: false,
                 before_tidy: None,
                 status_listeners: Vec::new(),
+                next_listener: 0,
+                last_loose: None,
                 closed: false,
             })
         }))
@@ -771,6 +780,14 @@ impl App {
             let events = std::mem::take(&mut *self.events.borrow_mut());
             if events.is_empty() {
                 if any_change {
+                    // Undo only undoes the latest Tidy with nothing changed since.
+                    if self
+                        .before_tidy
+                        .as_ref()
+                        .is_some_and(|(_, after)| after != self.engine.layout())
+                    {
+                        self.before_tidy = None;
+                    }
                     self.status_changed();
                 }
                 return;
@@ -882,9 +899,19 @@ impl App {
         if inbox(|i| &i.double_click) {
             self.on_double_click();
         }
+        let mut desktop_changed = false;
         while let Ok(change) = self.changes.try_recv() {
             self.engine.on_desktop_change(change);
             self.after_engine();
+            desktop_changed = true;
+        }
+        // A file arriving or going on the desktop changes the loose count without changing
+        // the layout: the listeners hear of it too.
+        if desktop_changed
+            && !self.status_listeners.is_empty()
+            && self.last_loose != Some(self.engine.loose_items().len())
+        {
+            self.status_changed();
         }
         if self.folder_changed.swap(false, Ordering::SeqCst) {
             unsafe { SetTimer(self.hwnd, REFRESH_TIMER, REFRESH_MS, None) };
@@ -1474,10 +1501,18 @@ impl App {
                     self.open_paths(&[folder]);
                 }
             }
-            NookCommand::NewNook => self.run_command(Command::NewNook),
-            NookCommand::NewFolderView => self.run_command(Command::NewFolderView),
-            NookCommand::Tidy => self.run_command(Command::OpenTidy),
-            NookCommand::DeleteNook => self.run_command(Command::DeleteNook { id: id.to_owned() }),
+            NookCommand::NewNook => {
+                self.run_command(Command::NewNook);
+            }
+            NookCommand::NewFolderView => {
+                self.run_command(Command::NewFolderView);
+            }
+            NookCommand::Tidy => {
+                self.run_command(Command::OpenTidy);
+            }
+            NookCommand::DeleteNook => {
+                self.run_command(Command::DeleteNook { id: id.to_owned() });
+            }
         }
     }
 
@@ -1809,30 +1844,59 @@ impl App {
     /// Does what a person asked for. The tray, a nook's menu and the test messages all come
     /// here; the UI plan's pipe will too. Commands that show something of their own (the
     /// folder picker, the Tidy dialog) start it and return: its answer arrives later.
-    pub fn run_command(&mut self, command: Command) {
+    pub fn run_command(&mut self, command: Command) -> Outcome {
         if self.closed {
-            return;
+            return Outcome::Refused("Nookery is closing");
         }
         match command {
-            Command::NewNook => self.create_nook(),
+            Command::NewNook => {
+                self.create_nook();
+                Outcome::Done
+            }
             Command::NewFolderView => {
                 let ticket = self.shell.pick_folder("Choose a folder to show in a nook");
                 self.waiting.insert(ticket, Waiting::PickFolder);
+                Outcome::Started
             }
-            Command::RenameNook { id, title } => self.rename_nook_to(&id, &title),
-            Command::DeleteNook { id } => self.ask_delete_nook(&id),
+            Command::RenameNook { id, title } => {
+                if title.trim().is_empty() {
+                    return Outcome::Refused("a nook's title can't be empty");
+                }
+                if self.engine.layout().find(&id).is_none() {
+                    return Outcome::Refused("there's no such nook");
+                }
+                self.rename_nook_to(&id, &title);
+                Outcome::Done
+            }
+            Command::DeleteNook { id } => {
+                if self.engine.layout().find(&id).is_none() {
+                    return Outcome::Refused("there's no such nook");
+                }
+                self.ask_delete_nook(&id);
+                Outcome::Started
+            }
             Command::OpenTidy => {
                 // Shown by the hidden window once the app is free (`show_tidy`): a nook's
                 // menu chooses this from inside its own call.
                 INBOX.with(|i| i.tidy.set(true));
                 unsafe { PostMessageW(self.hwnd, WM_WAKE, 0, 0) };
+                Outcome::Started
             }
             Command::Tidy => self.tidy(),
             Command::UndoTidy => self.undo_tidy(),
             Command::ReleaseEverything => self.release_everything(),
-            Command::SetSettings(settings) => self.update_settings(settings),
-            Command::ToggleHidden => self.toggle_hidden(),
-            Command::Exit => self.shut_down("Exit chosen"),
+            Command::SetSettings(settings) => {
+                self.update_settings(settings);
+                Outcome::Done
+            }
+            Command::ToggleHidden => {
+                self.toggle_hidden();
+                Outcome::Done
+            }
+            Command::Exit => {
+                self.shut_down("Exit chosen");
+                Outcome::Done
+            }
         }
     }
 
@@ -1864,6 +1928,7 @@ impl App {
             settings: self.settings.clone(),
             shows_hidden_files: read_shows_hidden_files(),
             nooks_hidden: self.hidden,
+            can_undo: self.before_tidy.is_some(),
         }
     }
 
@@ -1878,12 +1943,25 @@ impl App {
         }
     }
 
-    /// Calls `f` with a fresh [`Status`] after each change: the layout, hiding the nooks, or
-    /// the settings. The UI plan's pipe hooks in here.
+    /// Calls `f` with a fresh [`Status`] after each change: the layout, hiding the nooks, the
+    /// settings, or the loose count. The UI plan's pipe hooks in here. `f` runs while the app
+    /// is borrowed: it may only send the status on (to a pipe, a channel, a file), never call
+    /// back into the app. Returns the id [`remove_status_listener`](Self::remove_status_listener)
+    /// takes.
     // Used by the test switches now, and by the UI plan.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
-    pub fn on_status_changed(&mut self, f: StatusListener) {
-        self.status_listeners.push(f);
+    pub fn on_status_changed(&mut self, f: StatusListener) -> ListenerId {
+        self.next_listener += 1;
+        let id = ListenerId(self.next_listener);
+        self.status_listeners.push((id, f));
+        id
+    }
+
+    /// Stops calling the listener `on_status_changed` gave `id`.
+    // For the UI plan (a pipe that closes).
+    #[allow(dead_code)]
+    pub fn remove_status_listener(&mut self, id: ListenerId) {
+        self.status_listeners.retain(|(i, _)| *i != id);
     }
 
     /// Tells the listeners, if there are any (a status reads the desktop folders).
@@ -1892,7 +1970,8 @@ impl App {
             return;
         }
         let status = self.status();
-        for f in &mut self.status_listeners {
+        self.last_loose = Some(status.loose);
+        for (_, f) in &mut self.status_listeners {
             f(&status);
         }
     }
@@ -1960,32 +2039,37 @@ impl App {
 
     /// `NookManager.Tidy`: every loose item goes into a nook for its category, asking for
     /// admin once if shared ones need it. The layout before is kept for Undo.
-    fn tidy(&mut self) {
+    fn tidy(&mut self) -> Outcome {
+        // Whatever happens, an older Tidy can't be undone after this one.
+        self.before_tidy = None;
         let loose = self.engine.loose_items();
         if loose.is_empty() {
-            return;
+            return Outcome::NothingToDo;
         }
         let Some(primary) = primary(&current_displays()) else {
             log::line("No monitor was reported, so nothing was tidied.");
-            return;
+            return Outcome::Refused("no monitor was reported");
         };
         let before = self.engine.layout().clone();
         self.change(
             |l| tidy::tidy(l, &loose, &primary, &natural_names, &mut new_id),
             true,
         );
-        self.before_tidy = Some(before);
+        self.before_tidy = Some((before, self.engine.layout().clone()));
         log::line(&format!("Tidied {} items.", loose.len()));
         if self.hidden {
             self.toggle_hidden();
         }
+        // So `can_undo` is told.
+        self.status_changed();
+        Outcome::Done
     }
 
     /// `NookManager.Undo`: the layout goes back to before the last Tidy, once what it added
     /// can leave its nooks (shared items need Windows' OK to show again).
-    fn undo_tidy(&mut self) {
-        let Some(before) = self.before_tidy.take() else {
-            return;
+    fn undo_tidy(&mut self) -> Outcome {
+        let Some((before, _)) = self.before_tidy.take() else {
+            return Outcome::NoUndo;
         };
         let had = before.claimed();
         let added: Vec<String> = self
@@ -1999,24 +2083,37 @@ impl App {
         if !self.engine.ensure_releasable(&added) {
             self.after_engine();
             self.notify(SHARED_STAY_PUT.0, SHARED_STAY_PUT.1);
-            return;
+            return Outcome::SharedStayPut;
         }
         self.change(|_| before, false);
         log::line("Undid the last Tidy.");
+        Outcome::Done
     }
 
     /// `NookManager.ReleaseEverything`: every item shows again and every nook goes, except
     /// shared shortcuts Windows won't let Nookery show yet, which are told about.
-    fn release_everything(&mut self) {
+    fn release_everything(&mut self) -> Outcome {
         self.before_tidy = None;
         let all = self.engine.release_everything();
         self.after_engine();
         log::line("Released everything.");
-        if !all {
+        if all {
+            Outcome::Done
+        } else if !self.engine.layout().nooks.is_empty() {
+            // Shared shortcuts Windows wouldn't let Nookery show stayed in their nook.
             self.notify(
                 SHARED_STAY_PUT.0,
                 "Everything else is back on your desktop. Windows needs your OK to put shortcuts that are shared with everyone on this PC back, so they're staying in their nook for now.",
             );
+            Outcome::SharedStayPut
+        } else {
+            // Every nook went, but some hidden item couldn't be reached or shown (a drive
+            // that isn't there): its record is kept, so it's shown when it can be.
+            self.notify(
+                "Some items are still hidden",
+                "Everything else is back on your desktop. Nookery couldn't reach a few items, perhaps on a drive that isn't connected, so it will show them when it can.",
+            );
+            Outcome::NotAllBack
         }
     }
 
@@ -2343,15 +2440,12 @@ fn show_tidy(hwnd: HWND, app: &Rc<RefCell<App>>) {
     let chosen = ask_in_dialog(hwnd, app, &commands::tidy_question(&plan));
     // Busy (it can't be: nothing else is modal now) or closed meanwhile: nothing more.
     let act = |command: Command| match app.try_borrow_mut() {
-        Ok(mut a) if !a.closed => {
-            a.run_command(command);
-            true
-        }
-        _ => false,
+        Ok(mut a) if !a.closed => Some(a.run_command(command)),
+        _ => None,
     };
     match chosen {
         Some(TidyChoice::Tidy) => {
-            if !act(Command::Tidy) {
+            if act(Command::Tidy) != Some(Outcome::Done) {
                 return;
             }
             let done = match app.try_borrow() {
@@ -2732,10 +2826,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         }
         #[cfg(debug_assertions)]
         test_messages::COMMAND => match test_messages::COMMANDS.get(wparam) {
-            Some(command) => {
-                a.run_command(command());
-                0
-            }
+            Some(command) => a.run_command(command()).test_code(),
             None => -2,
         },
         #[cfg(debug_assertions)]

@@ -1668,8 +1668,10 @@ const COMMAND_TIDY: usize = 3;
 const COMMAND_UNDO_TIDY: usize = 4;
 const COMMAND_RELEASE_EVERYTHING: usize = 5;
 const COMMAND_TOGGLE_HIDDEN: usize = 6;
+const COMMAND_EXIT: usize = 7;
 // The Tidy dialog's buttons (`TidyChoice::id`).
 const BUTTON_TIDY: usize = 100;
+const BUTTON_NOT_NOW: usize = 101;
 const BUTTON_UNDO: usize = 104;
 const TDM_CLICK_BUTTON: u32 = 1126;
 
@@ -1694,9 +1696,18 @@ fn app_window_with(app: &App, nooks: usize) -> HWND {
     found
 }
 
-fn run_command(hwnd: HWND, command: usize) {
-    assert_eq!(ask_with(hwnd, TEST_COMMAND, command), 0);
+/// Runs a command; its `Outcome` (`Outcome::test_code`).
+fn run_command(hwnd: HWND, command: usize) -> isize {
+    let answer = ask_with(hwnd, TEST_COMMAND, command);
+    assert_ne!(answer, -2, "no such command");
+    answer
 }
+
+// `Outcome::test_code`.
+const DONE: isize = 0;
+const STARTED: isize = 1;
+const NOTHING_TO_DO: isize = 2;
+const NO_UNDO: isize = 3;
 
 /// `status()`, as `Status::test_line` writes it.
 fn status(sb: &TempDir, hwnd: HWND) -> String {
@@ -1985,4 +1996,110 @@ fn status_counts_match_the_layout_and_desktop_and_each_change_reports_one() {
     let mut all = files.clone();
     all.extend(loose);
     release_all(&sb, &mut app, &all);
+}
+
+#[test]
+fn undo_is_refused_after_a_tidy_that_tidied_nothing_or_any_change_since() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    no_nooks(&sb);
+    let mut files = five_loose(&sb);
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_STATUS", "record")]);
+    let hwnd = app_window_with(&app, 0);
+
+    assert_eq!(run_command(hwnd, COMMAND_TIDY), DONE);
+    assert!(status(&sb, hwnd).contains("can_undo=true"));
+    // A Tidy that tidies nothing forgets the one before.
+    assert_eq!(run_command(hwnd, COMMAND_TIDY), NOTHING_TO_DO);
+    assert!(status(&sb, hwnd).contains("can_undo=false"));
+    assert_eq!(run_command(hwnd, COMMAND_UNDO_TIDY), NO_UNDO);
+    assert!(eventually(Duration::from_secs(5), || layout(&sb)
+        .is_some_and(|l| l.nooks.len() == 3)));
+
+    // A new loose file (no nook collects its kind) is told, though the layout didn't change.
+    let before = status_changes(&sb);
+    files.push(file(&sb, "user", "f.xyz"));
+    assert!(
+        eventually(Duration::from_secs(5), || status_changes(&sb) > before),
+        "the loose count changed"
+    );
+    assert!(status(&sb, hwnd).contains(" loose=1 "));
+
+    // Any change after a Tidy forgets it too.
+    assert_eq!(run_command(hwnd, COMMAND_TIDY), DONE);
+    assert_eq!(run_command(hwnd, COMMAND_NEW_NOOK), DONE);
+    assert!(editor_open(hwnd, true));
+    assert!(status(&sb, hwnd).contains("can_undo=false"));
+    assert_eq!(run_command(hwnd, COMMAND_UNDO_TIDY), NO_UNDO);
+    assert!(eventually(Duration::from_secs(5), || layout(&sb)
+        .is_some_and(|l| l.nooks.len() == 5)));
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn undo_after_release_everything_is_refused() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    no_nooks(&sb);
+    let files = five_loose(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window_with(&app, 0);
+
+    assert_eq!(run_command(hwnd, COMMAND_TIDY), DONE);
+    assert_eq!(run_command(hwnd, COMMAND_RELEASE_EVERYTHING), DONE);
+    assert_eq!(run_command(hwnd, COMMAND_UNDO_TIDY), NO_UNDO);
+
+    assert!(layout(&sb).is_some_and(|l| l.nooks.is_empty()));
+    assert!(files.iter().all(|f| !hider::is_hidden(f)));
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn a_second_tidy_while_its_dialog_is_open_shows_no_second_dialog() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    no_nooks(&sb);
+    let files = five_loose(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window_with(&app, 0);
+
+    assert_eq!(run_command(hwnd, COMMAND_OPEN_TIDY), STARTED);
+    assert!(eventually(Duration::from_secs(5), || dialogs(app.pid())
+        .len()
+        == 1));
+    assert_eq!(run_command(hwnd, COMMAND_OPEN_TIDY), STARTED);
+    state(hwnd); // the second request has been handled once the app answers again
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(dialogs(app.pid()).len(), 1);
+
+    unsafe { PostMessageW(dialogs(app.pid())[0], TDM_CLICK_BUTTON, BUTTON_NOT_NOW, 0) };
+
+    assert!(eventually(Duration::from_secs(5), || dialogs(app.pid()).is_empty()));
+    assert!(layout(&sb).is_some_and(|l| l.nooks.is_empty()), "not now");
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn exit_closes_an_open_tidy_dialog_and_the_app() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    no_nooks(&sb);
+    let files = five_loose(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window_with(&app, 0);
+    run_command(hwnd, COMMAND_OPEN_TIDY);
+    assert!(eventually(Duration::from_secs(5), || dialogs(app.pid())
+        .len()
+        == 1));
+
+    assert_eq!(run_command(hwnd, COMMAND_EXIT), DONE);
+
+    assert!(
+        app.exited_within(Duration::from_secs(10)).is_some(),
+        "the app closed, dialog and all"
+    );
+    assert!(
+        files.iter().all(|f| !hider::is_hidden(f)),
+        "nothing was tidied"
+    );
 }
