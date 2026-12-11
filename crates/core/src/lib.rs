@@ -1,4 +1,6 @@
 pub mod claims;
+pub mod clicks;
+pub mod drops;
 pub mod items;
 pub mod journal;
 pub mod json_file;

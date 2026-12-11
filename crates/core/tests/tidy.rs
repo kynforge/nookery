@@ -2,7 +2,7 @@ mod common;
 
 use common::{at, at_on, natural, primary};
 use nookery_core::model::{Category, Layout, Nook};
-use nookery_core::tidy::{DesktopEntry, category_of, tidy};
+use nookery_core::tidy::{DesktopEntry, category_of, summary, tidy};
 
 fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|x| x.to_string()).collect()
@@ -158,4 +158,34 @@ fn nothing_loose_means_nothing_changes() {
         tidy(&layout, &[], &primary(), &natural, &mut id_maker()),
         layout
     );
+}
+
+// TidyWindow.ShowPlan's rows
+
+#[test]
+fn summary_counts_each_category_in_category_order() {
+    let loose = vec![
+        file("a.zip"),
+        file("b.pdf"),
+        file("c.lnk"),
+        file("d.txt"),
+        file("e.url"),
+        DesktopEntry {
+            path: r"C:\Desk\Stuff".into(),
+            is_directory: true,
+        },
+        file("f.xyz"),
+    ];
+
+    assert_eq!(
+        summary(&loose),
+        vec![
+            (Category::Apps, 2),
+            (Category::Folders, 1),
+            (Category::Documents, 2),
+            (Category::Installers, 1),
+            (Category::Other, 1),
+        ]
+    );
+    assert_eq!(summary(&[]), vec![]);
 }

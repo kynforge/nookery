@@ -22,10 +22,14 @@
 //! Mouse buttons by hit: a right-click on [`Hit::Title`], [`Hit::Empty`] or [`Hit::Banner`]
 //! opens the nook's menu (0.1.4's `Root.MouseRightButtonUp`); a left-click on
 //! [`Hit::Banner`] does nothing.
+//!
+//! A [`Notice`] ("Delete this nook?", a rename that failed) is drawn inside the nook, over
+//! the list, and makes the nook modal until it is answered: only its buttons, Enter, Esc and
+//! moving the nook by its title work.
 
 use crate::items::{ItemInfo, ItemMetrics};
 use crate::model::{Nook, NookKind, Rect};
-use crate::paths::{PathKey, PathSet};
+use crate::paths::{PathKey, PathSet, same};
 use crate::snapping::Edges;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -71,6 +75,12 @@ pub const BANNER_BUTTON_TEXT: &str = "Hide them";
 /// from these.
 pub const BANNER_LINE_HEIGHT: f64 = 15.0;
 const BANNER_CHAR_WIDTH: f64 = 5.6;
+/// The title editor: 13 px text with `Padding="4,2"` and a 1 DIP border, centred in the row.
+pub const TITLE_EDIT_HEIGHT: f64 = 24.0;
+/// A notice's buttons are drawn like the banner's: at least this wide, with this padding
+/// around their text, and the banner's gap and height.
+pub const NOTICE_BUTTON_MIN_WIDTH: f64 = BANNER_BUTTON_WIDTH;
+const NOTICE_BUTTON_TEXT_PADDING: f64 = 20.0;
 
 /// The roll and peek animation: 170 ms, cubic ease-out.
 pub const ROLL_DURATION: Duration = Duration::from_millis(170);
@@ -100,6 +110,10 @@ pub enum Hit {
     BannerButton,
     /// A resize border.
     Edge(Edges),
+    /// A notice's button.
+    NoticeButton(usize),
+    /// Anywhere below the title while a notice shows, outside its buttons.
+    Notice,
     /// Outside the window.
     None,
 }
@@ -118,6 +132,10 @@ pub enum Key {
     Escape,
     Tab,
     A,
+    F2,
+    Delete,
+    /// The menu key, or Shift+F10.
+    Menu,
 }
 
 /// Something a key or click asks the window to do.
@@ -128,6 +146,27 @@ pub enum Action {
     TabOut {
         back: bool,
     },
+    /// Rename this item in place (F2).
+    Rename(String),
+    /// Send these items to the Recycle Bin (Delete).
+    Recycle(Vec<String>),
+    /// Show the menu for these items (the menu key or Shift+F10).
+    ItemMenu(Vec<String>),
+    /// Enter or Esc answered the notice: the button pressed, or `None` when Esc dismissed a
+    /// notice with no cancel button.
+    NoticeAnswer(Option<usize>),
+}
+
+/// A question or a failure drawn inside the nook, with its buttons in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub title: String,
+    pub body: String,
+    pub buttons: Vec<String>,
+    /// The button Enter presses (and the one drawn accented).
+    pub default: usize,
+    /// The button Esc presses; with none, Esc dismisses the notice.
+    pub cancel: Option<usize>,
 }
 
 /// One nook window's state, as both the renderer and the input code see it.
@@ -151,6 +190,7 @@ pub struct NookView {
     banner_measured: Option<(String, f64, f64)>,
     /// Where the pointer was last seen over the window, so hover follows layout changes.
     pointer: Option<(f64, f64)>,
+    notice: Option<Notice>,
 }
 
 impl NookView {
@@ -170,6 +210,7 @@ impl NookView {
             deferred: None,
             banner_measured: None,
             pointer: None,
+            notice: None,
         };
         v.clamp_scroll();
         v
@@ -460,6 +501,9 @@ impl NookView {
         if !(x >= 0.0 && y >= 0.0 && x < self.width && y < self.height) {
             return Hit::None;
         }
+        if self.notice.is_some() {
+            return self.notice_hit(x, y);
+        }
         let mut edges = Edges::NONE;
         if x < RESIZE_BORDER {
             edges = edges | Edges::LEFT;
@@ -636,6 +680,9 @@ impl NookView {
     /// A press on no item leaves the selection alone, as WPF's `ListBox` does.
     pub fn click(&mut self, i: Option<usize>, ctrl: bool, shift: bool) {
         self.deferred = None;
+        if self.notice.is_some() {
+            return;
+        }
         let Some(i) = i.filter(|&i| i < self.items.len()) else {
             return;
         };
@@ -677,7 +724,7 @@ impl NookView {
     /// unless it is already part of it. The anchor stays where it was.
     pub fn context_select(&mut self, i: usize) {
         self.deferred = None;
-        if i < self.items.len() && !self.selected[i] {
+        if self.notice.is_none() && i < self.items.len() && !self.selected[i] {
             self.select_only(i);
         }
     }
@@ -685,6 +732,9 @@ impl NookView {
     /// A double-click on item `i` opens it.
     pub fn double_click(&mut self, i: usize) -> Option<Action> {
         self.deferred = None;
+        if self.notice.is_some() {
+            return None;
+        }
         let item = self.items.get(i)?;
         Some(Action::Open(vec![item.info.path.clone()]))
     }
@@ -697,7 +747,18 @@ impl NookView {
     /// with nothing below goes to the last item when that is on a later row. Shift extends from the anchor, Ctrl moves the focus only.
     /// Home and End go to the ends. Space selects the focused item (Ctrl+Space toggles it),
     /// Ctrl+A selects all, Esc clears, Enter opens the selection, Tab leaves the list.
+    ///
+    /// F2 renames the focused item if it is selected, else the first selected one; Delete
+    /// recycles the selection and the menu key opens its menu. While a notice shows, only
+    /// Enter (its default button) and Esc (its cancel button) do anything.
     pub fn key(&mut self, key: Key, ctrl: bool, shift: bool) -> Option<Action> {
+        if let Some(notice) = &self.notice {
+            return match key {
+                Key::Enter => Some(Action::NoticeAnswer(Some(notice.default))),
+                Key::Escape => Some(Action::NoticeAnswer(notice.cancel)),
+                _ => None,
+            };
+        }
         let n = self.items.len();
         let target = |focus: Option<usize>| -> Option<usize> {
             if n == 0 {
@@ -761,7 +822,138 @@ impl NookView {
                 (!paths.is_empty()).then_some(Action::Open(paths))
             }
             Key::Tab => Some(Action::TabOut { back: shift }),
+            Key::F2 => {
+                let i = self
+                    .focus
+                    .filter(|&f| self.is_selected(f))
+                    .or_else(|| self.selected.iter().position(|s| *s))?;
+                Some(Action::Rename(self.items[i].info.path.clone()))
+            }
+            Key::Delete => {
+                let paths = self.selected_paths();
+                (!paths.is_empty()).then_some(Action::Recycle(paths))
+            }
+            Key::Menu => {
+                let paths = self.selected_paths();
+                (!paths.is_empty()).then_some(Action::ItemMenu(paths))
+            }
         }
+    }
+
+    // ---- drops and editors -----------------------------------------------------------------------
+
+    /// Where a drop at (`x`, `y`) goes in the nook's order (0.1.4's `DropIndex`): past the
+    /// middle of an item means after it. `None` off the items (empty space, the title).
+    pub fn drop_index(&self, x: f64, y: f64) -> Option<usize> {
+        let i = match self.hit(x, y) {
+            Hit::Item(i) => i,
+            _ => return None,
+        };
+        let r = self.item_rect(i);
+        Some(if x - r.x > r.width / 2.0 { i + 1 } else { i })
+    }
+
+    /// The index of the item at `path`, compared ignoring case.
+    pub fn index_of(&self, path: &str) -> Option<usize> {
+        self.items.iter().position(|it| same(&it.info.path, path))
+    }
+
+    /// Where item `i`'s rename editor goes, after scrolling: over its label, as 0.1.4's
+    /// `TextBox` took the label's place in the item template.
+    pub fn label_edit_rect(&self, i: usize) -> Rect {
+        self.label_rect(i)
+    }
+
+    /// Where the title's rename editor goes: across the title text, centred in the row.
+    pub fn title_edit_rect(&self) -> Rect {
+        let text = self.title_text_rect();
+        let height = TITLE_EDIT_HEIGHT.min(TITLE_HEIGHT);
+        rect(
+            text.x,
+            EDGE + (TITLE_HEIGHT - height) / 2.0,
+            text.width,
+            height,
+        )
+    }
+
+    // ---- notices -------------------------------------------------------------------------------
+
+    /// Shows a notice (or, with `None`, takes it away). The window clears it once answered.
+    pub fn set_notice(&mut self, notice: Option<Notice>) {
+        self.notice = notice;
+        self.deferred = None;
+        if self.notice.is_some() {
+            self.hover = None;
+        }
+        self.layout_changed();
+    }
+
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+
+    /// The notice's panel: everything below the title, over the list and the banner.
+    pub fn notice_rect(&self) -> Option<Rect> {
+        self.notice.as_ref()?;
+        let top = EDGE + TITLE_HEIGHT;
+        Some(rect(
+            EDGE,
+            top,
+            self.inner_width(),
+            nonneg(self.height - EDGE - top),
+        ))
+    }
+
+    /// Notice button `i`. The buttons sit in a row at the bottom right of the panel, in
+    /// order, with the banner's padding and gap; when the nook is too narrow they share the
+    /// width evenly.
+    pub fn notice_button_rect(&self, i: usize) -> Option<Rect> {
+        let notice = self.notice.as_ref()?;
+        let panel = self.notice_rect()?;
+        let n = notice.buttons.len();
+        if i >= n {
+            return None;
+        }
+        let natural: Vec<f64> = notice
+            .buttons
+            .iter()
+            .map(|b| {
+                (b.chars().count() as f64 * BANNER_CHAR_WIDTH + NOTICE_BUTTON_TEXT_PADDING)
+                    .max(NOTICE_BUTTON_MIN_WIDTH)
+            })
+            .collect();
+        let gaps = BANNER_BUTTON_GAP * (n - 1) as f64;
+        let room = nonneg(panel.width - 2.0 * BANNER_PADDING_X);
+        let widths: Vec<f64> = if natural.iter().sum::<f64>() + gaps > room {
+            vec![nonneg(room - gaps) / n as f64; n]
+        } else {
+            natural
+        };
+        let total: f64 = widths.iter().sum::<f64>() + gaps;
+        let height = BANNER_BUTTON_MIN_HEIGHT.min(nonneg(panel.height - 2.0 * BANNER_PADDING_Y));
+        let left = panel.right() - BANNER_PADDING_X - total;
+        let x = left + widths[..i].iter().sum::<f64>() + BANNER_BUTTON_GAP * i as f64;
+        Some(rect(
+            x.max(panel.x),
+            nonneg(panel.bottom() - BANNER_PADDING_Y - height).max(panel.y),
+            widths[i],
+            height,
+        ))
+    }
+
+    /// `hit` while a notice shows: the title still moves the nook (its chevron doesn't roll
+    /// it), and everything below it is the notice or one of its buttons.
+    fn notice_hit(&self, x: f64, y: f64) -> Hit {
+        if y < self.title_rect().bottom() {
+            return Hit::Title;
+        }
+        let buttons = self.notice.as_ref().map_or(0, |n| n.buttons.len());
+        (0..buttons)
+            .find(|&i| {
+                self.notice_button_rect(i)
+                    .is_some_and(|b| contains(b, x, y))
+            })
+            .map_or(Hit::Notice, Hit::NoticeButton)
     }
 
     // ---- texts ---------------------------------------------------------------------------------

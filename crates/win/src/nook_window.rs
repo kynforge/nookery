@@ -1227,8 +1227,16 @@ impl State {
                 self.paint();
                 match action {
                     Some(Action::Open(paths)) => Handled::effect(0, Effect::Open(paths)),
-                    // Nothing else in a nook takes the focus yet.
-                    Some(Action::TabOut { .. }) | None => Handled::with(0),
+                    // Nothing else in a nook takes the focus yet; rename, delete, the item
+                    // menu and notices are wired up in later tasks.
+                    Some(
+                        Action::TabOut { .. }
+                        | Action::Rename(_)
+                        | Action::Recycle(_)
+                        | Action::ItemMenu(_)
+                        | Action::NoticeAnswer(_),
+                    )
+                    | None => Handled::with(0),
                 }
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
@@ -1693,7 +1701,13 @@ fn hit_code(hit: Hit) -> u32 {
             }
         }
         Hit::None => HTNOWHERE,
-        Hit::Chevron | Hit::Item(_) | Hit::Empty | Hit::Banner | Hit::BannerButton => HTCLIENT,
+        Hit::Chevron
+        | Hit::Item(_)
+        | Hit::Empty
+        | Hit::Banner
+        | Hit::BannerButton
+        | Hit::NoticeButton(_)
+        | Hit::Notice => HTCLIENT,
     }
 }
 

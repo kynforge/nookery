@@ -4,7 +4,8 @@ use nookery_core::items::{ItemInfo, ItemMetrics};
 use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Rect};
 use nookery_core::snapping::Edges;
 use nookery_core::view::{
-    Action, Argb, Hit, Key, NookView, PEEK_DELAY, Peek, ROLL_DURATION, ViewItem, roll_height, tints,
+    Action, Argb, Hit, Key, NookView, Notice, PEEK_DELAY, Peek, ROLL_DURATION, ViewItem,
+    roll_height, tints,
 };
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1033,4 +1034,272 @@ fn the_banner_counts_its_own_items_ignoring_case() {
     list[0].still_on_desktop = true;
     let v = NookView::new(&nook_of(IconSize::Medium, 2), list, true, 368.0, 300.0);
     assert!(v.banner().unwrap().starts_with("1 shared shortcut is"));
+}
+
+// ---- drops, rename, delete and the item menu ---------------------------------------------------
+
+#[test]
+fn drop_index_gives_the_side_of_the_item_under_the_pointer() {
+    for size in SIZES {
+        let v = view(size, 5, 368.0, 600.0);
+        let r1 = v.item_rect(1);
+        let middle = r1.x + r1.width / 2.0;
+        assert_eq!(v.drop_index(r1.x + 1.0, r1.y + 5.0), Some(1), "{size:?}");
+        assert_eq!(v.drop_index(middle - 0.5, r1.y + 5.0), Some(1), "{size:?}");
+        assert_eq!(v.drop_index(middle + 0.5, r1.y + 5.0), Some(2), "{size:?}");
+        assert_eq!(
+            v.drop_index(r1.right() - 1.0, r1.bottom() - 1.0),
+            Some(2),
+            "{size:?}"
+        );
+        // The last item's right half: after it.
+        let r4 = v.item_rect(4);
+        assert_eq!(
+            v.drop_index(r4.right() - 1.0, r4.y + 5.0),
+            Some(5),
+            "{size:?}"
+        );
+        // Empty space and the title.
+        assert_eq!(v.drop_index(300.0, 550.0), None, "{size:?}");
+        assert_eq!(v.drop_index(r1.x - 1.0, r1.y + 5.0), None, "{size:?}");
+        assert_eq!(v.drop_index(50.0, 10.0), None, "{size:?}");
+    }
+}
+
+#[test]
+fn index_of_finds_a_path_in_any_case() {
+    let v = view(IconSize::Medium, 3, 368.0, 400.0);
+    assert_eq!(v.index_of(r"c:\d\ITEM2.TXT"), Some(2));
+    assert_eq!(v.index_of(r"C:\D\item9.txt"), None);
+}
+
+#[test]
+fn f2_renames_the_focused_item_if_selected_else_the_first_selected() {
+    let mut v = view(IconSize::Medium, 5, 368.0, 400.0);
+    v.click(Some(3), false, false);
+    v.click(Some(1), true, false);
+    assert_eq!(v.focused(), Some(1));
+    assert_eq!(v.key(Key::F2, false, false), Some(Action::Rename(path(1))));
+    // Ctrl+click 1 again: deselected but still focused, so the first selected one is renamed.
+    v.click(Some(1), true, false);
+    assert_eq!(v.focused(), Some(1));
+    assert!(!v.is_selected(1));
+    assert_eq!(v.key(Key::F2, false, false), Some(Action::Rename(path(3))));
+}
+
+#[test]
+fn delete_recycles_and_the_menu_key_opens_the_item_menu() {
+    let mut v = view(IconSize::Medium, 5, 368.0, 400.0);
+    v.click(Some(4), false, false);
+    v.click(Some(0), true, false);
+    assert_eq!(
+        v.key(Key::Delete, false, false),
+        Some(Action::Recycle(vec![path(0), path(4)]))
+    );
+    assert_eq!(
+        v.key(Key::Menu, false, false),
+        Some(Action::ItemMenu(vec![path(0), path(4)]))
+    );
+    assert_eq!(selected(&v), [0, 4], "the selection stays");
+}
+
+#[test]
+fn rename_delete_and_menu_do_nothing_with_no_selection() {
+    let mut v = view(IconSize::Medium, 5, 368.0, 400.0);
+    v.click(Some(2), true, false);
+    v.click(Some(2), true, false); // focused, not selected
+    for key in [Key::F2, Key::Delete, Key::Menu] {
+        assert_eq!(v.key(key, false, false), None, "{key:?}");
+    }
+    let mut empty = view(IconSize::Medium, 0, 368.0, 400.0);
+    for key in [Key::F2, Key::Delete, Key::Menu] {
+        assert_eq!(empty.key(key, false, false), None, "{key:?}");
+    }
+}
+
+#[test]
+fn label_edit_rect_covers_the_label_and_follows_scrolling() {
+    for size in SIZES {
+        let mut v = view(size, 40, 368.0, 300.0);
+        for i in [0, 1, 5] {
+            let label = v.label_rect(i);
+            let edit = v.label_edit_rect(i);
+            assert!(
+                edit.x <= label.x && edit.right() >= label.right(),
+                "{size:?} {i}"
+            );
+            assert!(
+                edit.y <= label.y && edit.bottom() >= label.bottom(),
+                "{size:?} {i}"
+            );
+            assert!(edit.width <= v.item_rect(i).width + 1e-9, "{size:?} {i}");
+        }
+        let before = v.label_edit_rect(5);
+        v.scroll_by(40.0);
+        let after = v.label_edit_rect(5);
+        assert_eq!(after.y, before.y - 40.0, "{size:?}");
+        assert_eq!(after.x, before.x, "{size:?}");
+    }
+}
+
+#[test]
+fn title_edit_rect_sits_in_the_title_row_between_the_glyph_and_the_chevron() {
+    let group = view(IconSize::Medium, 2, 368.0, 300.0);
+    let folder = NookView::new(
+        &Nook {
+            kind: NookKind::Folder,
+            ..nook_of(IconSize::Medium, 2)
+        },
+        items(2),
+        true,
+        368.0,
+        300.0,
+    );
+    for v in [&group, &folder] {
+        let edit = v.title_edit_rect();
+        let text = v.title_text_rect();
+        let title = v.title_rect();
+        assert_eq!((edit.x, edit.width), (text.x, text.width));
+        assert!(edit.y >= title.y && edit.bottom() <= title.bottom());
+        assert!(edit.right() <= v.chevron_rect().x);
+        assert!(edit.height >= 20.0);
+    }
+    assert!(folder.title_edit_rect().x > folder.folder_glyph_rect().unwrap().right());
+}
+
+// ---- notices -----------------------------------------------------------------------------------
+
+fn delete_notice() -> Notice {
+    Notice {
+        title: "Delete \u{201C}n\u{201D}?".into(),
+        body: "Its 3 items go back on your desktop.".into(),
+        buttons: vec!["Delete nook".into(), "Cancel".into()],
+        default: 0,
+        cancel: Some(1),
+    }
+}
+
+#[test]
+fn a_notice_is_set_and_cleared() {
+    let mut v = view(IconSize::Medium, 3, 368.0, 400.0);
+    assert_eq!(v.notice(), None);
+    assert_eq!(v.notice_rect(), None);
+    assert_eq!(v.notice_button_rect(0), None);
+    v.set_notice(Some(delete_notice()));
+    assert_eq!(v.notice(), Some(&delete_notice()));
+    // It survives an update.
+    v.update(&nook_of(IconSize::Medium, 3), items(3));
+    assert_eq!(v.notice(), Some(&delete_notice()));
+    v.set_notice(None);
+    assert_eq!(v.notice(), None);
+}
+
+#[test]
+fn a_notice_covers_the_list_and_its_buttons_sit_inside_it() {
+    // 124 DIPs is the narrowest a nook gets.
+    for width in [124.0, 368.0] {
+        let mut v = view(IconSize::Medium, 3, width, 300.0);
+        v.set_notice(Some(delete_notice()));
+        let panel = v.notice_rect().unwrap();
+        let list = v.list_rect();
+        assert!(
+            panel.x <= list.x && panel.right() >= list.right(),
+            "{width}"
+        );
+        assert!(
+            panel.y <= list.y + 1e-9 && panel.bottom() >= list.bottom(),
+            "{width}"
+        );
+        assert!(panel.y >= v.title_rect().bottom() - 1e-9, "{width}");
+        let b0 = v.notice_button_rect(0).unwrap();
+        let b1 = v.notice_button_rect(1).unwrap();
+        assert_eq!(v.notice_button_rect(2), None);
+        for b in [b0, b1] {
+            assert!(b.width > 0.0 && b.height > 0.0, "{width} {b:?}");
+            assert!(
+                b.x >= panel.x && b.right() <= panel.right(),
+                "{width} {b:?}"
+            );
+            assert!(
+                b.y >= panel.y && b.bottom() <= panel.bottom(),
+                "{width} {b:?}"
+            );
+        }
+        assert!(!b0.intersects(&b1), "{width}");
+        assert!(b0.x < b1.x, "buttons run in order");
+    }
+}
+
+#[test]
+fn while_a_notice_shows_only_the_notice_and_its_buttons_are_hit() {
+    let mut v = view(IconSize::Medium, 3, 368.0, 400.0);
+    v.set_notice(Some(delete_notice()));
+    let item = v.item_rect(0);
+    assert_eq!(v.hit(item.x + 5.0, item.y + 5.0), Hit::Notice);
+    assert_eq!(v.hit(300.0, 350.0), Hit::Notice);
+    assert_eq!(v.hit(2.0, 200.0), Hit::Notice, "no resizing");
+    assert_eq!(v.hit(200.0, 398.0), Hit::Notice, "no resizing");
+    for i in 0..2 {
+        let b = v.notice_button_rect(i).unwrap();
+        assert_eq!(v.hit(b.x + 1.0, b.y + 1.0), Hit::NoticeButton(i));
+    }
+    // The title still moves the nook, but its chevron doesn't roll it.
+    let chevron = v.chevron_rect();
+    assert_eq!(v.hit(50.0, 10.0), Hit::Title);
+    assert_eq!(v.hit(chevron.x + 5.0, chevron.y + 5.0), Hit::Title);
+    assert_eq!(v.hit(-1.0, 10.0), Hit::None);
+    assert_eq!(v.drop_index(item.x + 5.0, item.y + 5.0), None);
+}
+
+#[test]
+fn enter_and_esc_answer_a_notice_and_other_keys_do_nothing() {
+    let mut v = view(IconSize::Medium, 5, 368.0, 400.0);
+    v.click(Some(2), false, false);
+    v.set_notice(Some(delete_notice()));
+    assert_eq!(
+        v.key(Key::Enter, false, false),
+        Some(Action::NoticeAnswer(Some(0)))
+    );
+    assert_eq!(
+        v.key(Key::Escape, false, false),
+        Some(Action::NoticeAnswer(Some(1)))
+    );
+    for key in [
+        Key::Right,
+        Key::Down,
+        Key::End,
+        Key::Space,
+        Key::A,
+        Key::F2,
+        Key::Delete,
+        Key::Menu,
+        Key::Tab,
+    ] {
+        assert_eq!(v.key(key, true, false), None, "{key:?}");
+    }
+    assert_eq!(selected(&v), [2]);
+    assert_eq!(v.focused(), Some(2));
+
+    v.set_notice(Some(Notice {
+        cancel: None,
+        ..delete_notice()
+    }));
+    assert_eq!(
+        v.key(Key::Escape, false, false),
+        Some(Action::NoticeAnswer(None))
+    );
+}
+
+#[test]
+fn clicks_on_the_list_do_nothing_while_a_notice_shows() {
+    let mut v = view(IconSize::Medium, 5, 368.0, 400.0);
+    v.click(Some(2), false, false);
+    v.set_notice(Some(delete_notice()));
+    v.click(Some(4), false, false);
+    v.release();
+    v.click(Some(0), true, false);
+    v.context_select(3);
+    assert_eq!(v.double_click(1), None);
+    assert_eq!(selected(&v), [2]);
+    assert_eq!(v.focused(), Some(2));
 }

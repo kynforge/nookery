@@ -223,3 +223,18 @@ fn find_spot(
     }
     clamp_into(wanted, *area) // a crowded screen: overlap rather than fail
 }
+
+/// How many loose items go into each category's nook: the rows of the Tidy preview
+/// (0.1.4's `TidyWindow.ShowPlan`), in category order.
+pub fn summary(loose: &[DesktopEntry]) -> Vec<(Category, usize)> {
+    let mut rows: Vec<(Category, usize)> = Vec::new();
+    for e in loose {
+        let c = category_of(&e.path, e.is_directory);
+        match rows.iter_mut().find(|(k, _)| *k == c) {
+            Some((_, n)) => *n += 1,
+            None => rows.push((c, 1)),
+        }
+    }
+    rows.sort_by_key(|(k, _)| rank(*k));
+    rows
+}
