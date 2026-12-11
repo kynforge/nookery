@@ -73,7 +73,14 @@ fn all_commands() -> Vec<Command> {
         Command::DeleteNook { id: id() },
         Command::DeleteNookNow { id: String::new() },
         Command::OpenTidy,
-        Command::Tidy,
+        Command::Tidy { shown: None },
+        Command::Tidy {
+            shown: Some(TidyPlan {
+                rows: vec![(Category::Documents, 2), (Category::Apps, 1)],
+                loose: 3,
+                shared: 1,
+            }),
+        },
         Command::UndoTidy,
         Command::ReleaseEverything,
         Command::OpenNookFolder { id: id() },
@@ -558,4 +565,40 @@ fn kinds_name_the_message_and_nothing_else() {
         assert!(!command.kind().is_empty());
         assert!(format!("{command:?}").starts_with(command.kind()));
     }
+}
+
+#[test]
+fn tidy_carries_the_plan_it_showed_and_a_bare_tidy_still_reads() {
+    let shown = TidyPlan {
+        rows: vec![(Category::Pictures, 4)],
+        loose: 4,
+        shared: 0,
+    };
+    let json = serde_json::to_value(Command::Tidy {
+        shown: Some(shown.clone()),
+    })
+    .unwrap();
+    assert_eq!(json["Tidy"]["Shown"]["Loose"], 4);
+
+    // An older UI's Tidy: no plan.
+    let bare: Command = serde_json::from_str(r#""Tidy""#).unwrap();
+    assert_eq!(bare, Command::Tidy { shown: None });
+    let empty: Command = serde_json::from_str(r#"{"Tidy": {}}"#).unwrap();
+    assert_eq!(empty, Command::Tidy { shown: None });
+    // Inside a frame, as the UI sends it.
+    let framed: ToMain =
+        serde_json::from_str(r#"{"type":"Command","Seq":3,"Command":"Tidy"}"#).unwrap();
+    assert_eq!(
+        framed,
+        ToMain::Command {
+            seq: 3,
+            command: Command::Tidy { shown: None }
+        }
+    );
+    // Other commands read as before.
+    let other: Command = serde_json::from_str(r#""UndoTidy""#).unwrap();
+    assert_eq!(other, Command::UndoTidy);
+    let unknown: Command = serde_json::from_str(r#""Fly""#).unwrap();
+    assert_eq!(unknown, Command::Unknown);
+    assert_eq!(Command::Tidy { shown: Some(shown) }.kind(), "Tidy");
 }

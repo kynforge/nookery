@@ -375,7 +375,9 @@ impl Windows {
                 }
                 set(&w.tidy_busy, kind, true);
                 set(&w.tidy_replanned, kind, false);
-                w.send(Command::Tidy);
+                // The plan it shows: the main process refuses if the desktop's differs now.
+                let shown = w.status.borrow().as_ref().map(|s| s.tidy.clone());
+                w.send(Command::Tidy { shown });
                 if let Some(last) = w.unanswered.borrow_mut().back_mut() {
                     *last = Some(kind);
                 }

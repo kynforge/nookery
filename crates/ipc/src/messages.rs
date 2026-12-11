@@ -118,8 +118,11 @@ pub enum WindowRequest {
 }
 
 /// What a person can ask the app for.
+///
+/// Read through [`Command`]'s own `Deserialize`, which also takes an older sender's bare
+/// `"Tidy"` (no plan); the derived impl is kept as `Command::deserialize` (`remote = "Self"`).
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all_fields = "PascalCase")]
+#[serde(remote = "Self", rename_all_fields = "PascalCase")]
 pub enum Command {
     /// A new empty nook, with its title's editor open.
     NewNook,
@@ -144,8 +147,14 @@ pub enum Command {
     },
     /// Opens "Tidy my desktop" (its preview, then the tidy and an undo).
     OpenTidy,
-    /// Tidies at once, with no preview: what the preview's "Tidy my desktop" button does.
-    Tidy,
+    /// Tidies at once: what the preview's "Tidy my desktop" button does. `shown` is the plan
+    /// the preview showed: the main process refuses if the desktop's plan differs now, so
+    /// nothing is tidied differently from what was shown. `None` (an older sender, or no
+    /// preview) tidies what is loose now.
+    Tidy {
+        #[serde(default)]
+        shown: Option<TidyPlan>,
+    },
     /// Undoes the last Tidy, while its layout is still kept (until the next Tidy or exit).
     UndoTidy,
     /// Shows everything and empties the layout; Nookery keeps running.
@@ -190,7 +199,7 @@ impl Command {
             Command::DeleteNookNow { .. } => "DeleteNookNow",
             Command::OpenNookFolder { .. } => "OpenNookFolder",
             Command::OpenTidy => "OpenTidy",
-            Command::Tidy => "Tidy",
+            Command::Tidy { .. } => "Tidy",
             Command::UndoTidy => "UndoTidy",
             Command::ReleaseEverything => "ReleaseEverything",
             Command::SetSetting(_) => "SetSetting",
@@ -206,6 +215,25 @@ impl Command {
             Command::ShowLeftovers => "ShowLeftovers",
             Command::Unknown => "Unknown",
         }
+    }
+}
+
+impl Serialize for Command {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Command::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Command {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        // A bare "Tidy" came before Tidy carried its plan.
+        let value = if value == "Tidy" {
+            serde_json::json!({ "Tidy": {} })
+        } else {
+            value
+        };
+        Command::deserialize(value).map_err(serde::de::Error::custom)
     }
 }
 

@@ -259,7 +259,7 @@ mod test_messages {
             || C::NewNook,
             || C::NewFolderView,
             || C::OpenTidy,
-            || C::Tidy,
+            || C::Tidy { shown: None },
             || C::UndoTidy,
             || C::ReleaseEverything,
             || C::ToggleHidden,
@@ -2210,7 +2210,7 @@ impl App {
                 }
             }
             Command::OpenTidy => self.open_window(WindowRequest::Tidy),
-            Command::Tidy => self.tidy(),
+            Command::Tidy { shown } => self.tidy(shown.as_ref()),
             Command::UndoTidy => self.undo_tidy(),
             Command::ReleaseEverything => self.release_everything(),
             Command::SetSetting(change) => {
@@ -2576,21 +2576,21 @@ impl App {
     /// `NookManager.Tidy`: every loose item goes into a nook for its category, asking for
     /// admin once if shared ones need it. The layout before is kept for Undo. Whatever it
     /// comes to, the listeners hear the status after it.
-    fn tidy(&mut self) -> Outcome {
+    fn tidy(&mut self, shown: Option<&TidyPlan>) -> Outcome {
         // Its Undo puts back the layout as it stands, looks set ahead included.
         self.commit_looks();
-        let outcome = self.tidy_now();
+        let outcome = self.tidy_now(shown);
         self.status_changed();
         outcome
     }
 
-    fn tidy_now(&mut self) -> Outcome {
-        // Tidy does what its window showed, or nothing: a desktop changed since the last plan
-        // told is refused, and the status that follows shows the plan as it is now.
-        if self
-            .last_plan
-            .as_ref()
-            .is_some_and(|told| *told != self.tidy_plan())
+    fn tidy_now(&mut self, shown: Option<&TidyPlan>) -> Outcome {
+        // Tidy does what its window showed, or nothing: a desktop whose plan differs from the
+        // one shown (or, from a sender that doesn't say, the last one told) is refused, and
+        // the status that follows shows the plan as it is now.
+        if shown
+            .or(self.last_plan.as_ref())
+            .is_some_and(|seen| *seen != self.tidy_plan())
         {
             log::line("The desktop changed since Tidy's plan was shown, so nothing was tidied.");
             return Outcome::Refused(DESKTOP_CHANGED.to_owned());

@@ -516,7 +516,7 @@ fn focus_goes_with_commands_that_show_things() {
         title: "b".into()
     }));
     assert!(gives_focus(&Command::OpenDataFolder));
-    assert!(!gives_focus(&Command::Tidy));
+    assert!(!gives_focus(&Command::Tidy { shown: None }));
     assert!(!gives_focus(&Command::Welcomed));
     assert!(!gives_focus(&Command::DeleteNookNow { id: "a".into() }));
 }
@@ -1623,7 +1623,7 @@ fn tidy_my_desktop_sends_tidy_then_shows_all_tidy() {
     key(&w, Key::Tab);
     key(&w, Key::Tab); // to the "Tidy my desktop" button
     key(&w, Key::Return);
-    assert_eq!(*sent.borrow(), [Command::Tidy]);
+    assert_eq!(*sent.borrow(), [tidy_shown()]);
 
     // The main process sends the Status, then the Outcome.
     windows.show_status(tidied_status());
@@ -1657,7 +1657,7 @@ fn tidy_undo_sends_undo_tidy_and_closes() {
 
     tap(&w, "Undo");
 
-    assert_eq!(*sent.borrow(), [Command::Tidy, Command::UndoTidy]);
+    assert_eq!(*sent.borrow(), [tidy_shown(), Command::UndoTidy]);
     assert!(!windows.is_open(Kind::Tidy));
 }
 
@@ -1699,7 +1699,7 @@ fn tidy_the_plan_follows_the_status_and_keys_work() {
     let mut more = loose_status();
     more.tidy.rows[0].1 = 4;
     more.tidy.loose = 7;
-    windows.show_status(more);
+    windows.show_status(more.clone());
     pump();
     assert_eq!(
         w.global::<TidyModel>()
@@ -1717,14 +1717,19 @@ fn tidy_the_plan_follows_the_status_and_keys_work() {
     // Enter on a focused button presses that button, not the accent one.
     key(&w, Key::Tab);
     key(&w, Key::Return);
-    assert_eq!(*sent.borrow(), [Command::Tidy; 0], "Not now, not Tidy");
+    assert_eq!(*sent.borrow(), [TIDY; 0], "Not now, not Tidy");
     assert!(!windows.is_open(Kind::Tidy));
     windows.open(Kind::Tidy).unwrap();
     pump();
 
-    // Enter tidies; Esc closes.
+    // Enter tidies (with the plan shown now); Esc closes.
     key(&w, Key::Return);
-    assert_eq!(*sent.borrow(), [Command::Tidy]);
+    assert_eq!(
+        *sent.borrow(),
+        [Command::Tidy {
+            shown: Some(more.tidy)
+        }]
+    );
     key(&w, Key::Escape);
     assert!(!windows.is_open(Kind::Tidy));
     // 520 wide, as tall as its content.
@@ -1796,13 +1801,13 @@ fn tidy_sends_one_tidy_until_its_outcome() {
     // Enter and the button's own callback do nothing meanwhile.
     key(&w, Key::Return);
     w.global::<TidyModel>().invoke_tidy();
-    assert_eq!(*sent.borrow(), [Command::Tidy]);
+    assert_eq!(*sent.borrow(), [tidy_shown()]);
 
     windows.answered(&Outcome::NothingToDo);
     pump();
     assert!(!w.global::<TidyModel>().get_busy());
     key(&w, Key::Return);
-    assert_eq!(*sent.borrow(), [Command::Tidy, Command::Tidy]);
+    assert_eq!(*sent.borrow(), [tidy_shown(), tidy_shown()]);
 }
 
 fn tidy_a_changed_desktop_shows_the_new_plan_and_says_so() {
@@ -1812,7 +1817,7 @@ fn tidy_a_changed_desktop_shows_the_new_plan_and_says_so() {
     let mut more = loose_status();
     more.tidy.rows[0].1 = 4;
     more.tidy.loose = 7;
-    windows.show_status(more);
+    windows.show_status(more.clone());
     windows.answered(&Outcome::Refused(
         nookery_ui::windows::DESKTOP_CHANGED.into(),
     ));
@@ -1830,9 +1835,17 @@ fn tidy_a_changed_desktop_shows_the_new_plan_and_says_so() {
             .is_some(),
         "read out"
     );
-    // Tidy again goes ahead, and the notice goes.
+    // Tidy again goes ahead with the plan it shows now, and the notice goes.
     tap(&w, "Tidy my desktop");
-    assert_eq!(*sent.borrow(), [Command::Tidy, Command::Tidy]);
+    assert_eq!(
+        *sent.borrow(),
+        [
+            tidy_shown(),
+            Command::Tidy {
+                shown: Some(more.tidy)
+            }
+        ]
+    );
     assert_eq!(w.global::<TidyModel>().get_notice(), "");
     // Another refusal says nothing about the desktop.
     windows.answered(&Outcome::Refused("no monitor was reported".into()));
@@ -1852,4 +1865,13 @@ fn tidy_asked_for_again_while_all_tidy_keeps_undo() {
 
     assert_eq!(w.global::<TidyModel>().get_state(), "done");
     assert!(control(&w, "Undo").is_some());
+}
+
+const TIDY: Command = Command::Tidy { shown: None };
+
+/// The Tidy that Tidy sends for `loose_status()`: with the plan it shows.
+fn tidy_shown() -> Command {
+    Command::Tidy {
+        shown: Some(loose_status().tidy),
+    }
 }

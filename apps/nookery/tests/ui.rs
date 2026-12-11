@@ -195,6 +195,10 @@ mod tests {
                 a_tidy_after_the_desktop_changed_is_refused_with_the_new_plan,
             ),
             (
+                "a_tidy_is_refused_unless_it_showed_the_plan_as_it_is",
+                a_tidy_is_refused_unless_it_showed_the_plan_as_it_is,
+            ),
+            (
                 "an_undo_windows_wont_allow_yet_can_be_tried_again",
                 an_undo_windows_wont_allow_yet_can_be_tried_again,
             ),
@@ -879,8 +883,8 @@ mod tests {
         let app = sb.start(&[]);
         let pid = app.open_settings(&sb);
 
-        send(&sb, pid, 1, Command::Tidy);
-        send(&sb, pid, 2, Command::Tidy);
+        send(&sb, pid, 1, Command::Tidy { shown: None });
+        send(&sb, pid, 2, Command::Tidy { shown: None });
 
         assert_eq!(outcome(&sb, pid, 1), "Done");
         assert_eq!(outcome(&sb, pid, 2), "NothingToDo");
@@ -897,7 +901,7 @@ mod tests {
         sb.file("loose.txt");
         let app = sb.start(&[]);
         let pid = app.open_settings(&sb);
-        send(&sb, pid, 1, Command::Tidy);
+        send(&sb, pid, 1, Command::Tidy { shown: None });
         assert_eq!(outcome(&sb, pid, 1), "Done");
 
         send(
@@ -952,13 +956,43 @@ mod tests {
                 .any(|m| m["type"] == "Status" && m["Tidy"]["Loose"] == 2),
             "not yet told"
         );
-        send(&sb, pid, 1, Command::Tidy);
+        send(&sb, pid, 1, Command::Tidy { shown: None });
 
         assert_eq!(outcome(&sb, pid, 1)["Refused"], "the desktop changed");
         assert_eq!(status_before(&sb, pid, 1)["Tidy"]["Loose"], 2);
         assert_eq!(sb.layout_when(|_| true).nooks.len(), 2, "nothing tidied");
         // The window shows the new plan: Tidy goes ahead.
-        send(&sb, pid, 2, Command::Tidy);
+        send(&sb, pid, 2, Command::Tidy { shown: None });
+        assert_eq!(outcome(&sb, pid, 2), "Done");
+        sb.release_all(app);
+    }
+
+    fn a_tidy_is_refused_unless_it_showed_the_plan_as_it_is() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        sb.file("loose.txt");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+        let mut told = Value::Null;
+        assert!(eventually(Duration::from_secs(5), || {
+            told = received(&sb, pid)
+                .into_iter()
+                .rev()
+                .find(|m| m["type"] == "Status")
+                .map(|m| m["Tidy"].clone())
+                .unwrap_or(Value::Null);
+            told["Loose"] == 1
+        }));
+        let told: nookery_ipc::TidyPlan = serde_json::from_value(told).unwrap();
+
+        // The window still showed an older plan, though the main process had told this one.
+        let mut older = told.clone();
+        older.loose = 2;
+        send(&sb, pid, 1, Command::Tidy { shown: Some(older) });
+        assert_eq!(outcome(&sb, pid, 1)["Refused"], "the desktop changed");
+        assert_eq!(sb.layout_when(|_| true).nooks.len(), 2, "nothing tidied");
+
+        send(&sb, pid, 2, Command::Tidy { shown: Some(told) });
         assert_eq!(outcome(&sb, pid, 2), "Done");
         sb.release_all(app);
     }
@@ -970,7 +1004,7 @@ mod tests {
         fs::write(&shared, "x").unwrap();
         let app = sb.start(&[("NOOKERY_TEST_ADMIN", "decline")]);
         let pid = app.open_settings(&sb);
-        send(&sb, pid, 1, Command::Tidy);
+        send(&sb, pid, 1, Command::Tidy { shown: None });
         assert_eq!(outcome(&sb, pid, 1), "Done");
         assert!(eventually(Duration::from_secs(5), || hider::is_hidden(
             shared.to_str().unwrap()
@@ -1124,7 +1158,7 @@ mod tests {
                 change: NookChange::Transparency(70),
             },
         );
-        send(&sb, pid, 2, Command::Tidy);
+        send(&sb, pid, 2, Command::Tidy { shown: None });
         assert_eq!(outcome(&sb, pid, 2), "Done");
         send(&sb, pid, 3, Command::UndoTidy);
         assert_eq!(outcome(&sb, pid, 3), "Done");
