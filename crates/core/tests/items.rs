@@ -1,8 +1,11 @@
 mod common;
 
-use nookery_core::items::{ItemMetrics, display_name, elevated_allowed, rename_target};
-use nookery_core::model::IconSize;
+use nookery_core::items::{
+    ItemInfo, ItemMetrics, display_name, elevated_allowed, rename_target, sort,
+};
+use nookery_core::model::{IconSize, SortOrder};
 use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
+use std::time::UNIX_EPOCH;
 
 fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|x| x.to_string()).collect()
@@ -121,4 +124,68 @@ fn names_windows_wont_accept_are_refused() {
             "{label:?}"
         );
     }
+}
+
+// ItemSorting (0.1.4's Items.cs)
+
+fn info(name: &str, is_directory: bool) -> ItemInfo {
+    ItemInfo {
+        path: format!(r"C:\{name}"),
+        name: name.to_owned(),
+        is_directory,
+        modified: UNIX_EPOCH,
+    }
+}
+
+fn sorted(items: &[(&str, bool)], order: SortOrder) -> Vec<String> {
+    let items = items.iter().map(|&(n, d)| info(n, d)).collect();
+    sort(items, order, &|a: &str, b: &str| {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    })
+    .into_iter()
+    .map(|i| i.name)
+    .collect()
+}
+
+#[test]
+fn type_order_is_folders_first_then_extension_then_name_as_0_1_4() {
+    let items = [
+        ("File 00.mp3", false),
+        ("File 01.md", false),
+        ("File 02.json", false),
+        ("File 03.csv", false),
+        ("File 04.html", false),
+        ("File 05.txt", false),
+        ("File 06.pdf", false),
+        ("File 07.docx", false),
+        ("Sub", true),
+    ];
+    assert_eq!(
+        sorted(&items, SortOrder::Type),
+        s(&[
+            "Sub",
+            "File 03.csv",
+            "File 07.docx",
+            "File 04.html",
+            "File 02.json",
+            "File 01.md",
+            "File 00.mp3",
+            "File 06.pdf",
+            "File 05.txt",
+        ])
+    );
+    assert_eq!(
+        sorted(&items, SortOrder::Name),
+        s(&[
+            "Sub",
+            "File 00.mp3",
+            "File 01.md",
+            "File 02.json",
+            "File 03.csv",
+            "File 04.html",
+            "File 05.txt",
+            "File 06.pdf",
+            "File 07.docx",
+        ])
+    );
 }
