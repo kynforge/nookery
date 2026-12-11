@@ -1,0 +1,925 @@
+//! Drawing a nook on the CPU: a software Direct2D DC render target bound to a 32-bit top-down
+//! DIB section (premultiplied BGRA), DirectWrite for text. The window puts the DIB on screen
+//! with `UpdateLayeredWindow(ULW_ALPHA)`. Ported from the spike's `render.rs`, which was
+//! measured; extended to everything 0.1.4's `NookWindow.xaml` and `Styles.xaml` show.
+//!
+//! No GPU device is ever made: the only render target is `D2D1_RENDER_TARGET_TYPE_SOFTWARE`
+//! from `CreateDCRenderTarget`. Every rectangle comes from [`NookView`], so what is drawn is
+//! what is hit. Drawing is in DIPs; the target carries the monitor's DPI.
+
+use nookery_core::model::Rect;
+use nookery_core::view::{Argb, NookView, tints};
+use std::collections::HashMap;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows::Foundation::Numerics::Vector2;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
+    ID2D1Factory, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::core::{BOOL, HSTRING, w};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
+};
+
+/// An icon's pixels from the shell helper: premultiplied BGRA, top row first, `width * 4`
+/// bytes a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconPixels {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Where an item's icon comes from: `(path, px)` to pixels, or `None` while it isn't known
+/// (the item then shows its label only).
+pub type IconSource<'a> = &'a dyn Fn(&str, u32) -> Option<Arc<IconPixels>>;
+
+// ---- theme colours ---------------------------------------------------------------------------
+//
+// From WPF's Fluent theme (dotnet/wpf,
+// src/Microsoft.DotNet.Wpf/src/Themes/PresentationFramework.Fluent/Resources/Theme/Light.xaml
+// and Dark.xaml), which 0.1.4 ran:
+//
+//                                 Light        Dark
+//   TextFillColorPrimary          #E4000000    #FFFFFFFF
+//   SubtleFillColorSecondary      #09000000    #0FFFFFFF   (hover)
+//   SubtleFillColorTertiary       #06000000    #0AFFFFFF   (selected)
+//   ControlStrokeColorSecondary   #29000000    #18FFFFFF   (selected border)
+//   ControlFillColorDefault       #B3FFFFFF    #0FFFFFFF   (button)
+//   ControlStrokeColorDefault     #0F000000    #12FFFFFF   (button border)
+//   ControlStrongFillColorDefault #72000000    #8BFFFFFF   (scrollbar thumb)
+//   FocusStrokeColorOuter         #E4000000    #FFFFFFFF   (focus ring, 2 px)
+//   FocusStrokeColorInner         #B3FFFFFF    #B3000000   (focus ring, 1 px)
+
+const fn argb(v: u32) -> Argb {
+    Argb {
+        a: (v >> 24) as u8,
+        r: (v >> 16) as u8,
+        g: (v >> 8) as u8,
+        b: v as u8,
+    }
+}
+
+struct Theme {
+    text: Argb,
+    hover: Argb,
+    selected: Argb,
+    selected_border: Argb,
+    button: Argb,
+    button_border: Argb,
+    thumb: Argb,
+    focus_outer: Argb,
+    focus_inner: Argb,
+}
+
+const LIGHT: Theme = Theme {
+    text: argb(0xE400_0000),
+    hover: argb(0x0900_0000),
+    selected: argb(0x0600_0000),
+    selected_border: argb(0x2900_0000),
+    button: argb(0xB3FF_FFFF),
+    button_border: argb(0x0F00_0000),
+    thumb: argb(0x7200_0000),
+    focus_outer: argb(0xE400_0000),
+    focus_inner: argb(0xB3FF_FFFF),
+};
+
+const DARK: Theme = Theme {
+    text: argb(0xFFFF_FFFF),
+    hover: argb(0x0FFF_FFFF),
+    selected: argb(0x0AFF_FFFF),
+    selected_border: argb(0x18FF_FFFF),
+    button: argb(0x0FFF_FFFF),
+    button_border: argb(0x12FF_FFFF),
+    thumb: argb(0x8BFF_FFFF),
+    focus_outer: argb(0xFFFF_FFFF),
+    focus_inner: argb(0xB300_0000),
+};
+
+const BLACK: Argb = argb(0xFF00_0000);
+
+// ---- the template's own numbers ----------------------------------------------------------------
+
+/// The frame's corners (`CornerRadius="8"`) and the item highlight's (`CornerRadius="6"`).
+const FRAME_RADIUS: f32 = 8.0;
+const ITEM_RADIUS: f32 = 6.0;
+const BUTTON_RADIUS: f32 = 4.0;
+const FOLDER_GLYPH: &str = "\u{E8B7}";
+const FOLDER_GLYPH_SIZE: f32 = 13.0;
+const FOLDER_GLYPH_OPACITY: f32 = 0.75;
+const CHEVRON_SIZE: f32 = 10.0;
+const CHEVRON_OPACITY: f32 = 0.6;
+const EMPTY_OPACITY: f32 = 0.6;
+const TITLE_SIZE: f32 = 13.0;
+const LABEL_SIZE: f32 = 12.0;
+const LABEL_LINE: f32 = nookery_core::view::LABEL_LINE_HEIGHT as f32;
+const BANNER_SIZE: f32 = 11.5;
+const BADGE_TEXT_SIZE: f32 = 10.0;
+/// The overlay scrollbar, collapsed: a thin rounded thumb near the list's right edge.
+const THUMB_WIDTH: f32 = 2.0;
+const THUMB_RIGHT: f32 = 4.0;
+const THUMB_INSET: f32 = 4.0;
+const THUMB_MIN: f32 = 16.0;
+
+fn color(c: Argb) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: f32::from(c.r) / 255.0,
+        g: f32::from(c.g) / 255.0,
+        b: f32::from(c.b) / 255.0,
+        a: f32::from(c.a) / 255.0,
+    }
+}
+
+fn d2d(r: Rect) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.x as f32,
+        top: r.y as f32,
+        right: (r.x + r.width) as f32,
+        bottom: (r.y + r.height) as f32,
+    }
+}
+
+fn ltrb(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn rounded(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
+
+fn inset(r: D2D_RECT_F, by: f32) -> D2D_RECT_F {
+    ltrb(r.left + by, r.top + by, r.right - by, r.bottom - by)
+}
+
+fn intersects(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn io_err(e: windows::core::Error) -> io::Error {
+    io::Error::other(e)
+}
+
+// ---- renderer ----------------------------------------------------------------------------------
+
+/// The factories and text formats, shared by every nook on one thread.
+pub struct Renderer {
+    factory: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    title: IDWriteTextFormat,
+    label: IDWriteTextFormat,
+    banner: IDWriteTextFormat,
+    button: IDWriteTextFormat,
+    empty: IDWriteTextFormat,
+    badge: IDWriteTextFormat,
+    folder_glyph: IDWriteTextFormat,
+    chevron: IDWriteTextFormat,
+}
+
+struct FormatSpec {
+    family: HSTRING,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    align: DWRITE_TEXT_ALIGNMENT,
+    centre_vertically: bool,
+    wrapping: DWRITE_WORD_WRAPPING,
+    ellipsis: bool,
+}
+
+impl Renderer {
+    pub fn new() -> io::Result<Renderer> {
+        unsafe {
+            let factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(io_err)?;
+            let dwrite: IDWriteFactory =
+                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(io_err)?;
+            // 0.1.4's IconFont: "Segoe Fluent Icons, Segoe MDL2 Assets". DirectWrite takes one
+            // family, so pick the first that is installed (Windows 10 has only MDL2).
+            let icon_font = if has_family(&dwrite, "Segoe Fluent Icons") {
+                "Segoe Fluent Icons"
+            } else {
+                "Segoe MDL2 Assets"
+            };
+            let ui = HSTRING::from("Segoe UI");
+            let icons = HSTRING::from(icon_font);
+            let make = |spec: FormatSpec| -> io::Result<IDWriteTextFormat> {
+                let f = dwrite
+                    .CreateTextFormat(
+                        &spec.family,
+                        None::<&IDWriteFontCollection>,
+                        spec.weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        spec.size,
+                        w!(""),
+                    )
+                    .map_err(io_err)?;
+                f.SetTextAlignment(spec.align).map_err(io_err)?;
+                f.SetParagraphAlignment(if spec.centre_vertically {
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                } else {
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+                })
+                .map_err(io_err)?;
+                f.SetWordWrapping(spec.wrapping).map_err(io_err)?;
+                if spec.ellipsis {
+                    let trimming = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    let sign = dwrite.CreateEllipsisTrimmingSign(&f).map_err(io_err)?;
+                    f.SetTrimming(&trimming, &sign).map_err(io_err)?;
+                }
+                Ok(f)
+            };
+            let spec = |family: &HSTRING, size, weight| FormatSpec {
+                family: family.clone(),
+                size,
+                weight,
+                align: DWRITE_TEXT_ALIGNMENT_CENTER,
+                centre_vertically: true,
+                wrapping: DWRITE_WORD_WRAPPING_NO_WRAP,
+                ellipsis: false,
+            };
+
+            let title = make(FormatSpec {
+                align: DWRITE_TEXT_ALIGNMENT_LEADING,
+                ellipsis: true,
+                ..spec(&ui, TITLE_SIZE, DWRITE_FONT_WEIGHT_SEMI_BOLD)
+            })?;
+            // Labels: centred, wrapped (a word too long for a line is broken, as Explorer
+            // does), two lines of 16 (`LineHeight="16"`, `MaxHeight="32"`), ellipsis.
+            let label = make(FormatSpec {
+                centre_vertically: false,
+                wrapping: DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+                ellipsis: true,
+                ..spec(&ui, LABEL_SIZE, DWRITE_FONT_WEIGHT_NORMAL)
+            })?;
+            label
+                .SetLineSpacing(
+                    DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                    LABEL_LINE,
+                    LABEL_LINE * 0.8,
+                )
+                .map_err(io_err)?;
+            let banner = make(FormatSpec {
+                align: DWRITE_TEXT_ALIGNMENT_LEADING,
+                wrapping: DWRITE_WORD_WRAPPING_WRAP,
+                ..spec(&ui, BANNER_SIZE, DWRITE_FONT_WEIGHT_NORMAL)
+            })?;
+            let button = make(FormatSpec {
+                ellipsis: true,
+                ..spec(&ui, LABEL_SIZE, DWRITE_FONT_WEIGHT_NORMAL)
+            })?;
+            let empty = make(spec(&ui, LABEL_SIZE, DWRITE_FONT_WEIGHT_NORMAL))?;
+            let badge = make(spec(&ui, BADGE_TEXT_SIZE, DWRITE_FONT_WEIGHT_BOLD))?;
+            let folder_glyph = make(spec(&icons, FOLDER_GLYPH_SIZE, DWRITE_FONT_WEIGHT_NORMAL))?;
+            let chevron = make(spec(&icons, CHEVRON_SIZE, DWRITE_FONT_WEIGHT_NORMAL))?;
+            Ok(Renderer {
+                factory,
+                dwrite,
+                title,
+                label,
+                banner,
+                button,
+                empty,
+                badge,
+                folder_glyph,
+                chevron,
+            })
+        }
+    }
+
+    /// A surface of `width_px` x `height_px` physical pixels at `dpi`. Make a new one when the
+    /// window's size or DPI changes. A zero width or height gives a surface that draws
+    /// nothing.
+    pub fn surface(&self, width_px: u32, height_px: u32, dpi: u32) -> io::Result<Surface> {
+        Surface::new(&self.factory, width_px, height_px, dpi)
+    }
+
+    /// Measures the banner's text at [`NookView::banner_text_width`] and gives the height to
+    /// the view, so its layout uses the real height. Call after the items, the size or the
+    /// banner text change, before [`draw`](Self::draw) (which only reads the view).
+    pub fn measure_banner(&self, view: &mut NookView) -> io::Result<()> {
+        let Some(text) = view.banner() else {
+            return Ok(());
+        };
+        let width = view.banner_text_width() as f32;
+        let metrics = unsafe {
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&wide(&text), &self.banner, width, f32::MAX)
+                .map_err(io_err)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m).map_err(io_err)?;
+            m
+        };
+        view.set_banner_text_height(f64::from(metrics.height));
+        Ok(())
+    }
+
+    /// Draws `view` into `s`. Icons come from `icons` (bitmaps already made for this surface)
+    /// or else from `icon_source`; an icon that isn't there yet draws nothing.
+    pub fn draw(
+        &self,
+        s: &mut Surface,
+        view: &NookView,
+        icons: &mut Icons,
+        icon_source: IconSource,
+    ) -> io::Result<()> {
+        let (Some(target), Some(brush)) = (s.target.clone(), s.brush.clone()) else {
+            return Ok(()); // a zero-size surface
+        };
+        icons.bind(s.id);
+        let mut used: Vec<(String, u32)> = Vec::new();
+        let result = unsafe {
+            target.BeginDraw();
+            let drawn = self.draw_nook(s, &target, &brush, view, icons, icon_source, &mut used);
+            let ended = target.EndDraw(None, None).map_err(io_err);
+            drawn.and(ended)
+        };
+        // Keep the bitmaps of the icons on show; the rest are made again if they come back.
+        icons.bitmaps.retain(|k, _| used.contains(k));
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_nook(
+        &self,
+        s: &Surface,
+        t: &ID2D1DCRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        view: &NookView,
+        icons: &mut Icons,
+        icon_source: IconSource,
+        used: &mut Vec<(String, u32)>,
+    ) -> io::Result<()> {
+        let theme = if view.dark() { &DARK } else { &LIGHT };
+        let nook = view.nook();
+        let paint = |c: Argb, opacity: f32| unsafe {
+            brush.SetColor(&color(c));
+            brush.SetOpacity(opacity);
+        };
+        let (w, h) = (view.width() as f32, view.height() as f32);
+        unsafe {
+            t.Clear(Some(&color(argb(0))));
+            let drawable = w > 0.0 && h > 0.0; // false for NaN too
+            if !drawable {
+                return Ok(());
+            }
+            let whole = ltrb(0.0, 0.0, w, h);
+            t.PushAxisAlignedClip(&whole, D2D1_ANTIALIAS_MODE_ALIASED);
+
+            // The glass inside the 1 DIP edge, and its rounded inner shape for clipping strips.
+            let inner = rounded(inset(whole, 1.0), FRAME_RADIUS - 1.0);
+            paint(tints::body(nook.tint, view.dark()), 1.0);
+            t.FillRoundedRectangle(&inner, brush);
+
+            // Title strip: the inner shape clipped to the title row, so its top corners are
+            // round (and its bottom ones too once rolled up).
+            let title = d2d(view.title_rect());
+            t.PushAxisAlignedClip(&title, D2D1_ANTIALIAS_MODE_ALIASED);
+            paint(tints::title(nook.tint, view.dark()), 1.0);
+            t.FillRoundedRectangle(&inner, brush);
+            if let Some(g) = view.folder_glyph_rect() {
+                paint(theme.text, FOLDER_GLYPH_OPACITY);
+                self.text(t, FOLDER_GLYPH, &self.folder_glyph, d2d(g), brush);
+            }
+            paint(theme.text, 1.0);
+            self.text(
+                t,
+                &nook.title,
+                &self.title,
+                d2d(view.title_text_rect()),
+                brush,
+            );
+            paint(theme.text, CHEVRON_OPACITY);
+            let chevron = view.chevron_glyph().to_string();
+            self.text(t, &chevron, &self.chevron, d2d(view.chevron_rect()), brush);
+            t.PopAxisAlignedClip();
+
+            // The list.
+            let list = d2d(view.list_rect());
+            let viewport = d2d(view.viewport());
+            if viewport.right > viewport.left && viewport.bottom > viewport.top {
+                t.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+                self.draw_items(s, t, brush, view, theme, icons, icon_source, used)?;
+                t.PopAxisAlignedClip();
+            }
+            if let Some(text) = view.empty_text()
+                && list.bottom > list.top
+            {
+                t.PushAxisAlignedClip(&list, D2D1_ANTIALIAS_MODE_ALIASED);
+                paint(theme.text, EMPTY_OPACITY);
+                self.text(t, text, &self.empty, list, brush);
+                t.PopAxisAlignedClip();
+            }
+            if view.max_scroll() > 0.0 {
+                let track_top = list.top + THUMB_INSET;
+                let track = (list.bottom - THUMB_INSET) - track_top;
+                let content = view.content_height() as f32;
+                let thumb = (track * view.viewport().height as f32 / content)
+                    .max(THUMB_MIN)
+                    .min(track);
+                let top = track_top + (track - thumb) * (view.scroll() / view.max_scroll()) as f32;
+                let right = list.right - THUMB_RIGHT;
+                if thumb > 0.0 {
+                    paint(theme.thumb, 1.0);
+                    let r = ltrb(right - THUMB_WIDTH, top, right, top + thumb);
+                    t.FillRoundedRectangle(&rounded(r, THUMB_WIDTH / 2.0), brush);
+                }
+            }
+
+            // The banner: the amber wash (clipped to the inner shape, so its bottom corners
+            // are round), its note and its "Hide them" button.
+            if let (Some(b), Some(note)) = (view.banner_rect(), view.banner()) {
+                t.PushAxisAlignedClip(&d2d(b), D2D1_ANTIALIAS_MODE_ALIASED);
+                paint(tints::BANNER, 1.0);
+                t.FillRoundedRectangle(&inner, brush);
+                if let Some(r) = view.banner_text_rect() {
+                    paint(theme.text, 1.0);
+                    self.text(t, &note, &self.banner, d2d(r), brush);
+                }
+                if let Some(r) = view.banner_button_rect() {
+                    let r = d2d(r);
+                    paint(theme.button, 1.0);
+                    t.FillRoundedRectangle(&rounded(r, BUTTON_RADIUS), brush);
+                    paint(theme.button_border, 1.0);
+                    t.DrawRoundedRectangle(
+                        &rounded(inset(r, 0.5), BUTTON_RADIUS - 0.5),
+                        brush,
+                        1.0,
+                        None,
+                    );
+                    paint(theme.text, 1.0);
+                    let label = nookery_core::view::BANNER_BUTTON_TEXT;
+                    self.text(t, label, &self.button, r, brush);
+                }
+                t.PopAxisAlignedClip();
+            }
+
+            // The edge, over everything.
+            paint(tints::edge(view.dark()), 1.0);
+            t.DrawRoundedRectangle(
+                &rounded(inset(whole, 0.5), FRAME_RADIUS - 0.5),
+                brush,
+                1.0,
+                None,
+            );
+            t.PopAxisAlignedClip();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_items(
+        &self,
+        s: &Surface,
+        t: &ID2D1DCRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        view: &NookView,
+        theme: &Theme,
+        icons: &mut Icons,
+        icon_source: IconSource,
+        used: &mut Vec<(String, u32)>,
+    ) -> io::Result<()> {
+        let paint = |c: Argb, opacity: f32| unsafe {
+            brush.SetColor(&color(c));
+            brush.SetOpacity(opacity);
+        };
+        let viewport = d2d(view.viewport());
+        let scale = s.dpi as f32 / 96.0;
+        let icon_px = (view.metrics().icon_pixels as f32 * scale).round().max(1.0) as u32;
+        for (i, item) in view.items().iter().enumerate() {
+            let cell = d2d(view.item_rect(i));
+            if !intersects(cell, viewport) {
+                continue;
+            }
+            unsafe {
+                // Highlight: selected wins over hover (the later trigger in `NookItem`).
+                let shape = rounded(cell, ITEM_RADIUS);
+                if view.is_selected(i) {
+                    paint(theme.selected, 1.0);
+                    t.FillRoundedRectangle(&shape, brush);
+                    paint(theme.selected_border, 1.0);
+                    t.DrawRoundedRectangle(
+                        &rounded(inset(cell, 0.5), ITEM_RADIUS - 0.5),
+                        brush,
+                        1.0,
+                        None,
+                    );
+                } else if view.hovered() == Some(i) {
+                    paint(theme.hover, 1.0);
+                    t.FillRoundedRectangle(&shape, brush);
+                }
+                if s.focus_visible && view.focused() == Some(i) {
+                    // Fluent's focus visual: a 2 px outer stroke and a 1 px inner one.
+                    paint(theme.focus_outer, 1.0);
+                    t.DrawRoundedRectangle(
+                        &rounded(inset(cell, 1.0), ITEM_RADIUS - 1.0),
+                        brush,
+                        2.0,
+                        None,
+                    );
+                    paint(theme.focus_inner, 1.0);
+                    t.DrawRoundedRectangle(
+                        &rounded(inset(cell, 2.5), ITEM_RADIUS - 2.5),
+                        brush,
+                        1.0,
+                        None,
+                    );
+                }
+
+                // The icon, on whole physical pixels so it is copied 1:1.
+                let key = (item.info.path.clone(), icon_px);
+                let bitmap = match icons.bitmaps.get(&key) {
+                    Some(b) => Some(b.clone()),
+                    None => icon_source(&item.info.path, icon_px)
+                        .and_then(|p| s.bitmap(&p))
+                        .inspect(|b| {
+                            icons.bitmaps.insert(key.clone(), b.clone());
+                        }),
+                };
+                if let Some(bitmap) = bitmap {
+                    used.push(key);
+                    let r = view.icon_rect(i);
+                    let size = bitmap.GetPixelSize();
+                    let box_px = icon_px as f32;
+                    // `Stretch="Uniform"` in the icon's square.
+                    let fit =
+                        (box_px / size.width.max(1) as f32).min(box_px / size.height.max(1) as f32);
+                    let (dw, dh) = (
+                        (size.width as f32 * fit).round(),
+                        (size.height as f32 * fit).round(),
+                    );
+                    let x = ((r.x as f32 * scale).round() + ((box_px - dw) / 2.0).round()) / scale;
+                    let y = ((r.y as f32 * scale).round() + ((box_px - dh) / 2.0).round()) / scale;
+                    let dest = ltrb(x, y, x + dw / scale, y + dh / scale);
+                    t.DrawBitmap(
+                        &bitmap,
+                        Some(&dest),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+
+                if item.still_on_desktop {
+                    let b = d2d(view.badge_rect(i));
+                    let (rx, ry) = ((b.right - b.left) / 2.0, (b.bottom - b.top) / 2.0);
+                    let ellipse = D2D1_ELLIPSE {
+                        point: Vector2 {
+                            x: b.left + rx,
+                            y: b.top + ry,
+                        },
+                        radiusX: rx,
+                        radiusY: ry,
+                    };
+                    paint(tints::BADGE, 1.0);
+                    t.FillEllipse(&ellipse, brush);
+                    paint(BLACK, 1.0);
+                    self.text(t, "!", &self.badge, b, brush);
+                }
+
+                paint(theme.text, 1.0);
+                let label = d2d(view.label_rect(i));
+                let layout = self
+                    .dwrite
+                    .CreateTextLayout(
+                        &wide(&item.info.name),
+                        &self.label,
+                        label.right - label.left,
+                        label.bottom - label.top,
+                    )
+                    .map_err(io_err)?;
+                t.DrawTextLayout(
+                    Vector2 {
+                        x: label.left,
+                        y: label.top,
+                    },
+                    &layout,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn text(
+        &self,
+        t: &ID2D1DCRenderTarget,
+        text: &str,
+        format: &IDWriteTextFormat,
+        r: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        if r.right <= r.left || r.bottom <= r.top {
+            return;
+        }
+        unsafe {
+            t.DrawText(
+                &wide(text),
+                format,
+                &r,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+}
+
+fn has_family(dwrite: &IDWriteFactory, name: &str) -> bool {
+    unsafe {
+        let mut fonts: Option<IDWriteFontCollection> = None;
+        if dwrite.GetSystemFontCollection(&mut fonts, false).is_err() {
+            return false;
+        }
+        let Some(fonts) = fonts else { return false };
+        let (mut index, mut exists) = (0u32, BOOL(0));
+        fonts
+            .FindFamilyName(&HSTRING::from(name), &mut index, &mut exists)
+            .is_ok()
+            && exists.as_bool()
+    }
+}
+
+// ---- surface -----------------------------------------------------------------------------------
+
+static NEXT_SURFACE: AtomicU64 = AtomicU64::new(1);
+
+/// A 32-bit top-down DIB section selected into a memory DC.
+struct Dib {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+}
+
+impl Dib {
+    fn new(width: i32, height: i32) -> io::Result<Dib> {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                dc,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            if bitmap.is_null() || bits.is_null() {
+                let e = io::Error::last_os_error();
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                DeleteDC(dc);
+                return Err(e);
+            }
+            let old = SelectObject(dc, bitmap);
+            Ok(Dib {
+                dc,
+                bitmap,
+                old,
+                bits: bits.cast(),
+            })
+        }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+/// A DIB section and memory DC with a software Direct2D target bound to it at one DPI:
+/// premultiplied BGRA, top row first, ready for `UpdateLayeredWindow`.
+pub struct Surface {
+    // Declared (and so dropped) before the DIB it is bound to. `None` for a zero-size
+    // surface, which draws nothing.
+    target: Option<ID2D1DCRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    dib: Dib,
+    id: u64,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    focus_visible: bool,
+}
+
+impl Surface {
+    fn new(factory: &ID2D1Factory, width: u32, height: u32, dpi: u32) -> io::Result<Surface> {
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        if width > 16_384 || height > 16_384 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("surface too large: {width}x{height}"),
+            ));
+        }
+        // The DIB is at least 1x1, so even a zero-size surface has a DC to hand out.
+        let dib = Dib::new(width.max(1) as i32, height.max(1) as i32)?;
+        let (target, brush) = if width == 0 || height == 0 {
+            (None, None)
+        } else {
+            unsafe {
+                let props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi as f32,
+                    dpiY: dpi as f32,
+                    usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                    minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                };
+                let target = factory.CreateDCRenderTarget(&props).map_err(io_err)?;
+                let all = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width as i32,
+                    bottom: height as i32,
+                };
+                target
+                    .BindDC(windows::Win32::Graphics::Gdi::HDC(dib.dc), &all)
+                    .map_err(io_err)?;
+                // ClearType needs an opaque background.
+                target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let brush = target
+                    .CreateSolidColorBrush(&color(BLACK), None)
+                    .map_err(io_err)?;
+                (Some(target), Some(brush))
+            }
+        };
+        Ok(Surface {
+            target,
+            brush,
+            dib,
+            id: NEXT_SURFACE.fetch_add(1, Ordering::Relaxed),
+            width,
+            height,
+            dpi,
+            focus_visible: false,
+        })
+    }
+
+    /// The pixels: premultiplied BGRA, top row first, `width * 4` bytes a row. Empty for a
+    /// zero-size surface.
+    pub fn pixels(&self) -> &[u8] {
+        let len = self.width as usize * self.height as usize * 4;
+        // SAFETY: the DIB section holds at least `len` bytes and lives as long as `self`.
+        unsafe { std::slice::from_raw_parts(self.dib.bits, len) }
+    }
+
+    /// The memory DC with the DIB selected, for `UpdateLayeredWindow`.
+    pub fn hdc(&self) -> HDC {
+        self.dib.dc
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn dpi(&self) -> u32 {
+        self.dpi
+    }
+
+    /// Whether the focused item shows its focus ring: on while the keyboard is in use (as
+    /// WPF shows focus visuals only after keyboard input), off after a mouse click.
+    pub fn set_focus_visible(&mut self, on: bool) {
+        self.focus_visible = on;
+    }
+
+    /// A Direct2D bitmap of `p` for this surface's target, or `None` if the pixels are
+    /// malformed or the bitmap can't be made.
+    fn bitmap(&self, p: &IconPixels) -> Option<ID2D1Bitmap> {
+        let target = self.target.as_ref()?;
+        let need = (p.width as usize)
+            .checked_mul(p.height as usize)?
+            .checked_mul(4)?;
+        if p.width == 0 || p.height == 0 || p.pixels.len() < need {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: self.dpi as f32,
+            dpiY: self.dpi as f32,
+        };
+        let size = D2D_SIZE_U {
+            width: p.width,
+            height: p.height,
+        };
+        unsafe {
+            target
+                .CreateBitmap(size, Some(p.pixels.as_ptr().cast()), p.width * 4, &props)
+                .ok()
+        }
+    }
+}
+
+// ---- icons -------------------------------------------------------------------------------------
+
+/// The Direct2D bitmaps of one surface's icons, by (path, physical pixels). Bitmaps belong
+/// to the surface's target, so a new surface starts the cache again. Only the icons drawn
+/// last time are kept, so it stays as small as what is on show.
+#[derive(Default)]
+pub struct Icons {
+    surface: u64,
+    bitmaps: HashMap<(String, u32), ID2D1Bitmap>,
+}
+
+impl Icons {
+    pub fn new() -> Icons {
+        Icons::default()
+    }
+
+    /// How many bitmaps are held.
+    pub fn len(&self) -> usize {
+        self.bitmaps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bitmaps.is_empty()
+    }
+
+    /// Drops every bitmap of `path` (its icon changed).
+    pub fn forget(&mut self, path: &str) {
+        self.bitmaps.retain(|(p, _), _| p != path);
+    }
+
+    pub fn clear(&mut self) {
+        self.bitmaps.clear();
+    }
+
+    fn bind(&mut self, surface: u64) {
+        if self.surface != surface {
+            self.bitmaps.clear();
+            self.surface = surface;
+        }
+    }
+}

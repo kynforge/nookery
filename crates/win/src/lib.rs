@@ -9,4 +9,5 @@ pub mod hider;
 pub mod identity;
 pub mod instance;
 pub mod path;
+pub mod render;
 pub mod watcher;

@@ -1,0 +1,684 @@
+//! The renderer, offscreen: draws nooks into surfaces (no window) and checks their pixels.
+
+use nookery_core::items::ItemInfo;
+use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Placement, Rect, SortOrder};
+use nookery_core::view::{Argb, NookView, ViewItem, tints};
+use nookery_win::render::{IconPixels, Icons, Renderer, Surface};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
+
+/// The flatness test measures the whole process, so the tests here run one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const W: f64 = 300.0;
+const H: f64 = 260.0;
+
+fn path(i: usize) -> String {
+    format!("C:\\Users\\Test\\Desktop\\Item number {i}.txt")
+}
+
+fn nook(kind: NookKind, tint: NookTint, n: usize) -> Nook {
+    Nook {
+        id: "n".into(),
+        title: "Projects".into(),
+        kind,
+        folder_path: None,
+        items: (0..n).map(path).collect(),
+        placement: Placement {
+            display_id: "DISPLAY1".into(),
+            display_bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: W,
+                height: H,
+            },
+        },
+        rolled_up: false,
+        tint,
+        icon_size: IconSize::Medium,
+        sort: SortOrder::Manual,
+        collects: None,
+    }
+}
+
+fn items(n: usize, showing: &[usize]) -> Vec<ViewItem> {
+    (0..n)
+        .map(|i| ViewItem {
+            info: ItemInfo {
+                path: path(i),
+                name: format!("Item number {i}"),
+                is_directory: false,
+                modified: SystemTime::UNIX_EPOCH,
+            },
+            still_on_desktop: showing.contains(&i),
+        })
+        .collect()
+}
+
+fn view(tint: NookTint, dark: bool, n: usize, showing: &[usize]) -> NookView {
+    NookView::new(
+        &nook(NookKind::Group, tint, n),
+        items(n, showing),
+        dark,
+        W,
+        H,
+    )
+}
+
+fn surface(r: &Renderer, v: &NookView, dpi: u32) -> Surface {
+    let scale = f64::from(dpi) / 96.0;
+    r.surface(
+        (v.width() * scale).ceil() as u32,
+        (v.height() * scale).ceil() as u32,
+        dpi,
+    )
+    .unwrap()
+}
+
+fn no_icons(_: &str, _: u32) -> Option<Arc<IconPixels>> {
+    None
+}
+
+/// Draws `v` at `dpi` with no icons.
+fn draw(r: &Renderer, v: &NookView, dpi: u32) -> Surface {
+    let mut s = surface(r, v, dpi);
+    r.draw(&mut s, v, &mut Icons::new(), &no_icons).unwrap();
+    s
+}
+
+/// The pixel (B, G, R, A) under a DIP point.
+fn px(s: &Surface, x: f64, y: f64) -> [u8; 4] {
+    let scale = f64::from(s.dpi()) / 96.0;
+    let (x, y) = ((x * scale) as usize, (y * scale) as usize);
+    let i = (y * s.width() as usize + x) * 4;
+    s.pixels()[i..i + 4].try_into().unwrap()
+}
+
+/// Every pixel inside a DIP rectangle.
+fn pixels_in(s: &Surface, r: Rect) -> Vec<[u8; 4]> {
+    let scale = f64::from(s.dpi()) / 96.0;
+    let (x0, y0) = ((r.x * scale).ceil() as usize, (r.y * scale).ceil() as usize);
+    let (x1, y1) = (
+        ((r.x + r.width) * scale).floor() as usize,
+        ((r.y + r.height) * scale).floor() as usize,
+    );
+    let mut out = Vec::new();
+    for y in y0..y1.min(s.height() as usize) {
+        for x in x0..x1.min(s.width() as usize) {
+            let i = (y * s.width() as usize + x) * 4;
+            out.push(s.pixels()[i..i + 4].try_into().unwrap());
+        }
+    }
+    out
+}
+
+/// A straight colour, premultiplied, as BGRA floats.
+fn premul(c: Argb) -> [f64; 4] {
+    let a = f64::from(c.a) / 255.0;
+    [
+        f64::from(c.b) * a,
+        f64::from(c.g) * a,
+        f64::from(c.r) * a,
+        f64::from(c.a),
+    ]
+}
+
+/// `top` over `bottom`, both premultiplied.
+fn over(top: [f64; 4], bottom: [f64; 4]) -> [f64; 4] {
+    let k = 1.0 - top[3] / 255.0;
+    [0, 1, 2, 3].map(|i| top[i] + bottom[i] * k)
+}
+
+fn assert_near(got: [u8; 4], want: [f64; 4], tolerance: f64, what: &str) {
+    let ok = (0..4).all(|i| (f64::from(got[i]) - want[i]).abs() <= tolerance);
+    assert!(ok, "{what}: got BGRA {got:?}, want about {want:?}");
+}
+
+fn distance(a: [u8; 4], b: [f64; 4]) -> f64 {
+    (0..4)
+        .map(|i| (f64::from(a[i]) - b[i]).abs())
+        .fold(0.0, f64::max)
+}
+
+const DPIS: [u32; 2] = [96, 144];
+const THEMES: [(NookTint, bool); 4] = [
+    (NookTint::None, true),
+    (NookTint::None, false),
+    (NookTint::Blue, true),
+    (NookTint::Rose, false),
+];
+
+#[test]
+fn the_body_and_title_strip_have_their_tints() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        for (tint, dark) in THEMES {
+            let v = view(tint, dark, 2, &[]);
+            let s = draw(&r, &v, dpi);
+            let body = premul(tints::body(tint, dark));
+            let case = format!("{tint:?}, dark {dark}, {dpi} DPI");
+            // Below the one row of items.
+            assert_near(
+                px(&s, W / 2.0, H - 20.0),
+                body,
+                2.0,
+                &format!("body, {case}"),
+            );
+            // The title strip is drawn over the body, as WPF's title border sits on the frame.
+            let title = over(premul(tints::title(tint, dark)), body);
+            let x = v.chevron_rect().x - 2.0;
+            assert_near(px(&s, x, 6.0), title, 2.0, &format!("title, {case}"));
+            // Outside the frame's rounded corner, nothing.
+            assert_eq!(px(&s, 0.0, 0.0), [0, 0, 0, 0], "corner, {case}");
+        }
+    }
+}
+
+#[test]
+fn labels_title_and_chevron_are_drawn() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        for (tint, dark) in THEMES {
+            let v = view(tint, dark, 2, &[]);
+            let s = draw(&r, &v, dpi);
+            let case = format!("{tint:?}, dark {dark}, {dpi} DPI");
+            let body = premul(tints::body(tint, dark));
+            let title = over(premul(tints::title(tint, dark)), body);
+            for i in 0..2 {
+                let text = pixels_in(&s, v.label_rect(i))
+                    .into_iter()
+                    .filter(|p| f64::from(p[3]) > body[3] + 30.0)
+                    .count();
+                assert!(text > 20, "label {i} has text pixels ({text}), {case}");
+            }
+            let ink = |r: Rect| {
+                pixels_in(&s, r)
+                    .into_iter()
+                    .filter(|p| distance(*p, title) > 30.0)
+                    .count()
+            };
+            assert!(ink(v.chevron_rect()) > 4, "chevron drawn, {case}");
+            assert!(ink(v.title_text_rect()) > 20, "title drawn, {case}");
+        }
+    }
+}
+
+#[test]
+fn a_folder_nook_has_its_glyph_and_a_group_nook_none() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        let mut n = nook(NookKind::Folder, NookTint::None, 2);
+        n.title = String::new();
+        let v = NookView::new(&n, items(2, &[]), true, W, H);
+        let s = draw(&r, &v, dpi);
+        let title = over(
+            premul(tints::title(NookTint::None, true)),
+            premul(tints::body(NookTint::None, true)),
+        );
+        let glyph = v.folder_glyph_rect().unwrap();
+        let ink = pixels_in(&s, glyph)
+            .into_iter()
+            .filter(|p| distance(*p, title) > 30.0)
+            .count();
+        assert!(ink > 10, "folder glyph drawn at {dpi} DPI ({ink})");
+    }
+}
+
+#[test]
+fn a_selected_item_has_its_highlight() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        for (tint, dark) in THEMES {
+            let mut v = view(tint, dark, 2, &[]);
+            v.click(Some(1), false, false);
+            let s = draw(&r, &v, dpi);
+            let case = format!("{tint:?}, dark {dark}, {dpi} DPI");
+            let body = premul(tints::body(tint, dark));
+            // The 1 DIP border on the left side, halfway down.
+            let at = |i: usize| {
+                let it = v.item_rect(i);
+                px(&s, it.x + 0.5, it.y + it.height / 2.0)
+            };
+            assert_near(at(0), body, 2.0, &format!("unselected item, {case}"));
+            assert!(
+                distance(at(1), body) >= 5.0,
+                "selected item's border: {:?} vs body {body:?}, {case}",
+                at(1)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_still_showing_item_has_the_amber_badge_and_the_banner_shows() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        for (tint, dark) in THEMES {
+            let mut v = view(tint, dark, 2, &[1]);
+            r.measure_banner(&mut v).unwrap();
+            let s = draw(&r, &v, dpi);
+            let case = format!("{tint:?}, dark {dark}, {dpi} DPI");
+            let b = v.badge_rect(1);
+            let point = px(&s, b.x + 3.0, b.y + b.height / 2.0);
+            assert_near(point, premul(tints::BADGE), 2.0, &format!("badge, {case}"));
+            let plain = v.badge_rect(0);
+            let none = px(&s, plain.x + 3.0, plain.y + plain.height / 2.0);
+            assert!(
+                distance(none, premul(tints::BADGE)) > 50.0,
+                "no badge on 0, {case}"
+            );
+
+            let banner = v.banner_rect().expect("a banner");
+            let body = premul(tints::body(tint, dark));
+            let wash = over(premul(tints::BANNER), body);
+            assert_near(
+                px(&s, banner.x + 4.0, banner.y + 3.0),
+                wash,
+                2.0,
+                &format!("banner, {case}"),
+            );
+            let text = pixels_in(&s, v.banner_text_rect().unwrap())
+                .into_iter()
+                .filter(|p| distance(*p, wash) > 60.0)
+                .count();
+            assert!(text > 50, "banner note drawn ({text}), {case}");
+            let button = v.banner_button_rect().unwrap();
+            let label = pixels_in(&s, button)
+                .into_iter()
+                .filter(|p| distance(*p, wash) > 60.0)
+                .count();
+            assert!(label > 20, "button drawn ({label}), {case}");
+        }
+    }
+}
+
+#[test]
+fn measuring_the_banner_wraps_its_note() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let mut v = view(NookTint::None, true, 2, &[0, 1]);
+    r.measure_banner(&mut v).unwrap();
+    let measured = v.banner_rect().unwrap().height;
+    // Two or more lines of 11.5 px text at this width, inside the 6 DIP padding.
+    assert!(
+        measured > 2.0 * 6.0 + 2.0 * 14.0,
+        "banner height {measured}"
+    );
+    assert!(
+        measured < 2.0 * 6.0 + 6.0 * 16.0,
+        "banner height {measured}"
+    );
+}
+
+/// A solid square icon of `px` pixels, premultiplied BGRA.
+fn solid(px: u32, bgra: [u8; 4]) -> Arc<IconPixels> {
+    Arc::new(IconPixels {
+        width: px,
+        height: px,
+        pixels: bgra.repeat((px * px) as usize),
+    })
+}
+
+#[test]
+fn icons_come_from_the_source_at_the_monitor_s_pixels_and_missing_ones_draw_nothing() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        let v = view(NookTint::None, true, 2, &[]);
+        let mut s = surface(&r, &v, dpi);
+        let mut icons = Icons::new();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let red = [0, 0, 255, 255];
+        let source = |p: &str, px: u32| {
+            asked.borrow_mut().push((p.to_owned(), px));
+            (p == path(0)).then(|| solid(px, red))
+        };
+        r.draw(&mut s, &v, &mut icons, &source).unwrap();
+        let want_px = 48 * dpi / 96;
+        assert_eq!(
+            *asked.borrow(),
+            vec![(path(0), want_px), (path(1), want_px)],
+            "{dpi} DPI"
+        );
+        let centre = |i: usize| {
+            let r = v.icon_rect(i);
+            px(&s, r.x + r.width / 2.0, r.y + r.height / 2.0)
+        };
+        assert_eq!(centre(0), red, "icon 0 at {dpi} DPI");
+        assert_near(
+            centre(1),
+            premul(tints::body(NookTint::None, true)),
+            2.0,
+            &format!("missing icon 1 draws nothing at {dpi} DPI"),
+        );
+        // The whole icon covers its rectangle, 1:1.
+        let covered = pixels_in(&s, v.icon_rect(0));
+        assert!(
+            covered.iter().all(|p| *p == red),
+            "icon fills its square at {dpi} DPI"
+        );
+        assert_eq!(icons.len(), 1);
+
+        // The bitmap is kept: the next draw doesn't ask for icon 0 again.
+        asked.borrow_mut().clear();
+        r.draw(&mut s, &v, &mut icons, &source).unwrap();
+        assert_eq!(*asked.borrow(), vec![(path(1), want_px)]);
+
+        // A new surface starts again.
+        let mut s2 = surface(&r, &v, dpi);
+        asked.borrow_mut().clear();
+        r.draw(&mut s2, &v, &mut icons, &source).unwrap();
+        assert_eq!(asked.borrow().len(), 2);
+
+        // Malformed pixels are treated as missing.
+        let short = |_: &str, _: u32| {
+            Some(Arc::new(IconPixels {
+                width: 48,
+                height: 48,
+                pixels: vec![255; 10],
+            }))
+        };
+        let mut s3 = surface(&r, &v, dpi);
+        r.draw(&mut s3, &v, &mut Icons::new(), &short).unwrap();
+    }
+}
+
+#[test]
+fn empty_nooks_show_their_text_and_rolled_up_nooks_only_the_title() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        let v = view(NookTint::None, true, 0, &[]);
+        let s = draw(&r, &v, dpi);
+        let body = premul(tints::body(NookTint::None, true));
+        let text = pixels_in(&s, v.list_rect())
+            .into_iter()
+            .filter(|p| distance(*p, body) > 30.0)
+            .count();
+        assert!(text > 30, "empty text drawn ({text}) at {dpi} DPI");
+
+        let mut n = nook(NookKind::Group, NookTint::None, 2);
+        n.rolled_up = true;
+        let mut v = NookView::new(&n, items(2, &[]), true, W, H);
+        let mut s = surface(&r, &v, dpi); // the full height, as during the roll
+        v.set_size(W, 34.0);
+        r.draw(&mut s, &v, &mut Icons::new(), &no_icons).unwrap();
+        assert_ne!(px(&s, W / 2.0, 20.0)[3], 0, "title shows at {dpi} DPI");
+        assert_eq!(
+            px(&s, W / 2.0, 40.0),
+            [0, 0, 0, 0],
+            "nothing below at {dpi} DPI"
+        );
+    }
+}
+
+#[test]
+fn a_list_taller_than_the_nook_shows_a_scrollbar() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let v = view(NookTint::None, true, 40, &[]);
+    assert!(v.max_scroll() > 0.0);
+    let s = draw(&r, &v, 96);
+    let list = v.list_rect();
+    let x = list.x + list.width - 5.0;
+    let thumb = px(&s, x, list.y + 10.0);
+    let body = premul(tints::body(NookTint::None, true));
+    assert!(distance(thumb, body) > 20.0, "thumb at the top: {thumb:?}");
+    let short = view(NookTint::None, true, 2, &[]);
+    let s = draw(&r, &short, 96);
+    assert_near(
+        px(&s, x, list.y + 10.0),
+        body,
+        2.0,
+        "no thumb without overflow",
+    );
+}
+
+#[test]
+fn tiny_and_empty_surfaces_draw_without_error() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let v = view(NookTint::None, true, 2, &[1]);
+    for (w, h) in [(0, 0), (1, 1), (0, 10), (10, 0), (1, 300)] {
+        let mut s = r.surface(w, h, 144).unwrap();
+        r.draw(&mut s, &v, &mut Icons::new(), &no_icons).unwrap();
+        assert_eq!(s.pixels().len(), (w * h * 4) as usize);
+        assert!(!s.hdc().is_null());
+    }
+    // A zero-size view on a normal surface.
+    let mut zero = view(NookTint::None, true, 2, &[]);
+    zero.set_size(0.0, 0.0);
+    let mut s = r.surface(100, 100, 96).unwrap();
+    r.draw(&mut s, &zero, &mut Icons::new(), &no_icons).unwrap();
+    assert!(s.pixels().iter().all(|b| *b == 0));
+}
+
+fn gdi_objects() -> u32 {
+    use windows_sys::Win32::System::Threading::{
+        GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
+    };
+    unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) }
+}
+
+fn private_bytes() -> usize {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        )
+    };
+    assert_ne!(ok, 0);
+    c.PrivateUsage
+}
+
+#[test]
+fn drawing_a_thousand_times_leaks_nothing() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let mut v = view(NookTint::Blue, true, 12, &[3]);
+    r.measure_banner(&mut v).unwrap();
+    let source = |p: &str, px: u32| (p != path(5)).then(|| solid(px, [0, 128, 0, 255]));
+    let mut icons = Icons::new();
+    let mut s = surface(&r, &v, 144);
+    let mut round = |k: usize, s: &mut Surface, icons: &mut Icons| {
+        v.set_hover(Some(k % 12));
+        v.click(Some(k % 12), k.is_multiple_of(3), false);
+        v.scroll_by(if k.is_multiple_of(2) { 40.0 } else { -40.0 });
+        if k.is_multiple_of(50) {
+            icons.forget(&path(k % 12));
+        }
+        r.draw(s, &v, icons, &source).unwrap();
+    };
+    // Warm up over one whole cycle; the heap settles to a level that wobbles by about a
+    // megabyte, so "flat" is measured from the warm-up's peak.
+    let mut private = 0;
+    for k in 0..1000 {
+        round(k, &mut s, &mut icons);
+        if k % 50 == 49 {
+            private = private.max(private_bytes());
+        }
+    }
+    let gdi = gdi_objects();
+    for k in 0..1000 {
+        round(k, &mut s, &mut icons);
+    }
+    let (gdi_after, private_after) = (gdi_objects(), private_bytes());
+    assert_eq!(gdi_after, gdi, "GDI objects");
+    assert!(
+        private_after <= private + 1024 * 1024,
+        "private bytes grew from {private} to {private_after}"
+    );
+    assert!(icons.len() <= 12);
+}
+
+#[test]
+fn making_surfaces_again_and_again_leaks_nothing() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let v = view(NookTint::None, false, 6, &[]);
+    let source = |_: &str, px: u32| Some(solid(px, [0, 128, 0, 255]));
+    let mut icons = Icons::new();
+    let mut cycle = |k: usize| {
+        let mut s = surface(&r, &v, if k.is_multiple_of(2) { 144 } else { 96 });
+        r.draw(&mut s, &v, &mut icons, &source).unwrap();
+    };
+    let mut private = 0;
+    for k in 0..100 {
+        cycle(k);
+        if k % 10 == 9 {
+            private = private.max(private_bytes());
+        }
+    }
+    let gdi = gdi_objects();
+    for k in 0..300 {
+        cycle(k);
+    }
+    let (gdi_after, private_after) = (gdi_objects(), private_bytes());
+    assert_eq!(gdi_after, gdi, "GDI objects");
+    assert!(
+        private_after <= private + 1024 * 1024,
+        "private bytes grew from {private} to {private_after}"
+    );
+}
+
+// ---- pictures ----------------------------------------------------------------------------------
+
+/// With `NOOKERY_RENDER_PNG_DIR` set, writes a dark and a light nook as PNGs there, to look at.
+#[test]
+fn pictures_of_a_dark_and_a_light_nook() {
+    let Some(dir) = std::env::var_os("NOOKERY_RENDER_PNG_DIR") else {
+        return;
+    };
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let colours: [[u8; 4]; 4] = [
+        [0xF6, 0x82, 0x3B, 255],
+        [0x81, 0xB9, 0x10, 255],
+        [0x0B, 0x9E, 0xF5, 255],
+        [0xF6, 0x5C, 0x8B, 255],
+    ];
+    let source = |p: &str, px: u32| {
+        let i = p.bytes().fold(0usize, |a, b| a + usize::from(b)) % colours.len();
+        (!p.ends_with("7.txt")).then(|| rounded_icon(px, colours[i]))
+    };
+    for (name, dark, tint) in [
+        ("dark", true, NookTint::None),
+        ("light", false, NookTint::None),
+    ] {
+        let n = nook(NookKind::Folder, tint, 8);
+        let mut v = NookView::new(&n, items(8, &[2]), dark, 380.0, 330.0);
+        v.set_size(380.0, 330.0);
+        v.click(Some(1), false, false);
+        v.set_hover(Some(4));
+        r.measure_banner(&mut v).unwrap();
+        let mut s = surface(&r, &v, 144);
+        r.draw(&mut s, &v, &mut Icons::new(), &source).unwrap();
+        let file = std::path::Path::new(&dir).join(format!("nook-{name}.png"));
+        std::fs::write(&file, png(&s)).unwrap();
+    }
+}
+
+fn rounded_icon(px: u32, bgra: [u8; 4]) -> Arc<IconPixels> {
+    let mut pixels = Vec::with_capacity((px * px * 4) as usize);
+    let (c, rad) = (px as f64 / 2.0, px as f64 * 0.42);
+    for y in 0..px {
+        for x in 0..px {
+            let d = ((x as f64 + 0.5 - c).powi(2) + (y as f64 + 0.5 - c).powi(2)).sqrt();
+            let a = (rad - d + 0.5).clamp(0.0, 1.0);
+            pixels.extend(bgra.map(|ch| (f64::from(ch) * a).round() as u8));
+        }
+    }
+    Arc::new(IconPixels {
+        width: px,
+        height: px,
+        pixels,
+    })
+}
+
+/// A straight-alpha RGBA PNG of the surface, uncompressed (stored deflate blocks).
+fn png(s: &Surface) -> Vec<u8> {
+    let (w, h) = (s.width() as usize, s.height() as usize);
+    let mut raw = Vec::with_capacity(h * (w * 4 + 1));
+    for row in s.pixels().chunks(w * 4) {
+        raw.push(0);
+        for p in row.chunks(4) {
+            let a = p[3];
+            let un = |c: u8| {
+                if a == 0 {
+                    0
+                } else {
+                    ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+                }
+            };
+            raw.extend([un(p[2]), un(p[1]), un(p[0]), a]);
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        z.push(u8::from(i + 1 == chunks.len()));
+        let len = c.len() as u16;
+        z.extend(len.to_le_bytes());
+        z.extend((!len).to_le_bytes());
+        z.extend(*c);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    z.extend(((b << 16) | a).to_be_bytes());
+
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend((w as u32).to_be_bytes());
+    ihdr.extend((h as u32).to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]);
+    for (kind, data) in [(&b"IHDR"[..], ihdr), (b"IDAT", z), (b"IEND", Vec::new())] {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend(&data);
+        out.extend(&body);
+        out.extend(crc32(&body).to_be_bytes());
+    }
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
