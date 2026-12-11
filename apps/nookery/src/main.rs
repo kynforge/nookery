@@ -31,15 +31,12 @@ fn main() -> ExitCode {
     let code = match args.first().map(String::as_str) {
         // Run as administrator to hide or show shared desktop shortcuts: just that, with no
         // UI, then exit.
+        // It runs elevated, so it writes nothing of its own, not even a log line: the user can
+        // write to the log folder, and could point it somewhere else. Its exit code is all
+        // it reports, and the unelevated caller logs that.
         Some(nookery_win::elevated::VERB) => match places::admin_folders() {
             Ok(folders) => nookery_win::elevated::handle(&args, &folders),
-            Err(e) => {
-                log::line(&log::with_code(
-                    "Couldn't find the desktop folders.",
-                    e.raw_os_error().map(|c| c as u32),
-                ));
-                1
-            }
+            Err(_) => 1,
         },
         Some("--release-all") => release_all::run(None),
         _ => 0,
