@@ -232,3 +232,171 @@ fn account() -> Option<String> {
 fn run(command: &mut Command) -> Output {
     command.output().expect("start helper process")
 }
+
+// ---- the engine harness (EngineTests.cs lines 11 to 95) ----------------------------------
+
+use nookery_core::journal::HiddenJournal;
+use nookery_core::model::{Category, Layout, Nook, Placement, Rect};
+use nookery_core::paths::PathKey;
+use nookery_win::engine::{DesktopEngine, EngineDeps, EngineEvent};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+pub type AdminCall = (Vec<String>, Vec<String>);
+
+/// A sandbox plus everything an engine needs, faked: a clock moved by `later`, the saved
+/// layout and journal, a journal save that a test can make fail, and an admin helper that
+/// declines (as when the user says no to UAC) and records its calls, unless a test sets
+/// `on_admin`.
+#[allow(clippy::type_complexity)]
+pub struct Harness {
+    pub sb: Sandbox,
+    pub now: Rc<Cell<Instant>>,
+    pub folders: Rc<RefCell<DesktopFolders>>,
+    pub saved_layout: Rc<RefCell<Option<Layout>>>,
+    pub saved_journal: Rc<RefCell<Option<HiddenJournal>>>,
+    /// Runs as the journal is saved; an error stands for a full disk.
+    pub on_save_journal: Rc<RefCell<Option<Box<dyn FnMut(&HiddenJournal) -> std::io::Result<()>>>>>,
+    pub admin_calls: Rc<RefCell<Vec<AdminCall>>>,
+    pub on_admin: Rc<RefCell<Option<Box<dyn FnMut(&[String], &[String]) -> bool>>>>,
+    pub events: Rc<RefCell<Vec<EngineEvent>>>,
+    pub keep_tidy: Rc<Cell<bool>>,
+}
+
+impl Harness {
+    pub fn new() -> Self {
+        let sb = Sandbox::new();
+        let folders = Rc::new(RefCell::new(sb.folders()));
+        Self {
+            sb,
+            now: Rc::new(Cell::new(Instant::now())),
+            folders,
+            saved_layout: Rc::default(),
+            saved_journal: Rc::default(),
+            on_save_journal: Rc::default(),
+            admin_calls: Rc::default(),
+            on_admin: Rc::default(),
+            events: Rc::default(),
+            keep_tidy: Rc::new(Cell::new(true)),
+        }
+    }
+
+    pub fn user(&self) -> String {
+        self.sb.user()
+    }
+
+    pub fn shared(&self) -> String {
+        self.sb.shared()
+    }
+
+    pub fn elsewhere(&self) -> String {
+        self.sb.elsewhere()
+    }
+
+    /// `name` holding "x", in the user folder or in `folder` (a full path in the sandbox).
+    pub fn new_file(&self, name: &str, folder: Option<&str>) -> String {
+        self.sb.new_file(name, folder.unwrap_or("user"))
+    }
+
+    pub fn later(&self, seconds: f64) {
+        self.now
+            .set(self.now.get() + Duration::from_secs_f64(seconds));
+    }
+
+    pub fn deny(&self, path: &str) {
+        self.sb.deny_write_attributes(path);
+    }
+
+    pub fn engine(&self, layout: Option<Layout>, journal: Option<HiddenJournal>) -> DesktopEngine {
+        let folders = self.folders.clone();
+        let saved_layout = self.saved_layout.clone();
+        let saved_journal = self.saved_journal.clone();
+        let on_save = self.on_save_journal.clone();
+        let calls = self.admin_calls.clone();
+        let on_admin = self.on_admin.clone();
+        let now = self.now.clone();
+        let events = self.events.clone();
+        let keep_tidy = self.keep_tidy.clone();
+        DesktopEngine::new(
+            layout.unwrap_or_default(),
+            journal.unwrap_or_else(HiddenJournal::empty),
+            EngineDeps {
+                folders: Box::new(move || folders.borrow().clone()),
+                save_layout: Box::new(move |l| {
+                    *saved_layout.borrow_mut() = Some(l.clone());
+                    Ok(())
+                }),
+                save_journal: Box::new(move |j| {
+                    if let Some(hook) = on_save.borrow_mut().as_mut() {
+                        hook(j)?;
+                    }
+                    *saved_journal.borrow_mut() = Some(j.clone());
+                    Ok(())
+                }),
+                run_admin: Box::new(move |hide, show| {
+                    calls.borrow_mut().push((hide.to_vec(), show.to_vec()));
+                    match on_admin.borrow_mut().as_mut() {
+                        Some(f) => f(hide, show),
+                        None => false,
+                    }
+                }),
+                keep_tidy: Box::new(move || keep_tidy.get()),
+                clock: Box::new(move || now.get()),
+                log: Box::new(|_, _| {}),
+                on_event: Box::new(move |e| events.borrow_mut().push(e)),
+            },
+        )
+    }
+
+    pub fn started(&self, nooks: Vec<Nook>) -> DesktopEngine {
+        let mut engine = self.engine(
+            Some(Layout {
+                nooks,
+                ..Layout::default()
+            }),
+            None,
+        );
+        engine.start();
+        engine
+    }
+}
+
+pub fn nook(id: &str, collects: Option<Category>, items: &[&str]) -> Nook {
+    let rect = |w, h| Rect {
+        x: 0.0,
+        y: 0.0,
+        width: w,
+        height: h,
+    };
+    Nook {
+        id: id.to_owned(),
+        title: id.to_owned(),
+        kind: Default::default(),
+        folder_path: None,
+        items: items.iter().map(|s| s.to_string()).collect(),
+        placement: Placement {
+            display_id: "D".to_owned(),
+            display_bounds: rect(1920.0, 1080.0),
+            rect: rect(300.0, 200.0),
+        },
+        rolled_up: false,
+        tint: Default::default(),
+        icon_size: Default::default(),
+        sort: Default::default(),
+        collects,
+    }
+}
+
+pub fn hidden(path: &str) -> bool {
+    nookery_win::hider::is_hidden(path)
+}
+
+/// The items of nook `id`.
+pub fn items(engine: &DesktopEngine, id: &str) -> Vec<String> {
+    engine.layout().find(id).expect("nook").items.clone()
+}
+
+pub fn journal_has(engine: &DesktopEngine, path: &str) -> bool {
+    engine.journal().entries.contains_key(&PathKey::from(path))
+}
