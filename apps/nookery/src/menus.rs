@@ -1,6 +1,5 @@
 //! The nook's menu, a group nook's item menu and the tray's, as 0.1.4's `BuildNookMenu`,
-//! `BuildItemMenu` and `TrayIcon` built them, for what is wired up so far: rename, folder
-//! views, Tidy and Settings arrive with later tasks. A menu is built as plain data
+//! `BuildItemMenu` and `TrayIcon` built them, less Settings, which arrives with the UI plan. A menu is built as plain data
 //! (tested), then shown with `TrackPopupMenu`. A folder view's items get Explorer's own menu
 //! from the shell helper instead.
 
@@ -60,6 +59,10 @@ pub enum NookCommand {
     KeepTidy(Option<Category>),
     OpenFolder,
     NewNook,
+    /// "New folder view…": Windows' folder picker, then a nook showing that folder.
+    NewFolderView,
+    /// "Tidy my desktop…": its preview first.
+    Tidy,
     /// "Delete nook…": asks first, with a notice inside the nook.
     DeleteNook,
 }
@@ -173,6 +176,8 @@ pub fn nook_menu(nook: &Nook) -> Vec<Entry<NookCommand>> {
 
     menu.push(Entry::Separator);
     menu.push(item("New nook", C::NewNook, false));
+    menu.push(item("New folder view…", C::NewFolderView, false));
+    menu.push(item("Tidy my desktop…", C::Tidy, false));
     menu.push(Entry::Separator);
     menu.push(item("Delete nook…", C::DeleteNook, false));
     menu
@@ -283,13 +288,18 @@ pub fn item_menu(paths: &[String], is_dir: bool) -> Vec<Entry<ItemCommand>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     NewNook,
+    NewFolderView,
+    Tidy,
     ToggleHidden,
     Exit,
 }
 
+/// `TrayIcon`'s menu, less Settings (with the UI plan).
 pub fn tray_menu(nooks_hidden: bool) -> Vec<Entry<TrayCommand>> {
     vec![
         item("New nook", TrayCommand::NewNook, false),
+        item("New folder view…", TrayCommand::NewFolderView, false),
+        item("Tidy my desktop…", TrayCommand::Tidy, false),
         Entry::Separator,
         item(
             if nooks_hidden {
@@ -474,6 +484,8 @@ mod tests {
                 "Keep tidy",
                 "-",
                 "New nook",
+                "New folder view…",
+                "Tidy my desktop…",
                 "-",
                 "Delete nook…"
             ]
@@ -526,6 +538,8 @@ mod tests {
                 "Open folder",
                 "-",
                 "New nook",
+                "New folder view…",
+                "Tidy my desktop…",
                 "-",
                 "Delete nook…"
             ]
@@ -571,9 +585,17 @@ mod tests {
     fn the_tray_menu_names_hide_or_show() {
         assert_eq!(
             labels(&tray_menu(false)),
-            ["New nook", "-", "Hide nooks", "-", "Exit"]
+            [
+                "New nook",
+                "New folder view…",
+                "Tidy my desktop…",
+                "-",
+                "Hide nooks",
+                "-",
+                "Exit"
+            ]
         );
-        assert_eq!(labels(&tray_menu(true))[2], "Show nooks");
+        assert_eq!(labels(&tray_menu(true))[4], "Show nooks");
     }
 
     #[test]

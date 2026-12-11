@@ -105,7 +105,7 @@ pub(crate) fn checked(path: &str) -> Result<Vec<u16>, u32> {
 
 /// Drops one trailing separator, except from a root such as `C:\`, like .NET's
 /// `Path.TrimEndingDirectorySeparator`.
-pub(crate) fn trim_ending_separator(path: &str) -> &str {
+pub fn trim_ending_separator(path: &str) -> &str {
     match path.strip_suffix(['\\', '/']) {
         Some(trimmed) if Path::new(path).parent().is_some() => trimmed,
         _ => path,

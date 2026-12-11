@@ -144,6 +144,9 @@ pub struct Nook {
     pub placement: Placement,
     #[serde(default)]
     pub rolled_up: bool,
+    // TODO(appearance): Matt's wish list (not built yet): a per-nook transparency slider, a
+    // few gradient colour themes, and a choice of whole nook "looks". They would sit beside
+    // `tint` here, and `render.rs` would draw them where it paints the body and title.
     #[serde(default)]
     pub tint: NookTint,
     #[serde(default)]

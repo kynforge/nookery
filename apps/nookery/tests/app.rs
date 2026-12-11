@@ -1651,3 +1651,338 @@ fn keep_tidy_sorts_a_new_desktop_file_only_while_it_is_on() {
     all.extend([untidy, tidy]);
     release_all(&sb, &mut app, &all);
 }
+
+// ---- folder views, Tidy, release, status: the command API ---------------------------------------
+//
+// Through `run_command`, as the tray, the nook menu and (later) the UI process call it. The folder
+// picker answers with `NOOKERY_TEST_PICK` instead of showing. The Tidy stopgap's task dialog is
+// shown for real, then answered by the test with `TDM_CLICK_BUTTON`, so it never stays open.
+
+const TEST_COMMAND: u32 = WM_APP + 43;
+const TEST_STATUS: u32 = WM_APP + 44;
+// `TEST_COMMAND`'s wParam (see `test_messages::COMMANDS` in app.rs).
+const COMMAND_NEW_NOOK: usize = 0;
+const COMMAND_NEW_FOLDER_VIEW: usize = 1;
+const COMMAND_OPEN_TIDY: usize = 2;
+const COMMAND_TIDY: usize = 3;
+const COMMAND_UNDO_TIDY: usize = 4;
+const COMMAND_RELEASE_EVERYTHING: usize = 5;
+const COMMAND_TOGGLE_HIDDEN: usize = 6;
+// The Tidy dialog's buttons (`TidyChoice::id`).
+const BUTTON_TIDY: usize = 100;
+const BUTTON_UNDO: usize = 104;
+const TDM_CLICK_BUTTON: u32 = 1126;
+
+/// A sandbox whose layout has no nooks.
+fn no_nooks(sb: &TempDir) {
+    json_file::save(&data(sb, "layout.json"), &Layout::default()).unwrap();
+}
+
+/// The app's hidden window once it shows `nooks` nook windows.
+fn app_window_with(app: &App, nooks: usize) -> HWND {
+    let mut found = std::ptr::null_mut();
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            found = windows_of(app.pid(), "Nookery.App")
+                .first()
+                .copied()
+                .unwrap_or(std::ptr::null_mut());
+            !found.is_null() && nook_windows(app.pid()) == nooks
+        }),
+        "the app's window"
+    );
+    found
+}
+
+fn run_command(hwnd: HWND, command: usize) {
+    assert_eq!(ask_with(hwnd, TEST_COMMAND, command), 0);
+}
+
+/// `status()`, as `Status::test_line` writes it.
+fn status(sb: &TempDir, hwnd: HWND) -> String {
+    assert_eq!(ask(hwnd, TEST_STATUS), 0);
+    fs::read_to_string(data(sb, "test-status.txt")).unwrap()
+}
+
+/// How many times `on_status_changed` has fired.
+fn status_changes(sb: &TempDir) -> usize {
+    fs::read_to_string(data(sb, "test-status-changes.txt"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// Five loose sandbox files of three kinds: two documents, two pictures and a song.
+fn five_loose(sb: &TempDir) -> Vec<String> {
+    ["a.txt", "b.pdf", "c.png", "d.jpg", "e.mp3"]
+        .iter()
+        .map(|n| file(sb, "user", n))
+        .collect()
+}
+
+#[test]
+fn tidy_makes_a_nook_per_category_and_hides_the_files_and_undo_puts_them_back() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    no_nooks(&sb);
+    let files = five_loose(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window_with(&app, 0);
+
+    run_command(hwnd, COMMAND_TIDY);
+
+    assert!(
+        eventually(Duration::from_secs(5), || layout(&sb).is_some_and(|l| {
+            let mut titles: Vec<String> = l.nooks.iter().map(|n| n.title.clone()).collect();
+            titles.sort();
+            titles == ["Documents", "Media", "Pictures"]
+        })),
+        "three nooks, by category"
+    );
+    let l = layout(&sb).unwrap();
+    let docs = l.nooks.iter().find(|n| n.title == "Documents").unwrap();
+    assert!(same_items(&docs.items, &files[..2]));
+    assert_eq!(docs.collects, Some(Category::Documents));
+    assert!(
+        eventually(Duration::from_secs(5), || files
+            .iter()
+            .all(|f| hider::is_hidden(f))),
+        "the files are hidden"
+    );
+    assert!(eventually(Duration::from_secs(5), || nook_windows(
+        app.pid()
+    ) == 3));
+
+    run_command(hwnd, COMMAND_UNDO_TIDY);
+
+    assert!(
+        eventually(Duration::from_secs(5), || layout(&sb)
+            .is_some_and(|l| l.nooks.is_empty())),
+        "the nooks went"
+    );
+    assert!(
+        eventually(Duration::from_secs(10), || files
+            .iter()
+            .all(|f| !hider::is_hidden(f))),
+        "every file shown again"
+    );
+    assert!(eventually(Duration::from_secs(5), || nook_windows(
+        app.pid()
+    ) == 0));
+    release_all(&sb, &mut app, &files);
+}
+
+/// The Tidy stopgap's task dialogs that process `pid` shows.
+fn dialogs(pid: u32) -> Vec<HWND> {
+    windows_of(pid, "#32770")
+}
+
+fn recorded_dialogs(sb: &TempDir) -> String {
+    fs::read_to_string(data(sb, "test-dialogs.txt")).unwrap_or_default()
+}
+
+#[test]
+fn tidy_my_desktop_asks_in_a_dialog_with_the_app_free_then_tidies_and_undoes() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    no_nooks(&sb);
+    let files = five_loose(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window_with(&app, 0);
+
+    run_command(hwnd, COMMAND_OPEN_TIDY);
+
+    assert!(
+        eventually(Duration::from_secs(5), || dialogs(app.pid()).len() == 1),
+        "the dialog shows"
+    );
+    let asked = recorded_dialogs(&sb);
+    assert!(
+        asked.contains("Tidy my desktop: Nookery will sort your 5 desktop items like this:"),
+        "{asked}"
+    );
+    assert!(asked.contains("Documents: 2"), "{asked}");
+    // The app isn't borrowed while the dialog is open: it answers, and shows a new nook.
+    assert_eq!(state(hwnd) & 2, 0);
+    run_command(hwnd, COMMAND_TOGGLE_HIDDEN);
+    assert_eq!(state(hwnd) & 2, 2);
+    run_command(hwnd, COMMAND_TOGGLE_HIDDEN);
+
+    let dialog = dialogs(app.pid())[0];
+    unsafe { PostMessageW(dialog, TDM_CLICK_BUTTON, BUTTON_TIDY, 0) };
+
+    assert!(
+        eventually(Duration::from_secs(5), || recorded_dialogs(&sb)
+            .contains("All tidy: 5 items are now in 3 nooks.")),
+        "{}",
+        recorded_dialogs(&sb)
+    );
+    assert!(eventually(Duration::from_secs(5), || layout(&sb)
+        .is_some_and(|l| l.nooks.len() == 3)));
+    let mut done = std::ptr::null_mut();
+    assert!(eventually(Duration::from_secs(5), || {
+        done = dialogs(app.pid()).first().copied().unwrap_or(done);
+        !done.is_null() && done != dialog
+    }));
+
+    unsafe { PostMessageW(done, TDM_CLICK_BUTTON, BUTTON_UNDO, 0) };
+
+    assert!(
+        eventually(Duration::from_secs(5), || dialogs(app.pid()).is_empty()),
+        "the dialog closed"
+    );
+    assert!(
+        eventually(Duration::from_secs(5), || layout(&sb)
+            .is_some_and(|l| l.nooks.is_empty())),
+        "undone"
+    );
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn a_new_folder_view_shows_the_picked_folder_by_name_sized_for_at_least_four_items() {
+    use nookery_core::items::ItemMetrics;
+    use nookery_core::model::IconSize;
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    no_nooks(&sb);
+    file(&sb, "folder", "inside.txt");
+    let folder = sb.path().join("folder").to_str().unwrap().to_owned();
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_PICK", &folder)]);
+    let hwnd = app_window_with(&app, 0);
+    // Hidden nooks come back for the new one.
+    run_command(hwnd, COMMAND_TOGGLE_HIDDEN);
+
+    run_command(hwnd, COMMAND_NEW_FOLDER_VIEW);
+
+    assert!(
+        eventually(Duration::from_secs(10), || layout(&sb)
+            .is_some_and(|l| l.nooks.len() == 1)),
+        "a folder view: {}",
+        notifications(&sb)
+    );
+    let nook = layout(&sb).unwrap().nooks.remove(0);
+    assert_eq!(nook.title, "folder");
+    assert_eq!(nook.kind, NookKind::Folder);
+    assert_eq!(nook.sort, SortOrder::Name);
+    assert!(
+        nook.folder_path
+            .as_deref()
+            .is_some_and(|p| same_items(&[p.to_owned()], std::slice::from_ref(&folder)))
+    );
+    let (w, h) = ItemMetrics::for_size(IconSize::Medium).size_for(4);
+    assert!(nook.placement.rect.width >= w && nook.placement.rect.height >= h);
+    assert!(eventually(Duration::from_secs(5), || nook_windows(
+        app.pid()
+    ) == 1));
+    assert_eq!(state(hwnd) & 2, 0, "the nooks show again");
+    release_all(&sb, &mut app, &[]);
+}
+
+#[test]
+fn a_folder_picked_outside_the_sandbox_is_refused_with_a_notification() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    no_nooks(&sb);
+    let outside = tempfile::Builder::new()
+        .prefix("nookery-outside-")
+        .tempdir()
+        .unwrap();
+    let picked = outside.path().to_str().unwrap().to_owned();
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_PICK", &picked)]);
+    let hwnd = app_window_with(&app, 0);
+
+    run_command(hwnd, COMMAND_NEW_FOLDER_VIEW);
+
+    assert!(
+        eventually(Duration::from_secs(10), || notifications(&sb)
+            .contains("Nookery can't show that folder")),
+        "{}",
+        notifications(&sb)
+    );
+    assert!(layout(&sb).is_some_and(|l| l.nooks.is_empty()));
+    let log = log_text(&sb);
+    assert!(log.contains("refused"), "{log}");
+    assert!(
+        !log.contains("nookery-outside-"),
+        "no path in the log: {log}"
+    );
+    release_all(&sb, &mut app, &[]);
+}
+
+#[test]
+fn release_everything_shows_everything_and_empties_the_layout_and_the_app_runs_on() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let mut app = start_recording(&sb, &[]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+
+    run_command(hwnd, COMMAND_RELEASE_EVERYTHING);
+
+    assert!(files.iter().all(|f| !hider::is_hidden(f)), "shown at once");
+    assert!(eventually(Duration::from_secs(5), || layout(&sb)
+        .is_some_and(|l| l.nooks.is_empty())));
+    assert!(journal(&sb).is_some_and(|j| j.entries.is_empty()));
+    assert!(eventually(Duration::from_secs(5), || nook_windows(
+        app.pid()
+    ) == 0));
+    assert!(app.exited_within(Duration::from_millis(300)).is_none());
+    assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
+    release_all(&sb, &mut app, &files);
+}
+
+#[test]
+fn status_counts_match_the_layout_and_desktop_and_each_change_reports_one() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let loose = [
+        file(&sb, "user", "loose 1.txt"),
+        file(&sb, "user", "loose 2.png"),
+    ];
+    file(&sb, "shared", "shared.txt");
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_STATUS", "record")]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+
+    let now = status(&sb, hwnd);
+    assert!(
+        now.starts_with(
+            "nooks=2 claimed=3 loose=3 shared_loose=1 stuck=0 hidden=false quick_hide=false keep_tidy=true"
+        ),
+        "{now}"
+    );
+    assert!(now.contains("\ngroup|Group|3"), "{now}");
+    assert!(now.contains("\nfolder|Folder|1"), "{now}");
+
+    let before = status_changes(&sb);
+    run_command(hwnd, COMMAND_TOGGLE_HIDDEN);
+    assert!(status_changes(&sb) > before, "hiding the nooks");
+    assert!(status(&sb, hwnd).contains("hidden=true"));
+    run_command(hwnd, COMMAND_TOGGLE_HIDDEN);
+
+    let before = status_changes(&sb);
+    set(hwnd, SETTING_KEEP_TIDY, false);
+    assert!(status_changes(&sb) > before, "a setting");
+    assert!(status(&sb, hwnd).contains("keep_tidy=false"));
+
+    let before = status_changes(&sb);
+    run_command(hwnd, COMMAND_NEW_NOOK);
+    assert!(status_changes(&sb) > before, "a new nook");
+    assert!(
+        status(&sb, hwnd).starts_with("nooks=3 claimed=3 loose=3 shared_loose=1"),
+        "{}",
+        status(&sb, hwnd)
+    );
+    // Its title's editor is open: closed, as Esc does.
+    assert!(editor_open(hwnd, true));
+    let mut all = files.clone();
+    all.extend(loose);
+    release_all(&sb, &mut app, &all);
+}

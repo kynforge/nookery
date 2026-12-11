@@ -462,6 +462,8 @@ impl Renderer {
 
             // The glass inside the 1 DIP edge, and its rounded inner shape for clipping strips.
             let inner = rounded(inset(whole, 1.0), FRAME_RADIUS - 1.0);
+            // TODO(appearance): a nook's transparency, gradient theme or "look" (see `Nook`
+            // in the model) would change these two fills.
             paint(tints::body(nook.tint, view.dark()), 1.0);
             t.FillRoundedRectangle(&inner, brush);
 
