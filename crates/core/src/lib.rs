@@ -1,9 +1,11 @@
 pub mod claims;
+pub mod items;
 pub mod journal;
 pub mod json_file;
 pub mod layout_ops;
 pub mod model;
 pub mod paths;
+pub mod tidy;
 
 pub const APP_NAME: &str = "Nookery";
 

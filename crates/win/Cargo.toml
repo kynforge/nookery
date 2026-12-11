@@ -9,3 +9,4 @@ name = "nookery_win"
 
 [dependencies]
 nookery-core = { path = "../core" }
+windows-sys = { version = "0.101", features = ["Win32_Globalization"] }
