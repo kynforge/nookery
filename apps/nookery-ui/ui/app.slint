@@ -1,62 +1,10 @@
 // Nookery's windows. Each is its own component, so the process keeps at most one of each
 // kind (see windows.rs). This task gives them their frames; later tasks fill them.
 import { Palette, Button, Slider, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
-import { Theme, Card, SectionTitle, SecondaryText, CaptionText, ToggleRow } from "theme.slint";
+import { Theme, Shell, NookeryWindow, Card, SectionTitle, SecondaryText, CaptionText, ToggleRow } from "theme.slint";
+import { SettingsWindow, SettingsModel, NookRow, LookCard } from "settings.slint";
 
-export { Theme }
-
-// What Rust reads and sets on every window. Each window has its own instance of a global.
-export global Shell {
-    // A sandbox run: the title says so.
-    in property <bool> sandbox;
-    // The Fluent style picked its dark colours (for the title bar).
-    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-    // The colour scheme changed (the system's light or dark setting): the title bar follows.
-    callback dark-changed(bool);
-    // The size the window opens at, so it can be placed before it is shown.
-    in-out property <length> natural-width;
-    in-out property <length> natural-height;
-}
-
-// What every window has: the title (with "Sandbox" in a sandbox), the font, the background.
-component NookeryWindow inherits Window {
-    in property <string> window-title;
-    in property <length> natural-width: 640px;
-    in property <length> natural-height: 560px;
-    preferred-width: root.natural-width;
-    preferred-height: root.natural-height;
-    property <bool> dark: Shell.dark;
-    changed dark => {
-        Shell.dark-changed(self.dark);
-    }
-    init => {
-        Shell.natural-width = root.natural-width;
-        Shell.natural-height = root.natural-height;
-    }
-    title: Shell.sandbox ? root.window-title + " (Sandbox)" : root.window-title;
-    default-font-family: Theme.font-family;
-    default-font-size: Theme.body-size;
-    background: Palette.background;
-}
-
-export component SettingsWindow inherits NookeryWindow {
-    window-title: "Nookery settings";
-    natural-width: 720px;
-    natural-height: 640px;
-    min-width: 480px;
-    min-height: 360px;
-    VerticalLayout {
-        padding: 24px;
-        spacing: 12px;
-        alignment: start;
-        Text {
-            text: "Settings";
-            font-size: 28px;
-            font-weight: 600;
-            color: Palette.foreground;
-        }
-    }
-}
+export { Theme, Shell, SettingsWindow, SettingsModel, NookRow, LookCard }
 
 export component WelcomeWindow inherits NookeryWindow {
     window-title: "Welcome to Nookery";

@@ -76,9 +76,19 @@ fn run() -> i32 {
         return exit::NO_RENDERER;
     }
 
-    let windows = Windows::new(args.sandbox, || {
-        let _ = slint::quit_event_loop();
-    });
+    let windows = Windows::new(
+        args.sandbox,
+        || {
+            let _ = slint::quit_event_loop();
+        },
+        |command| {
+            SESSION.with(|s| {
+                if let Some(s) = s.get() {
+                    s.command(command);
+                }
+            });
+        },
+    );
     let session = Rc::new(Session::new(windows, Some(link), args.window, args.nook));
     SESSION.with(|s| {
         let _ = s.set(session.clone());

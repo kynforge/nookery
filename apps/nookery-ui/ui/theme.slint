@@ -71,3 +71,48 @@ export component ToggleRow inherits HorizontalLayout {
         }
     }
 }
+
+// What Rust reads and sets on every window. Each window has its own instance of a global.
+export global Shell {
+    // A sandbox run: the title says so.
+    in property <bool> sandbox;
+    // The Fluent style picked its dark colours (for the title bar).
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    // The colour scheme changed (the system's light or dark setting): the title bar follows.
+    callback dark-changed(bool);
+    // A development build's sandbox preview of the other theme (NOOKERY_THEME): 0 follows
+    // the system, 1 is light, 2 dark.
+    in property <int> scheme-override;
+    // The size the window opens at, so it can be placed before it is shown.
+    in-out property <length> natural-width;
+    in-out property <length> natural-height;
+}
+
+// What every window has: the title (with "Sandbox" in a sandbox), the font, the background.
+export component NookeryWindow inherits Window {
+    in property <string> window-title;
+    in property <length> natural-width: 640px;
+    in property <length> natural-height: 560px;
+    preferred-width: root.natural-width;
+    preferred-height: root.natural-height;
+    property <bool> dark: Shell.dark;
+    changed dark => {
+        Shell.dark-changed(self.dark);
+    }
+    property <int> scheme-override: Shell.scheme-override;
+    changed scheme-override => {
+        if self.scheme-override == 1 {
+            Palette.color-scheme = ColorScheme.light;
+        } else if self.scheme-override == 2 {
+            Palette.color-scheme = ColorScheme.dark;
+        }
+    }
+    init => {
+        Shell.natural-width = root.natural-width;
+        Shell.natural-height = root.natural-height;
+    }
+    title: Shell.sandbox ? root.window-title + " (Sandbox)" : root.window-title;
+    default-font-family: Theme.font-family;
+    default-font-size: Theme.body-size;
+    background: Palette.background;
+}

@@ -317,6 +317,8 @@ pub enum TrayCommand {
     ToggleHidden,
     /// Settings, in the UI process. Also what a left-click on the icon does.
     Settings,
+    /// Settings' About page (Slint's licence asks for an About screen reached from here).
+    About,
     Exit,
 }
 
@@ -342,6 +344,7 @@ pub fn tray_menu(nooks_hidden: bool) -> Vec<Entry<TrayCommand>> {
             checked: false,
             bold: true,
         },
+        item("About Nookery", TrayCommand::About, false),
         Entry::Separator,
         item("Exit", TrayCommand::Exit, false),
     ]
@@ -713,6 +716,7 @@ mod tests {
                 "-",
                 "Hide nooks",
                 "Settings",
+                "About Nookery",
                 "-",
                 "Exit"
             ]

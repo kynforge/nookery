@@ -11,7 +11,9 @@
 //!   that launch then opens Settings.
 
 pub mod link;
+pub mod present;
 pub mod windows;
+pub mod words;
 
 /// The compiled `.slint` files.
 #[allow(clippy::all, clippy::pedantic)]

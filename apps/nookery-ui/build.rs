@@ -3,9 +3,14 @@
 // with the MSVC linker, as nookery.exe does.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Debug builds keep Slint's element debug info, which the headless tests use to find
+    // controls by their accessible names; release builds leave it out.
+    let debug = std::env::var("PROFILE").as_deref() == Ok("debug");
     slint_build::compile_with_config(
         "ui/app.slint",
-        slint_build::CompilerConfiguration::new().with_style("fluent".into()),
+        slint_build::CompilerConfiguration::new()
+            .with_style("fluent".into())
+            .with_debug_info(debug),
     )
     .expect("the .slint files compile");
 

@@ -17,6 +17,7 @@ path = "src/lib.rs"
 measure = []
 
 [dependencies]
+nookery-core = { path = "../../crates/core" }
 nookery-ipc = { path = "../../crates/ipc" }
 # Software rendering only: femtovg and Skia aren't compiled in, so no GPU device can be made,
 # whatever SLINT_BACKEND says. The three Slint crates are pinned to one version.

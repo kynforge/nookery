@@ -31,7 +31,8 @@ pub struct Session {
     link: RefCell<Option<Link>>,
     /// The window from the command line, opened once `Hello` matches.
     first: Cell<Option<Kind>>,
-    /// The nook Settings was asked to open at (its page comes in a later task).
+    /// The page Settings was asked to open at: a nook's id, or `about` (the tray's "About
+    /// Nookery"; nook ids are hex, so it can't name a nook).
     nook: RefCell<Option<String>>,
     hello: Cell<bool>,
     status: RefCell<Option<Status>>,
@@ -63,6 +64,11 @@ impl Session {
                 Ok(()) => {
                     self.hello.set(true);
                     if let Some(kind) = self.first.take() {
+                        if kind == Kind::Settings
+                            && let Some(page) = self.nook.borrow().as_deref()
+                        {
+                            self.windows.set_settings_page(page);
+                        }
                         self.open(kind);
                     }
                 }
@@ -74,9 +80,15 @@ impl Session {
             ToUi::Close => self.windows.close_all(),
             // Nothing else counts before a matching `Hello`.
             _ if !self.hello.get() => {}
-            ToUi::Status(status) => *self.status.borrow_mut() = Some(status),
+            ToUi::Status(status) => {
+                self.windows.show_status(status.clone());
+                *self.status.borrow_mut() = Some(status);
+            }
             ToUi::Open { window } => {
                 if let Some((kind, nook)) = Kind::of(&window) {
+                    if let Some(page) = &nook {
+                        self.windows.set_settings_page(page);
+                    }
                     if nook.is_some() {
                         *self.nook.borrow_mut() = nook;
                     }

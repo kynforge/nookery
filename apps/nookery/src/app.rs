@@ -2006,6 +2006,13 @@ impl App {
                 self.open_window(WindowRequest::Settings { nook: None });
                 return;
             }
+            TrayCommand::About => {
+                // The UI's About page: nook ids are hex, so "about" never names a nook.
+                self.open_window(WindowRequest::Settings {
+                    nook: Some("about".into()),
+                });
+                return;
+            }
             TrayCommand::Exit => Command::Exit,
         });
     }

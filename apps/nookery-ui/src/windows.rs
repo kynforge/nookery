@@ -5,9 +5,13 @@
 //! style's light or dark colours (`DWMWA_USE_IMMERSIVE_DARK_MODE`). No Mica: the software
 //! renderer presents opaque pixels, so windows get the style's solid background.
 
-use crate::ui::{SettingsWindow, Shell, Theme, TidyWindow, WelcomeWindow};
+use crate::present::{self, GENERAL};
+use crate::ui::{self, SettingsModel, SettingsWindow, Shell, Theme, TidyWindow, WelcomeWindow};
 use nookery_ipc::WindowRequest;
-use slint::{CloseRequestResponse, ComponentHandle, PhysicalPosition, PlatformError};
+use nookery_ipc::{Command, NookChange, SettingChange, Status};
+use slint::{
+    CloseRequestResponse, ComponentHandle, ModelRc, PhysicalPosition, PlatformError, VecModel,
+};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -113,20 +117,202 @@ pub struct Windows {
     open: Cell<[bool; 3]>,
     made: Cell<[u32; 3]>,
     on_empty: Box<dyn Fn()>,
+    /// Sends a command to the main process.
+    send: Box<dyn Fn(Command)>,
+    /// The latest `Status`, for windows made later.
+    status: RefCell<Option<Status>>,
+    /// Settings' list of nooks, replaced in place on each `Status`.
+    nook_rows: Rc<VecModel<ui::NookRow>>,
+    /// A page asked for that Settings can't show yet (it isn't made, or the nook isn't in a
+    /// `Status` yet): shown as soon as it can be.
+    pending_page: RefCell<Option<String>>,
     me: Weak<Windows>,
 }
 
 impl Windows {
-    /// `on_empty` runs when the last open window closes, and on [`Windows::close_all`].
-    pub fn new(sandbox: bool, on_empty: impl Fn() + 'static) -> Rc<Windows> {
+    /// `on_empty` runs when the last open window closes, and on [`Windows::close_all`];
+    /// `send` sends a command to the main process.
+    pub fn new(
+        sandbox: bool,
+        on_empty: impl Fn() + 'static,
+        send: impl Fn(Command) + 'static,
+    ) -> Rc<Windows> {
         Rc::new_cyclic(|me| Windows {
             sandbox,
             slots: RefCell::new([None, None, None]),
             open: Cell::new([false; 3]),
             made: Cell::new([0; 3]),
             on_empty: Box::new(on_empty),
+            send: Box::new(send),
+            status: RefCell::new(None),
+            nook_rows: Rc::new(VecModel::default()),
+            pending_page: RefCell::new(None),
             me: me.clone(),
         })
+    }
+
+    /// Shows a new `Status` in every window made (and keeps it for those made later).
+    pub fn show_status(&self, status: Status) {
+        *self.status.borrow_mut() = Some(status);
+        if let Some(Slot::Settings(w)) = &self.slots.borrow()[Kind::Settings.index()] {
+            self.fill_settings(w);
+        }
+    }
+
+    /// The page Settings shows: [`GENERAL`], [`present::ABOUT`] or a nook's id. A nook not
+    /// yet known is shown once a `Status` has it; until then the page stays as it is.
+    pub fn set_settings_page(&self, page: &str) {
+        *self.pending_page.borrow_mut() = Some(page.into());
+        if let Some(Slot::Settings(w)) = &self.slots.borrow()[Kind::Settings.index()] {
+            self.show_pending_page(w, &self.rows());
+        }
+    }
+
+    fn show_pending_page(&self, w: &SettingsWindow, rows: &[present::Row]) {
+        let mut pending = self.pending_page.borrow_mut();
+        if let Some(page) = pending.as_deref()
+            && present::page_exists(page, rows)
+        {
+            w.global::<SettingsModel>().set_page(page.into());
+            *pending = None;
+        }
+    }
+
+    /// The Settings window, once made (for tests).
+    pub fn settings(&self) -> Option<SettingsWindow> {
+        match &self.slots.borrow()[Kind::Settings.index()] {
+            Some(Slot::Settings(w)) => Some(w.clone_strong()),
+            _ => None,
+        }
+    }
+
+    fn rows(&self) -> Vec<present::Row> {
+        self.status
+            .borrow()
+            .as_ref()
+            .map(present::nook_rows)
+            .unwrap_or_default()
+    }
+
+    fn send(&self, command: Command) {
+        (self.send)(command);
+    }
+
+    /// Puts the latest `Status` into Settings: rows in place, the switches and notes; a page,
+    /// rename or confirmation about a nook that is gone ends.
+    fn fill_settings(&self, w: &SettingsWindow) {
+        let status = self.status.borrow();
+        let Some(status) = status.as_ref() else {
+            return;
+        };
+        let rows = present::nook_rows(status);
+        present::sync_rows(&self.nook_rows, &rows);
+        let g = present::general(status);
+        let m = w.global::<SettingsModel>();
+        m.set_summary(g.summary.into());
+        m.set_keep_tidy(g.keep_tidy);
+        m.set_quick_hide(g.quick_hide);
+        m.set_start_shown(g.start_with_windows.is_some());
+        m.set_start_with_windows(g.start_with_windows.unwrap_or(false));
+        m.set_hidden_note(g.hidden_note);
+        m.set_stuck_note(g.stuck_note.into());
+        m.set_default_look(present::look_index(g.default_look));
+        m.set_about(g.about.into());
+        let gone = |id: &str| !id.is_empty() && !rows.iter().any(|r| r.id == id);
+        if !present::page_exists(&m.get_page(), &rows) {
+            m.set_page(GENERAL.into());
+        }
+        self.show_pending_page(w, &rows);
+        if gone(&m.get_renaming()) {
+            m.set_renaming("".into());
+        }
+        if m.get_confirm() == "delete" && gone(&m.get_confirm_id()) {
+            m.set_confirm("".into());
+        }
+    }
+
+    /// Sets up a new Settings window: its models, its callbacks, the latest `Status`.
+    fn setup_settings(&self, w: &SettingsWindow) {
+        let m = w.global::<SettingsModel>();
+        m.set_nooks(ModelRc::from(self.nook_rows.clone()));
+        let cards = |dark| {
+            let cards: Vec<ui::LookCard> = present::look_cards(dark)
+                .iter()
+                .map(ui::LookCard::from)
+                .collect();
+            ModelRc::new(VecModel::from(cards))
+        };
+        m.set_looks_dark(cards(true));
+        m.set_looks_light(cards(false));
+
+        let me = self.me.clone();
+        let send = move |command: Command| {
+            if let Some(windows) = me.upgrade() {
+                windows.send(command);
+            }
+        };
+        let s = send.clone();
+        m.on_new_nook(move || s(Command::NewNook));
+        let s = send.clone();
+        m.on_new_folder_view(move || s(Command::NewFolderView));
+        let s = send.clone();
+        m.on_tidy(move || s(Command::OpenTidy));
+        let s = send.clone();
+        m.on_set_keep_tidy(move |on| s(Command::SetSetting(SettingChange::KeepTidy(on))));
+        let s = send.clone();
+        m.on_set_quick_hide(move |on| s(Command::SetSetting(SettingChange::QuickHide(on))));
+        let s = send.clone();
+        m.on_set_start_with_windows(move |on| s(Command::SetStartWithWindows(on)));
+        let s = send.clone();
+        m.on_set_default_look(move |i| {
+            if let Some(look) = present::look_from_index(i) {
+                s(Command::SetSetting(SettingChange::DefaultLook(look)));
+            }
+        });
+        let s = send.clone();
+        let me = self.me.clone();
+        m.on_apply_look_to_all(move || {
+            let look = me.upgrade().and_then(|w| {
+                w.status
+                    .borrow()
+                    .as_ref()
+                    .map(|st| st.settings.default_look)
+            });
+            if let Some(look) = look {
+                s(Command::ApplyLookToAll(look));
+            }
+        });
+        let s = send.clone();
+        m.on_release_everything(move || s(Command::ReleaseEverything));
+        let s = send.clone();
+        m.on_delete_nook(move |id| s(Command::DeleteNookNow { id: id.into() }));
+        let s = send.clone();
+        let me = self.me.clone();
+        m.on_rename_nook(move |id, title| {
+            let title = title.trim();
+            let current = me.upgrade().and_then(|w| {
+                w.status.borrow().as_ref().and_then(|st| {
+                    st.nooks
+                        .iter()
+                        .find(|n| n.id == id.as_str())
+                        .map(|n| n.title.clone())
+                })
+            });
+            // Nothing typed, or nothing changed: nothing to ask for.
+            if title.is_empty() || current.as_deref() == Some(title) {
+                return;
+            }
+            s(Command::SetNook {
+                id: id.into(),
+                change: NookChange::Title(title.into()),
+            });
+        });
+        let s = send.clone();
+        m.on_open_data_folder(move || s(Command::OpenDataFolder));
+        m.on_open_log_folder(move || send(Command::OpenLogFolder));
+
+        self.fill_settings(w);
+        self.show_pending_page(w, &self.rows());
     }
 
     /// Opens a window of `kind`, or brings the open one forward.
@@ -152,24 +338,55 @@ impl Windows {
         let mut open = self.open.get();
         open[i] = true;
         self.open.set(open);
-        use_dark_title_bar(slot.window(), slot.dark());
         bring_forward(slot.window());
+        drop(slots);
+        self.match_title_bar(kind, 0);
         Ok(())
+    }
+
+    /// Darkens the window's title bar when its Fluent colours are dark, or lightens it. Until
+    /// winit has made the window there is no HWND: it tries again shortly, a few times.
+    fn match_title_bar(&self, kind: Kind, tries: u32) {
+        const RETRIES: u32 = 20;
+        let done = self.slots.borrow()[kind.index()]
+            .as_ref()
+            .is_none_or(|slot| match hwnd(slot.window()) {
+                Some(hwnd) => {
+                    use_dark_title_bar(hwnd, slot.dark());
+                    true
+                }
+                None => false,
+            });
+        if !done && tries < RETRIES {
+            let me = self.me.clone();
+            slint::Timer::single_shot(std::time::Duration::from_millis(25), move || {
+                if let Some(windows) = me.upgrade() {
+                    windows.match_title_bar(kind, tries + 1);
+                }
+            });
+        }
     }
 
     fn make(&self, kind: Kind) -> Result<Slot, PlatformError> {
         let slot = match kind {
-            Kind::Settings => Slot::Settings(SettingsWindow::new()?),
+            Kind::Settings => {
+                let w = SettingsWindow::new()?;
+                self.setup_settings(&w);
+                Slot::Settings(w)
+            }
             Kind::Welcome => Slot::Welcome(WelcomeWindow::new()?),
             Kind::Tidy => Slot::Tidy(TidyWindow::new()?),
         };
-        slot.shell(|s| s.set_sandbox(self.sandbox));
+        slot.shell(|s| {
+            s.set_sandbox(self.sandbox);
+            s.set_scheme_override(scheme_override(self.sandbox));
+        });
         slot.set_font_family(font_family());
         let me = self.me.clone();
         slot.shell(|s| {
-            s.on_dark_changed(move |dark| {
+            s.on_dark_changed(move |_| {
                 if let Some(windows) = me.upgrade() {
-                    windows.with_window(kind, |w| use_dark_title_bar(w, dark));
+                    windows.match_title_bar(kind, 0);
                 }
             })
         });
@@ -228,6 +445,19 @@ impl Windows {
         self.slots.borrow()[kind.index()]
             .as_ref()
             .map(|s| f(s.window()))
+    }
+}
+
+/// A development build's sandbox run can preview the other theme with `NOOKERY_THEME=Light`
+/// or `Dark`, as the main process's nooks can: 1 light, 2 dark, 0 the system's.
+fn scheme_override(sandbox: bool) -> i32 {
+    if !(cfg!(any(debug_assertions, feature = "measure")) && sandbox) {
+        return 0;
+    }
+    match std::env::var("NOOKERY_THEME").as_deref() {
+        Ok("Light") => 1,
+        Ok("Dark") => 2,
+        _ => 0,
     }
 }
 
@@ -328,32 +558,19 @@ fn place_under_pointer(window: &slint::Window, (width, height): (f32, f32)) {
 }
 
 /// Darkens the title bar when the Fluent style is dark (winit does it too, through an
-/// undocumented call; this is the documented one). Retried once the event loop has made the
-/// window, if it hasn't yet.
-fn use_dark_title_bar(window: &slint::Window, dark: bool) {
+/// undocumented call; this is the documented one), or lightens it.
+fn use_dark_title_bar(hwnd: windows_sys::Win32::Foundation::HWND, dark: bool) {
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    let set = move |hwnd| {
-        let on: i32 = dark.into();
-        // SAFETY: a live HWND and a 4-byte BOOL.
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-                (&on as *const i32).cast(),
-                size_of::<i32>() as u32,
-            )
-        };
+    let on: i32 = dark.into();
+    // SAFETY: a live HWND and a 4-byte BOOL.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&on as *const i32).cast(),
+            size_of::<i32>() as u32,
+        )
     };
-    if let Some(hwnd) = hwnd(window) {
-        set(hwnd);
-        return;
-    }
-    let handle = window.window_handle();
-    slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-        if let Some(hwnd) = hwnd_of(&handle) {
-            set(hwnd);
-        }
-    });
 }
 
 /// Restores a minimised window and asks for the foreground (which the main process allowed

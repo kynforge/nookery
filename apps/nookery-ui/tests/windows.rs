@@ -7,14 +7,19 @@
 //! copied into a folder as `nookery.exe` the binary is the stub main process that a lone
 //! `nookery-ui.exe` starts (it writes `started` beside itself and exits).
 
+use i_slint_backend_testing::{ElementHandle, ElementRoot};
+use nookery_core::model::{Look, Settings};
 use nookery_ipc::{
     Command, PROTOCOL, Status, ToMain, ToUi, WindowRequest, read_frame, write_frame,
 };
+use nookery_ipc::{NookChange, NookSummary, SettingChange};
 use nookery_ui::link::{Session, gives_focus};
+use nookery_ui::ui::{SettingsModel, SettingsWindow};
 use nookery_ui::windows::{Kind, Windows};
 use nookery_ui::{Args, exit};
-use slint::platform::WindowEvent;
-use std::cell::Cell;
+use slint::platform::{Key, WindowEvent};
+use slint::{ComponentHandle, Model};
+use std::cell::{Cell, RefCell};
 use std::io::BufReader;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -77,6 +82,36 @@ fn main() {
             "focus_goes_with_commands_that_show_things",
             focus_goes_with_commands_that_show_things,
         ),
+        (
+            "settings_delete_asks_then_sends_delete_nook_now",
+            settings_delete_asks_then_sends_delete_nook_now,
+        ),
+        (
+            "settings_switches_send_one_setting",
+            settings_switches_send_one_setting,
+        ),
+        (
+            "settings_put_it_all_back_sends_release_everything",
+            settings_put_it_all_back_sends_release_everything,
+        ),
+        (
+            "settings_rename_enter_sends_the_title_and_esc_nothing",
+            settings_rename_enter_sends_the_title_and_esc_nothing,
+        ),
+        (
+            "settings_a_new_status_keeps_scroll_and_rename",
+            settings_a_new_status_keeps_scroll_and_rename,
+        ),
+        ("settings_pages", settings_pages),
+        ("settings_looks_for_new_nooks", settings_looks_for_new_nooks),
+        (
+            "settings_start_with_windows_shows_only_when_known",
+            settings_start_with_windows_shows_only_when_known,
+        ),
+        (
+            "settings_list_buttons_send_their_commands",
+            settings_list_buttons_send_their_commands,
+        ),
         ("exe_another_protocol_exits_3", exe_another_protocol_exits_3),
         (
             "exe_the_connections_end_ends_it",
@@ -119,7 +154,7 @@ fn new_windows() -> (Rc<Windows>, Rc<Cell<u32>>) {
     let emptied = Rc::new(Cell::new(0));
     let count = emptied.clone();
     (
-        Windows::new(false, move || count.set(count.get() + 1)),
+        Windows::new(false, move || count.set(count.get() + 1), |_| {}),
         emptied,
     )
 }
@@ -528,4 +563,300 @@ fn exe_alone_starts_nookery_and_exits() {
     }
     // Give the stub a moment to exit before the folder goes.
     std::thread::sleep(Duration::from_millis(200));
+}
+
+// ---- Settings ---------------------------------------------------------------------------------
+
+type Sent = Rc<RefCell<Vec<Command>>>;
+
+fn recording_windows() -> (Rc<Windows>, Sent) {
+    let sent: Sent = Rc::default();
+    let log = sent.clone();
+    (
+        Windows::new(false, || {}, move |c| log.borrow_mut().push(c)),
+        sent,
+    )
+}
+
+fn summary(id: &str, title: &str, items: usize) -> NookSummary {
+    NookSummary {
+        id: id.into(),
+        title: title.into(),
+        items,
+        ..NookSummary::default()
+    }
+}
+
+fn two_nooks() -> Status {
+    Status {
+        nooks: vec![summary("aa01", "Work", 3), summary("bb02", "Games", 0)],
+        claimed: 3,
+        loose: 4,
+        settings: Settings {
+            keep_tidy: true,
+            quick_hide: false,
+            default_look: Look::Glass,
+            ..Settings::default()
+        },
+        version: "0.2.0".into(),
+        ..Status::default()
+    }
+}
+
+/// Settings open on `status`, with what it sends recorded.
+fn settings_with(status: Status) -> (Rc<Windows>, SettingsWindow, Sent) {
+    let (windows, sent) = recording_windows();
+    windows.show_status(status);
+    windows.open(Kind::Settings).unwrap();
+    let w = windows.settings().expect("Settings was made");
+    // Tall enough that every control of General is inside the window: the search skips what
+    // is scrolled out of sight.
+    w.window().set_size(slint::LogicalSize::new(900.0, 3000.0));
+    (windows, w, sent)
+}
+
+/// The control labelled `label` (not a text that merely reads the same).
+fn find(w: &SettingsWindow, label: &str) -> ElementHandle {
+    ElementHandle::find_by_accessible_label(w, label)
+        .find(|e| e.accessible_role() != Some(i_slint_backend_testing::AccessibleRole::Text))
+        .unwrap_or_else(|| {
+            let all: Vec<String> = w
+                .root_element()
+                .query_descendants()
+                .find_all()
+                .iter()
+                .filter_map(|e| e.accessible_label().map(|l| l.to_string()))
+                .filter(|l| !l.is_empty())
+                .collect();
+            panic!("no control labelled {label:?} among {all:?}")
+        })
+}
+
+fn exists(w: &SettingsWindow, label: &str) -> bool {
+    ElementHandle::find_by_accessible_label(w, label)
+        .next()
+        .is_some()
+}
+
+fn click(w: &SettingsWindow, label: &str) {
+    find(w, label).invoke_accessible_default_action();
+}
+
+fn press(w: &SettingsWindow, key: Key) {
+    let text: slint::SharedString = key.into();
+    w.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    w.window().dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn settings_delete_asks_then_sends_delete_nook_now() {
+    let (windows, w, sent) = settings_with(two_nooks());
+    click(&w, "Delete Work");
+    assert!(sent.borrow().is_empty(), "it asks first");
+    assert!(exists(&w, "Delete \u{201C}Work\u{201D}?"));
+    click(&w, "Delete nook");
+    assert_eq!(
+        *sent.borrow(),
+        [Command::DeleteNookNow { id: "aa01".into() }]
+    );
+    click(&w, "Delete Games");
+    click(&w, "Cancel");
+    assert_eq!(sent.borrow().len(), 1, "Cancel sends nothing");
+    assert_eq!(w.global::<SettingsModel>().get_confirm(), "");
+    windows.close_all();
+}
+
+fn settings_switches_send_one_setting() {
+    let (windows, w, sent) = settings_with(two_nooks());
+    click(&w, "Keep my desktop tidy");
+    click(&w, "Double-click the desktop to hide everything");
+    assert_eq!(
+        *sent.borrow(),
+        [
+            Command::SetSetting(SettingChange::KeepTidy(false)),
+            Command::SetSetting(SettingChange::QuickHide(true)),
+        ]
+    );
+    windows.close_all();
+}
+
+fn settings_put_it_all_back_sends_release_everything() {
+    let (windows, w, sent) = settings_with(two_nooks());
+    click(&w, "Put everything back on the desktop…");
+    assert!(exists(&w, "Put everything back?"));
+    click(&w, "Cancel");
+    assert!(sent.borrow().is_empty());
+    click(&w, "Put everything back on the desktop…");
+    click(&w, "Put it all back");
+    assert_eq!(*sent.borrow(), [Command::ReleaseEverything]);
+    windows.close_all();
+}
+
+fn settings_rename_enter_sends_the_title_and_esc_nothing() {
+    let (windows, w, sent) = settings_with(two_nooks());
+    let model = w.global::<SettingsModel>();
+
+    click(&w, "Rename Work");
+    assert_eq!(model.get_renaming(), "aa01");
+    let edit = find(&w, "New title for Work");
+    assert_eq!(edit.accessible_value().as_deref(), Some("Work"));
+    edit.set_accessible_value("Esc'd");
+    press(&w, Key::Escape);
+    assert_eq!(model.get_renaming(), "");
+    assert!(sent.borrow().is_empty(), "Esc sends nothing");
+
+    click(&w, "Rename Work");
+    find(&w, "New title for Work").set_accessible_value("  Projects  ");
+    press(&w, Key::Return);
+    assert_eq!(model.get_renaming(), "");
+    assert_eq!(
+        *sent.borrow(),
+        [Command::SetNook {
+            id: "aa01".into(),
+            change: NookChange::Title("Projects".into()),
+        }]
+    );
+
+    // An unchanged or empty title asks for nothing.
+    click(&w, "Rename Games");
+    press(&w, Key::Return);
+    click(&w, "Rename Games");
+    find(&w, "New title for Games").set_accessible_value("   ");
+    press(&w, Key::Return);
+    assert_eq!(sent.borrow().len(), 1);
+    windows.close_all();
+}
+
+fn settings_a_new_status_keeps_scroll_and_rename() {
+    let (windows, w, _sent) = settings_with(two_nooks());
+    w.window().set_size(slint::LogicalSize::new(600.0, 400.0));
+    let model = w.global::<SettingsModel>();
+    model.set_general_scroll(-120.0);
+    click(&w, "Rename Games");
+    find(&w, "New title for Games").set_accessible_value("Half typ");
+
+    let mut next = two_nooks();
+    next.nooks[0].items = 9;
+    next.claimed = 9;
+    windows.show_status(next);
+
+    let rows = model.get_nooks();
+    assert_eq!(rows.row_count(), 2);
+    assert_eq!(rows.row_data(0).unwrap().detail, "9 items");
+    assert_eq!(model.get_renaming(), "bb02");
+    assert_eq!(
+        find(&w, "New title for Games")
+            .accessible_value()
+            .as_deref(),
+        Some("Half typ")
+    );
+    assert_eq!(model.get_general_scroll(), -120.0);
+
+    // The nook being renamed goes: so does its rename.
+    let mut gone = two_nooks();
+    gone.nooks.pop();
+    windows.show_status(gone);
+    assert_eq!(model.get_renaming(), "");
+    assert_eq!(model.get_nooks().row_count(), 1);
+    windows.close_all();
+}
+
+fn settings_pages() {
+    let (windows, sent) = recording_windows();
+    let session = Session::new(
+        windows.clone(),
+        None,
+        Some(Kind::Settings),
+        Some("bb02".into()),
+    );
+    session.on_message(hello());
+    session.on_message(ToUi::Status(two_nooks()));
+    let w = windows.settings().unwrap();
+    w.window().set_size(slint::LogicalSize::new(900.0, 3000.0));
+    let model = w.global::<SettingsModel>();
+    // `--nook` came before the Status that names the nook: its page shows once it does.
+    assert_eq!(model.get_page(), "bb02");
+    click(&w, "General");
+    session.on_message(ToUi::Open {
+        window: WindowRequest::Settings {
+            nook: Some("bb02".into()),
+        },
+    });
+    assert_eq!(model.get_page(), "bb02");
+    // The tray's "About Nookery".
+    session.on_message(ToUi::Open {
+        window: WindowRequest::Settings {
+            nook: Some("about".into()),
+        },
+    });
+    assert_eq!(model.get_page(), "about");
+    click(&w, "Open data folder");
+    click(&w, "Open log folder");
+    assert_eq!(
+        *sent.borrow(),
+        [Command::OpenDataFolder, Command::OpenLogFolder]
+    );
+    // A nook's page whose nook goes shows General.
+    click(&w, "General");
+    click(&w, "Settings for Work");
+    assert_eq!(model.get_page(), "aa01");
+    let mut gone = two_nooks();
+    gone.nooks.remove(0);
+    session.on_message(ToUi::Status(gone));
+    assert_eq!(model.get_page(), "general");
+    // A page for a nook that isn't there leaves the page as it is.
+    click(&w, "About");
+    session.on_message(ToUi::Open {
+        window: WindowRequest::Settings {
+            nook: Some("ffff".into()),
+        },
+    });
+    assert_eq!(model.get_page(), "about");
+    windows.close_all();
+}
+
+fn settings_looks_for_new_nooks() {
+    let (windows, w, sent) = settings_with(two_nooks());
+    let model = w.global::<SettingsModel>();
+    assert_eq!(model.get_default_look(), 1, "Glass");
+    assert_eq!(find(&w, "Glass look").accessible_checked(), Some(true));
+    assert_eq!(find(&w, "Neon look").accessible_checked(), Some(false));
+    click(&w, "Neon look");
+    click(&w, "Use this look on every nook");
+    assert_eq!(
+        *sent.borrow(),
+        [
+            Command::SetSetting(SettingChange::DefaultLook(Look::Neon)),
+            // The look in force: the main process hasn't answered the first yet.
+            Command::ApplyLookToAll(Look::Glass),
+        ]
+    );
+    windows.close_all();
+}
+
+fn settings_start_with_windows_shows_only_when_known() {
+    let (windows, w, sent) = settings_with(two_nooks());
+    assert!(!exists(&w, "Start Nookery when I sign in"));
+    let mut known = two_nooks();
+    known.start_with_windows = Some(false);
+    windows.show_status(known);
+    click(&w, "Start Nookery when I sign in");
+    assert_eq!(*sent.borrow(), [Command::SetStartWithWindows(true)]);
+    windows.close_all();
+}
+
+fn settings_list_buttons_send_their_commands() {
+    let (windows, w, sent) = settings_with(two_nooks());
+    click(&w, "New nook");
+    click(&w, "New folder view…");
+    click(&w, "Tidy my desktop…");
+    assert_eq!(
+        *sent.borrow(),
+        [Command::NewNook, Command::NewFolderView, Command::OpenTidy]
+    );
+    let model = w.global::<SettingsModel>();
+    assert!(model.get_summary().starts_with("2 nooks holding 3 items."));
+    click(&w, "Settings for Work");
+    assert_eq!(model.get_page(), "aa01");
+    windows.close_all();
 }
