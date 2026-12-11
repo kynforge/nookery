@@ -83,6 +83,8 @@ pub fn host_main(args: &[String]) -> i32 {
         menu::set_parent(pid);
     }
     let _ole = Ole::init();
+    // Dropped before OLE is.
+    let _process_ref = menu::process_ref();
     let Some((input, output)) = private_pipes() else {
         return 1;
     };
@@ -144,8 +146,9 @@ fn private_pipes() -> Option<(File, File)> {
 /// The helper's loop: answers each request on `input` with one reply on `output`, in order.
 /// Returns when `input` ends, or when `idle` passes after the last request (or the start)
 /// with none arriving; either way, only once no top-level window of this process is visible
-/// (a Properties sheet, say). A frame that can't be read, or a reply that can't be written,
-/// ends it with the error.
+/// (a Properties sheet, say) and no shell add-on holds the process. A frame that can't be
+/// read ends it with the error, after the same wait; a reply that can't be written ends it
+/// with the error at once.
 ///
 /// `input` is read on a thread of its own, so the wait for requests can time out and pump
 /// this thread's messages (the shell's objects live in this thread's apartment). After an idle
@@ -189,21 +192,30 @@ pub fn serve(
                 deadline = Instant::now() + idle;
             }
             Ok(Ok(None)) | Err(TryRecvError::Disconnected) => {
-                while menu::has_visible_window() {
-                    pump_for(LINGER_CHECK);
-                }
+                linger();
                 return Ok(());
             }
-            Ok(Err(e)) => return Err(e),
+            Ok(Err(e)) => {
+                linger();
+                return Err(e);
+            }
             Err(TryRecvError::Empty) => {
                 if !arrived.wait_pumping(deadline) {
-                    if !menu::has_visible_window() {
+                    if !menu::should_stay() {
                         return Ok(());
                     }
                     deadline = Instant::now() + LINGER_CHECK;
                 }
             }
         }
+    }
+}
+
+/// Waits, pumping messages, while the helper should stay (a window of its own, a shell
+/// add-on's reference).
+fn linger() {
+    while menu::should_stay() {
+        pump_for(LINGER_CHECK);
     }
 }
 

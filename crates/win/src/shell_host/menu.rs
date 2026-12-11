@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::iter;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use windows::Win32::Foundation::{HWND as WinHwnd, LPARAM as WinLparam, POINT as WinPoint};
 use windows::Win32::Foundation::{LRESULT as WinLresult, WPARAM as WinWparam};
 use windows::Win32::System::Com::{
@@ -174,6 +174,10 @@ fn forward(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESU
             .map(|()| result.0);
     }
     // SAFETY: as above.
+    // IContextMenu2 has no way to return WM_MENUCHAR's result: leave that one to the default.
+    if msg == WM_MENUCHAR {
+        return None;
+    }
     let handled = menu2.is_some_and(|m2| unsafe { m2.HandleMenuMsg(msg, w, l) }.is_ok());
     handled.then_some(if msg == WM_INITMENUPOPUP { 0 } else { 1 })
 }
@@ -197,6 +201,34 @@ pub(super) fn has_visible_window() -> bool {
     // SAFETY: `found` outlives the call.
     unsafe { EnumWindows(Some(each), (&raw mut found) as LPARAM) };
     found
+}
+
+/// The count behind the helper's process reference (`SHCreateThreadRef`), which shell add-ons
+/// take to keep the process alive while they finish work (a copy started from the menu, a
+/// Properties sheet's thread).
+static PROCESS_REFS: AtomicI32 = AtomicI32::new(0);
+/// The count with only the helper's own references on it.
+static OWN_REFS: AtomicI32 = AtomicI32::new(i32::MAX);
+
+/// Makes the process reference shell add-ons take (`SHCreateThreadRef`, then
+/// `SHSetInstanceExplorer`), as Explorer and other hosts of them do. Keep what it returns
+/// for the life of the helper.
+pub(super) fn process_ref() -> Option<windows::core::IUnknown> {
+    use windows::Win32::UI::Shell::{SHCreateThreadRef, SHSetInstanceExplorer};
+    let mut unknown = None;
+    // SAFETY: the count is a static, so it outlives the object that counts on it.
+    unsafe { SHCreateThreadRef(PROCESS_REFS.as_ptr(), &mut unknown) }.ok()?;
+    let unknown: windows::core::IUnknown = unknown?;
+    // SAFETY: a live object; the shell keeps it as the process reference.
+    unsafe { SHSetInstanceExplorer(&unknown) };
+    OWN_REFS.store(PROCESS_REFS.load(Ordering::SeqCst), Ordering::SeqCst);
+    Some(unknown)
+}
+
+/// Whether the helper should stay past its idle time or its input's end: a top-level window
+/// of its own is visible, or a shell add-on holds the process reference.
+pub(super) fn should_stay() -> bool {
+    PROCESS_REFS.load(Ordering::SeqCst) > OWN_REFS.load(Ordering::SeqCst) || has_visible_window()
 }
 
 // ---- Explorer's menu -----------------------------------------------------------------------
@@ -385,14 +417,21 @@ pub(super) fn show(
         return Ok(MenuOutcome::Extra(chosen as u16));
     }
     let offset = chosen - FIRST_SHELL_ID;
+    let folder = paths
+        .first()
+        .and_then(|p| Path::new(p).parent())
+        .and_then(Path::to_str)
+        .map(wide)
+        .unwrap_or_else(|| vec![0]);
     if verb_of(&menu, offset).is_some_and(|v| v.eq_ignore_ascii_case("rename")) {
         hand_focus_back();
         return Ok(MenuOutcome::Rename);
     }
     let info = CMINVOKECOMMANDINFOEX {
         cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-        fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+        fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | modifier_keys(),
         hwnd: WinHwnd(owner),
+        lpDirectoryW: PCWSTR(folder.as_ptr()),
         lpVerb: PCSTR(offset as usize as *const u8),
         lpVerbW: PCWSTR(offset as usize as *const u16),
         nShow: SW_SHOWNORMAL,
@@ -405,6 +444,24 @@ pub(super) fn show(
         Err(e) if e.code().0 as u32 == CANCELLED_HR => Ok(MenuOutcome::Ran),
         Err(e) => Err(code(&e)),
     }
+}
+
+/// `CMIC_MASK_SHIFT_DOWN` and `CMIC_MASK_CONTROL_DOWN` for the keys held as the command was
+/// picked, as Explorer passes them.
+fn modifier_keys() -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+    const CMIC_MASK_SHIFT_DOWN: u32 = 0x1000_0000;
+    const CMIC_MASK_CONTROL_DOWN: u32 = 0x4000_0000;
+    // SAFETY: no preconditions; the key state as of the message just handled.
+    let down = |vk| unsafe { GetKeyState(i32::from(vk)) } < 0;
+    let mut mask = 0;
+    if down(VK_SHIFT) {
+        mask |= CMIC_MASK_SHIFT_DOWN;
+    }
+    if down(VK_CONTROL) {
+        mask |= CMIC_MASK_CONTROL_DOWN;
+    }
+    mask
 }
 
 /// The canonical verb of Explorer's command at `offset`, if it has one.

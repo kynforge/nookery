@@ -568,4 +568,25 @@ mod switches {
             "it goes once the window has closed"
         );
     }
+
+    #[test]
+    fn a_helper_with_a_window_open_outlives_a_graceful_shutdown_and_goes_when_it_closes() {
+        let (host, woken, _) = shell_host();
+        let ticket = host.test_window(3000);
+        assert_eq!(
+            shell_replies(&host, &woken, 1),
+            [(ticket, Reply::TestWindow)]
+        );
+        let pid = host.shell_helper_pid().unwrap();
+
+        drop(host);
+        assert!(
+            !exits_within(pid, Duration::from_millis(1500)),
+            "the job didn't end it, and its closed stdin didn't either"
+        );
+        assert!(
+            exits_within(pid, Duration::from_secs(10)),
+            "it goes once its window has closed"
+        );
+    }
 }

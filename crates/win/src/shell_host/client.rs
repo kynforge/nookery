@@ -22,9 +22,12 @@
 //! helper idle almost as long as its own idle exit is let go before it is used again, so a
 //! request never races its exit.
 //!
-//! Each lane's helpers are in a job object that ends them when Nookery's process ends, even
-//! mid-hang. Processes a helper starts (opened apps) break away from the job silently, so
-//! they outlive Nookery.
+//! Each lane's helpers are in a job object that ends them if Nookery's process ends without
+//! dropping its [`ShellHost`] (a crash), even mid-hang. Dropping the host is the graceful
+//! shutdown: each dispatcher closes its helper's stdin, then clears the job's kill-on-close
+//! limit before closing it, so a helper with a Properties sheet open (or a shell add-on still
+//! holding it) stays until that's done, and flushes the clipboard as it exits. Processes a
+//! helper starts (opened apps) break away from the job silently, so they outlive Nookery.
 
 use super::protocol::{Extra, MenuOutcome, Reply, Request, Verb, read_reply, write_request};
 use super::server::IDLE;
@@ -73,6 +76,9 @@ const STALE: Duration = Duration::from_secs(IDLE.as_secs() - 10);
 /// in case one with a limit has come to the front meanwhile.
 const RECHECK: Duration = Duration::from_secs(1);
 
+/// How long dropping a [`ShellHost`] waits for each lane to let its helper go.
+const SHUTDOWN: Duration = Duration::from_secs(2);
+
 /// The error a request gets when its helper died, broke or couldn't be started first.
 pub const HELPER_GONE: u32 = ERROR_BROKEN_PIPE;
 
@@ -98,8 +104,9 @@ pub struct IconReply {
 /// [`ShellHost::take_shell_replies`].
 pub type Ticket = u64;
 
-/// The client. Dropping it closes the helpers' stdin, and they exit (the job ends them if
-/// they don't, and a helper with a window of its own open waits for it to close).
+/// The client. Dropping it closes the helpers' stdin, and they exit once no window of their
+/// own is open and nothing else holds them. The drop waits up to [`SHUTDOWN`] for each
+/// lane's dispatcher to let its helper go.
 pub struct ShellHost {
     icons: Lane,
     opens: Lane,
@@ -378,8 +385,11 @@ struct Job {
 
 /// One dispatcher thread and the helper it runs.
 struct Lane {
-    requests: Sender<Job>,
+    /// None once the lane is shutting down.
+    requests: Option<Sender<Job>>,
     shared: Arc<Shared>,
+    /// Ends (its sender drops) when the dispatcher has let its helper go.
+    done: Option<Receiver<()>>,
 }
 
 impl Lane {
@@ -393,10 +403,14 @@ impl Lane {
             env: Mutex::new(Vec::new()),
         });
         let (requests, queue) = mpsc::channel();
+        let (finished, done) = mpsc::channel::<()>();
         let worker = shared.clone();
         let spawned = thread::Builder::new()
             .name("nookery-shell-host".into())
-            .spawn(move || dispatch(&exe, &worker, queue));
+            .spawn(move || {
+                dispatch(&exe, &worker, queue);
+                drop(finished);
+            });
         if let Err(e) = spawned {
             // Requests then get answered at once: icons stay blank; the nooks still work.
             (shared.log)(
@@ -404,13 +418,33 @@ impl Lane {
                 e.raw_os_error().map(|c| c as u32),
             );
         }
-        Lane { requests, shared }
+        Lane {
+            requests: Some(requests),
+            shared,
+            done: Some(done),
+        }
     }
 
     fn send(&self, job: Job) {
-        if let Err(mpsc::SendError(job)) = self.requests.send(job) {
+        let Some(requests) = &self.requests else {
+            return self.shared.give_up(&job);
+        };
+        if let Err(mpsc::SendError(job)) = requests.send(job) {
             // The dispatcher never started: answer at once.
             self.shared.give_up(&job);
+        }
+    }
+}
+
+impl Drop for Lane {
+    /// The graceful shutdown: the dispatcher sees its queue close, closes its helper's stdin
+    /// and releases the job's kill-on-close limit. Waited for, but never past [`SHUTDOWN`]
+    /// (a dispatcher stuck writing to a hung helper leaves the limit in place, and the job
+    /// ends that helper with Nookery).
+    fn drop(&mut self) {
+        self.requests = None;
+        if let Some(done) = self.done.take() {
+            let _ = done.recv_timeout(SHUTDOWN);
         }
     }
 }
@@ -464,6 +498,8 @@ struct Book {
     /// Requests written to the live helper and not yet answered, oldest first.
     pending: VecDeque<Pending>,
     replies: Vec<IconReply>,
+    /// When the live helper last answered.
+    last_answer: Option<Instant>,
 }
 
 struct Pending {
@@ -555,6 +591,12 @@ impl Shared {
         book.live = Some(generation);
         book.pid = Some(pid);
         book.pending.clear();
+        book.last_answer = None;
+    }
+
+    /// When the live helper last answered, if it has.
+    fn last_answer(&self) -> Option<Instant> {
+        self.book().last_answer
     }
 
     /// Records a request about to be written to helper `generation`. False if that helper has
@@ -604,6 +646,7 @@ impl Shared {
         let Some(front) = book.pending.pop_front() else {
             return Err(());
         };
+        book.last_answer = Some(Instant::now());
         // The next in line starts its wait now: it waited behind this one, not on the helper.
         if let Some(next) = book.pending.front_mut() {
             next.since = Instant::now();
@@ -825,7 +868,11 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Job>) {
         let mut answered = false;
         for _attempt in 0..2 {
             if let Some(h) = &helper {
-                if h.last_used.elapsed() >= STALE && shared.retire(h.generation) {
+                // Busy until its last answer, not just its last request.
+                let used = shared
+                    .last_answer()
+                    .map_or(h.last_used, |a| a.max(h.last_used));
+                if used.elapsed() >= STALE && shared.retire(h.generation) {
                     helper = None; // its stdin closes; it exits
                 } else if !shared.is_live(h.generation)
                     && let Some(h) = helper.take()
@@ -905,9 +952,36 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Job>) {
             shared.give_up(&job);
         }
     }
-    // The client is gone: dropping `helper` closes its stdin and it exits; dropping
-    // `job_object` ends it if it hasn't.
+    // The client is gone, gracefully: dropping `helper` closes its stdin and it exits once
+    // nothing of its own is open. Clearing the kill-on-close limit first means closing the
+    // job (below, as this returns) doesn't end it mid-Properties or before it has flushed the
+    // clipboard. Only this path clears it: if Nookery's process ends without getting here,
+    // the job closes with the limit still set and ends every helper in it.
     drop(helper);
+    if let Some(Some(job)) = &job_object {
+        release_job(job);
+    }
+}
+
+/// Clears the job's kill-on-close limit, keeping silent breakaway.
+fn release_job(job: &OwnedHandle) {
+    let _ = set_limits(job, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK);
+}
+
+fn set_limits(job: &OwnedHandle, flags: u32) -> Result<(), u32> {
+    // SAFETY: plain data; all zeros is valid.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = flags;
+    // SAFETY: `limits` is live and the size given is its own.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        )
+    };
+    if ok == 0 { Err(last_error()) } else { Ok(()) }
 }
 
 fn read_replies(generation: u64, stdout: File, shared: &Shared) {
@@ -932,22 +1006,10 @@ fn make_job() -> Result<OwnedHandle, u32> {
     }
     // SAFETY: a new handle, ours.
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-    // SAFETY: plain data; all zeros is valid.
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    limits.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-    // SAFETY: `limits` is live and the size given is its own.
-    let ok = unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            std::mem::size_of_val(&limits) as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(last_error());
-    }
+    set_limits(
+        &job,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    )?;
     Ok(job)
 }
 

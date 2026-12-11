@@ -1,6 +1,9 @@
 //! The nook window, driven by synthetic messages. Every window here is created hidden and
 //! unattached (never on the desktop layer, never shown), so nothing appears on screen and
 //! Explorer's windows are left alone. The pointer is set through the test hook, never moved.
+//!
+//! Development builds only: these tests drive the window through its test hooks.
+#![cfg(debug_assertions)]
 
 use nookery_core::items::ItemInfo;
 use nookery_core::model::{IconSize, Nook, NookKind, NookTint, Placement, Rect, SortOrder};
