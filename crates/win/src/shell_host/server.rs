@@ -1,8 +1,9 @@
 //! The helper's side: `nookery.exe --shell-host` reads requests on stdin and answers on
-//! stdout. Shell imaging and opening files happen here, never in the main process, which
-//! keeps the shell's imaging code, thumbnail providers and other apps' shell add-ons out of
-//! the process that stays running.
+//! stdout. Shell imaging, opening files, Explorer's menus and verbs happen here, never in the
+//! main process, which keeps the shell's imaging code, thumbnail providers and other apps'
+//! shell add-ons out of the process that stays running.
 
+use super::menu;
 use super::protocol::{Reply, Request, read_request, write_reply};
 use crate::render::IconPixels;
 use std::fs::File;
@@ -17,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::System::Com::IBindCtx;
+use windows::Win32::System::Ole::{OleFlushClipboard, OleInitialize, OleUninitialize};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT,
 };
@@ -57,25 +59,53 @@ const PENDING_WAIT: Duration = Duration::from_millis(25);
 /// The largest icon the helper makes.
 pub const MAX_ICON_PX: u32 = 1024;
 
-/// `nookery.exe --shell-host`: an STA thread serving stdin and stdout until stdin closes or
-/// [`IDLE`] passes with no request. Returns the exit code. It writes no log: its client logs
-/// what goes wrong. Runs in the helper process only.
+/// `nookery.exe --shell-host [--parent <pid>]`: an OLE STA thread serving stdin and stdout
+/// until stdin closes or [`IDLE`] passes with no request (and then once no window of its own
+/// is visible). Returns the exit code. `args` are those after `--shell-host`; `--parent`
+/// names the main process, which may take the focus when a menu hands back a choice. It
+/// writes no log: its client logs what goes wrong. Runs in the helper process only.
+///
+/// OLE rather than plain COM, because the clipboard and drag verbs in Explorer's menu need
+/// it; before it exits the helper flushes the clipboard, so "Copy" still pastes after it.
 ///
 /// The protocol runs over private duplicates of the pipe handles, and the process's standard
 /// handles are pointed at `NUL`, so a shell add-on that writes to stdout (through
 /// `GetStdHandle`) can't corrupt a frame. Writes through the C runtime's own descriptors,
 /// fixed at start-up, aren't covered.
 #[doc(hidden)]
-pub fn host_main() -> i32 {
-    let _com = Com::init();
+pub fn host_main(args: &[String]) -> i32 {
+    if let Some(pid) = args
+        .iter()
+        .position(|a| a == "--parent")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+    {
+        menu::set_parent(pid);
+    }
+    let _ole = Ole::init();
     let Some((input, output)) = private_pipes() else {
         return 1;
     };
-    match serve(input, output, IDLE) {
+    match serve(input, output, idle()) {
         Ok(()) => 0,
         Err(_) => 1,
     }
 }
+
+/// [`IDLE`], or in development builds `NOOKERY_TEST_IDLE_MS` when set, for tests.
+fn idle() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("NOOKERY_TEST_IDLE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    IDLE
+}
+
+/// How often a helper past its idle time looks again for a window of its own.
+const LINGER_CHECK: Duration = Duration::from_millis(250);
 
 /// Duplicates of stdin and stdout for this process alone, with the standard handles then
 /// pointed at `NUL`.
@@ -113,8 +143,9 @@ fn private_pipes() -> Option<(File, File)> {
 
 /// The helper's loop: answers each request on `input` with one reply on `output`, in order.
 /// Returns when `input` ends, or when `idle` passes after the last request (or the start)
-/// with none arriving. A frame that can't be read, or a reply that can't be written, ends it
-/// with the error.
+/// with none arriving; either way, only once no top-level window of this process is visible
+/// (a Properties sheet, say). A frame that can't be read, or a reply that can't be written,
+/// ends it with the error.
 ///
 /// `input` is read on a thread of its own, so the wait for requests can time out and pump
 /// this thread's messages (the shell's objects live in this thread's apartment). After an idle
@@ -157,11 +188,19 @@ pub fn serve(
                 }
                 deadline = Instant::now() + idle;
             }
-            Ok(Ok(None)) | Err(TryRecvError::Disconnected) => return Ok(()),
+            Ok(Ok(None)) | Err(TryRecvError::Disconnected) => {
+                while menu::has_visible_window() {
+                    pump_for(LINGER_CHECK);
+                }
+                return Ok(());
+            }
             Ok(Err(e)) => return Err(e),
             Err(TryRecvError::Empty) => {
                 if !arrived.wait_pumping(deadline) {
-                    return Ok(());
+                    if !menu::has_visible_window() {
+                        return Ok(());
+                    }
+                    deadline = Instant::now() + LINGER_CHECK;
                 }
             }
         }
@@ -184,6 +223,24 @@ fn answer(request: Request) -> Reply {
     match request {
         Request::Icon { path, px } => Reply::Icon(load_icon(&path, px)),
         Request::Open { path } => Reply::Opened(open(&path)),
+        Request::Prepare { paths } => {
+            menu::prepare(&paths);
+            Reply::Prepared
+        }
+        Request::Menu {
+            paths,
+            at,
+            extended,
+            extras,
+        } => Reply::Menu(menu::show(&paths, at, extended, &extras)),
+        Request::Verb { path, verb } => Reply::Verb(menu::run_verb(&path, verb)),
+        #[cfg(debug_assertions)]
+        Request::Verbs { paths } => Reply::Verbs(menu::verbs(&paths)),
+        #[cfg(debug_assertions)]
+        Request::TestWindow { ms } => {
+            menu::test::test_window(ms);
+            Reply::TestWindow
+        }
     }
 }
 
@@ -376,6 +433,29 @@ impl Drop for Com {
         if self.0 {
             // SAFETY: balances the successful CoInitializeEx above, on the same thread.
             unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// OLE on this thread (an STA), for the shell and its menus, while held. Before uninitialising
+/// it flushes the clipboard, so data Explorer's "Copy" put there outlives the helper.
+struct Ole(bool);
+
+impl Ole {
+    fn init() -> Ole {
+        // SAFETY: no reserved pointer; balanced in drop only when it succeeded.
+        Ole(unsafe { OleInitialize(None) }.is_ok())
+    }
+}
+
+impl Drop for Ole {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances the successful OleInitialize above, on the same thread.
+            unsafe {
+                let _ = OleFlushClipboard();
+                OleUninitialize();
+            }
         }
     }
 }

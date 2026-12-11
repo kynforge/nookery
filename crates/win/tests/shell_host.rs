@@ -4,8 +4,8 @@
 
 use nookery_win::render::IconPixels;
 use nookery_win::shell_host::{
-    IconCache, Reply, Request, load_icon, open, read_reply, read_request, serve, write_reply,
-    write_request,
+    Extra, IconCache, MAX_EXTRA_ID, MenuOutcome, Reply, Request, Verb, load_icon, open, read_reply,
+    read_request, run_verb, serve, write_reply, write_request,
 };
 use std::io::{self, Cursor, Read, Write};
 use std::sync::Arc;
@@ -70,6 +70,54 @@ fn opening_needs_an_absolute_path_that_exists() {
     // Nothing is opened: "notepad.exe" alone would start Notepad if it went to the shell.
     assert!(open("notepad.exe").is_err());
     assert!(open(MISSING).is_err());
+}
+
+#[test]
+fn every_verb_needs_an_absolute_path_that_exists() {
+    for verb in [
+        Verb::RunAs,
+        Verb::OpenWith,
+        Verb::Properties,
+        Verb::ShowTarget,
+    ] {
+        assert_eq!(run_verb(MISSING, verb), Err(2), "{verb:?}"); // ERROR_FILE_NOT_FOUND
+        assert!(run_verb("notepad.exe", verb).is_err(), "{verb:?}");
+    }
+}
+
+#[test]
+fn show_target_needs_a_shortcut_whose_target_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    // Not a shortcut at all.
+    let text = dir.path().join("plain.txt");
+    std::fs::write(&text, "x").unwrap();
+    assert!(run_verb(text.to_str().unwrap(), Verb::ShowTarget).is_err());
+
+    // A shortcut to something that's gone: nothing opens.
+    let gone = dir.path().join("gone.txt");
+    let link = dir.path().join("gone.lnk");
+    make_shortcut(&link, &gone);
+    assert_eq!(run_verb(link.to_str().unwrap(), Verb::ShowTarget), Err(2));
+}
+
+/// Writes a shortcut at `link` pointing to `target`.
+fn make_shortcut(link: &std::path::Path, target: &std::path::Path) {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{HSTRING, Interface};
+    // SAFETY: plain COM calls on this test's thread.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let shell_link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+        shell_link.SetPath(&HSTRING::from(target)).unwrap();
+        let file: IPersistFile = shell_link.cast().unwrap();
+        file.Save(&HSTRING::from(link), true).unwrap();
+    }
+    assert!(link.exists());
 }
 
 #[test]
@@ -138,6 +186,96 @@ fn every_reply_round_trips() {
     reply_round_trip(Reply::Opened(Ok(())));
     reply_round_trip(Reply::Opened(Err(2)));
     reply_round_trip(Reply::Opened(Err(0x8007_0002)));
+}
+
+fn extra(id: u16, text: &str, default: bool) -> Extra {
+    Extra {
+        id,
+        text: text.into(),
+        default,
+    }
+}
+
+#[test]
+fn every_shell_request_round_trips() {
+    let several = vec![
+        "C:\\Users\\Zoë\\Desktop\\日本語 ✓ 🦀.txt".to_string(),
+        r"C:\Users\Test\Desktop\b.txt".to_string(),
+        String::new(),
+    ];
+    request_round_trip(Request::Prepare {
+        paths: several.clone(),
+    });
+    request_round_trip(Request::Prepare { paths: vec![] });
+    request_round_trip(Request::Menu {
+        paths: several.clone(),
+        at: (-1920, 2160),
+        extended: true,
+        extras: vec![
+            extra(1, "Open", true),
+            extra(MAX_EXTRA_ID, "Öffnen mit… ✓", false),
+            extra(u16::MAX, "", false),
+        ],
+    });
+    request_round_trip(Request::Menu {
+        paths: vec![r"C:\a.txt".into()],
+        at: (i32::MIN, i32::MAX),
+        extended: false,
+        extras: vec![],
+    });
+    for verb in [
+        Verb::RunAs,
+        Verb::OpenWith,
+        Verb::Properties,
+        Verb::ShowTarget,
+    ] {
+        request_round_trip(Request::Verb {
+            path: "C:\\Users\\Zoë\\Desktop\\Ünïcödé.lnk".into(),
+            verb,
+        });
+    }
+    #[cfg(debug_assertions)]
+    {
+        request_round_trip(Request::Verbs { paths: several });
+        request_round_trip(Request::TestWindow { ms: 4000 });
+    }
+}
+
+#[test]
+fn every_shell_reply_round_trips() {
+    reply_round_trip(Reply::Prepared);
+    for outcome in [
+        MenuOutcome::Dismissed,
+        MenuOutcome::Ran,
+        MenuOutcome::Rename,
+        MenuOutcome::Extra(1),
+        MenuOutcome::Extra(MAX_EXTRA_ID),
+        MenuOutcome::Extra(u16::MAX),
+    ] {
+        reply_round_trip(Reply::Menu(Ok(outcome)));
+    }
+    reply_round_trip(Reply::Menu(Err(1223)));
+    reply_round_trip(Reply::Verb(Ok(())));
+    reply_round_trip(Reply::Verb(Err(2)));
+    #[cfg(debug_assertions)]
+    {
+        reply_round_trip(Reply::Verbs(Ok(vec!["open".into(), "properties".into()])));
+        reply_round_trip(Reply::Verbs(Ok(vec![])));
+        reply_round_trip(Reply::Verbs(Err(0x8007_0002)));
+        reply_round_trip(Reply::TestWindow);
+    }
+}
+
+#[test]
+fn a_list_count_past_the_bytes_left_is_refused() {
+    let mut body = vec![3u8];
+    body.extend(u32::MAX.to_le_bytes());
+    let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+    frame.extend(&body);
+    assert_eq!(
+        read_request(&mut Cursor::new(frame)).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }
 
 #[test]

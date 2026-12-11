@@ -1,21 +1,24 @@
 //! The main process's side: starts `nookery.exe --shell-host` on demand and talks to it over
-//! anonymous pipes. Nothing here touches shell imaging; it only moves bytes.
+//! anonymous pipes. Nothing here touches shell imaging or Explorer's menus; it only moves
+//! bytes.
 //!
-//! Two lanes, each with its own helper: one for icons, one for opens, so a double-click never
-//! waits behind a slow thumbnail or a hung icon helper. The open lane's helper starts at the
-//! first open and goes, like the icon one, after a minute without work.
+//! Three lanes, each with its own helper: one for icons, one for opens, and the shell lane for
+//! menus and verbs. A double-click never waits behind a slow thumbnail or a hung icon helper,
+//! and a menu or a long copy never holds up icons or opens. The open and shell lanes' helpers
+//! start at their first request and go, like the icon one, after a minute without work.
 //!
 //! Threads: the UI thread only puts requests on a lane's channel ([`ShellHost::request_icon`],
-//! [`ShellHost::open`]) and drains answers ([`ShellHost::take_replies`]); neither waits on a
-//! helper. Each lane's dispatcher thread starts helpers and writes requests; each helper has
-//! a reader thread that matches its replies to the requests in flight, in order, and wakes
-//! the UI.
+//! [`ShellHost::open`], [`ShellHost::menu`] and so on) and drains answers
+//! ([`ShellHost::take_replies`], [`ShellHost::take_shell_replies`]); none waits on a helper.
+//! Each lane's dispatcher thread starts helpers and writes requests; each helper has a reader
+//! thread that matches its replies to the requests in flight, in order, and wakes the UI.
 //!
 //! When a helper dies (killed, crashed, or its pipe broke) every request in flight to it is
-//! answered with no icon (an open is logged), and the next request starts a new helper. A
-//! request whose own write failed is tried once more on a new helper. While anything is in
-//! flight, the dispatcher watches the oldest request: one unanswered for [`HANG`] means the
-//! helper is stuck, and it is ended the same way. With nothing in flight no timer runs. A
+//! answered: an icon with none, anything else with an error. The next request starts a new
+//! helper. A request whose own write failed is tried once more on a new helper. While an icon,
+//! `Prepare` or test request is first in line, the dispatcher watches it: one unanswered for
+//! [`HANG`] means the helper is stuck, and it is ended the same way. Requests that wait for
+//! the user (a menu, a verb, an open) have no limit. With nothing in flight no timer runs. A
 //! helper idle almost as long as its own idle exit is let go before it is used again, so a
 //! request never races its exit.
 //!
@@ -23,7 +26,7 @@
 //! mid-hang. Processes a helper starts (opened apps) break away from the job silently, so
 //! they outlive Nookery.
 
-use super::protocol::{Reply, Request, read_reply, write_request};
+use super::protocol::{Extra, MenuOutcome, Reply, Request, Verb, read_reply, write_request};
 use super::server::IDLE;
 use crate::render::IconPixels;
 use std::collections::VecDeque;
@@ -33,13 +36,13 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    GetLastError, HANDLE, HANDLE_FLAG_INHERIT, HWND, SetHandleInformation,
+    ERROR_BROKEN_PIPE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, HWND, POINT, SetHandleInformation,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::JobObjects::{
@@ -49,8 +52,9 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcessId,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_FORCEOFFFEEDBACK,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
 };
@@ -64,6 +68,13 @@ pub const HANG: Duration = Duration::from_secs(12);
 
 /// A helper idle this long is let go before the next request: it would exit at [`IDLE`].
 const STALE: Duration = Duration::from_secs(IDLE.as_secs() - 10);
+
+/// How often a dispatcher looks again while only requests with no hang limit are in flight,
+/// in case one with a limit has come to the front meanwhile.
+const RECHECK: Duration = Duration::from_secs(1);
+
+/// The error a request gets when its helper died, broke or couldn't be started first.
+pub const HELPER_GONE: u32 = ERROR_BROKEN_PIPE;
 
 /// Held while a helper's pipe ends are inheritable, so two lanes (or two hosts) starting
 /// helpers at once never hand each other's pipe ends to the wrong child. Each child gets only
@@ -83,34 +94,95 @@ pub struct IconReply {
     pub icon: Option<IconPixels>,
 }
 
+/// Names one request on the open or shell lane; its reply comes back with it from
+/// [`ShellHost::take_shell_replies`].
+pub type Ticket = u64;
+
 /// The client. Dropping it closes the helpers' stdin, and they exit (the job ends them if
-/// they don't).
+/// they don't, and a helper with a window of its own open waits for it to close).
 pub struct ShellHost {
     icons: Lane,
     opens: Lane,
+    shell: Lane,
+    out: Arc<Out>,
+    next_ticket: AtomicU64,
 }
 
 type Log = dyn Fn(&str, Option<u32>) + Send + Sync;
+type Wake = dyn Fn() + Send + Sync;
 
 impl ShellHost {
-    /// `exe` is `nookery.exe`, started as `exe --shell-host`. `wake` runs on a worker thread
-    /// when answers are waiting and none were before; call [`take_replies`](Self::take_replies)
-    /// after it. `log` gets messages and Win32 error codes, never paths.
+    /// `exe` is `nookery.exe`, started as `exe --shell-host --parent <this pid>`. `wake` runs
+    /// on a worker thread when icon answers are waiting and none were before; call
+    /// [`take_replies`](Self::take_replies) after it. `log` gets messages and Win32 error
+    /// codes, never paths. The open and shell lanes' answers are dropped (a failed open is
+    /// still logged): use [`with_shell`](Self::with_shell) to have them.
     pub fn new(
         exe: PathBuf,
         wake: impl Fn() + Send + Sync + 'static,
         log: impl Fn(&str, Option<u32>) + Send + Sync + 'static,
     ) -> ShellHost {
-        let log: Arc<Log> = Arc::new(log);
-        let opens_log = log.clone();
+        Self::build(exe, Box::new(wake), None, Arc::new(log))
+    }
+
+    /// As [`new`](Self::new), and `shell_wake` runs on a worker thread when open or shell
+    /// answers are waiting and none were before; call
+    /// [`take_shell_replies`](Self::take_shell_replies) after it.
+    pub fn with_shell(
+        exe: PathBuf,
+        wake: impl Fn() + Send + Sync + 'static,
+        shell_wake: impl Fn() + Send + Sync + 'static,
+        log: impl Fn(&str, Option<u32>) + Send + Sync + 'static,
+    ) -> ShellHost {
+        Self::build(
+            exe,
+            Box::new(wake),
+            Some(Box::new(shell_wake)),
+            Arc::new(log),
+        )
+    }
+
+    fn build(
+        exe: PathBuf,
+        wake: Box<Wake>,
+        shell_wake: Option<Box<Wake>>,
+        log: Arc<Log>,
+    ) -> ShellHost {
+        let keep = shell_wake.is_some();
+        let out = Arc::new(Out {
+            replies: Mutex::new(Vec::new()),
+            wake: shell_wake.unwrap_or_else(|| Box::new(|| {})),
+            keep,
+            menu_open: AtomicBool::new(false),
+        });
+        let (l1, l2) = (log.clone(), log.clone());
         ShellHost {
-            icons: Lane::new(exe.clone(), Box::new(wake), Box::new(move |m, c| log(m, c))),
-            opens: Lane::new(exe, Box::new(|| {}), Box::new(move |m, c| opens_log(m, c))),
+            icons: Lane::new(
+                exe.clone(),
+                wake,
+                out.clone(),
+                Box::new(move |m, c| l1(m, c)),
+            ),
+            opens: Lane::new(
+                exe.clone(),
+                Box::new(|| {}),
+                out.clone(),
+                Box::new(move |m, c| l2(m, c)),
+            ),
+            shell: Lane::new(
+                exe,
+                Box::new(|| {}),
+                out.clone(),
+                Box::new(move |m, c| log(m, c)),
+            ),
+            out,
+            next_ticket: AtomicU64::new(1),
         }
     }
 
     /// As [`new`](Self::new), waking the UI thread by posting `message` (wParam and lParam 0)
-    /// to `window`. Posts are coalesced: one per batch of answers.
+    /// to `window`. Posts are coalesced: one per batch of answers. Open and shell answers are
+    /// dropped: use [`posting_with_shell`](Self::posting_with_shell) to have them.
     pub fn posting(
         exe: PathBuf,
         window: HWND,
@@ -118,36 +190,138 @@ impl ShellHost {
         log: impl Fn(&str, Option<u32>) + Send + Sync + 'static,
     ) -> ShellHost {
         let window = window as usize;
-        Self::new(
+        Self::new(exe, move || post(window, message), log)
+    }
+
+    /// As [`with_shell`](Self::with_shell), posting `icons_message` for icon answers and
+    /// `shell_message` for open and shell answers to `window`.
+    pub fn posting_with_shell(
+        exe: PathBuf,
+        window: HWND,
+        icons_message: u32,
+        shell_message: u32,
+        log: impl Fn(&str, Option<u32>) + Send + Sync + 'static,
+    ) -> ShellHost {
+        let window = window as usize;
+        Self::with_shell(
             exe,
-            move || {
-                // SAFETY: posting to a window that has gone fails harmlessly.
-                unsafe { PostMessageW(window as HWND, message, 0, 0) };
-            },
+            move || post(window, icons_message),
+            move || post(window, shell_message),
             log,
         )
+    }
+
+    fn ticket(&self) -> Ticket {
+        self.next_ticket.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Asks for `path`'s icon at `px` pixels. Never blocks; the answer comes through
     /// [`take_replies`](Self::take_replies).
     pub fn request_icon(&self, path: &str, px: u32) {
-        self.icons.send(Request::Icon {
-            path: path.to_owned(),
-            px,
+        self.icons.send(Job {
+            request: Request::Icon {
+                path: path.to_owned(),
+                px,
+            },
+            ticket: 0,
         });
     }
 
     /// Opens `path` in the open lane's helper. Never blocks; a failure is logged with its
-    /// error code.
-    pub fn open(&self, path: &str) {
-        self.opens.send(Request::Open {
-            path: path.to_owned(),
+    /// error code, and the answer comes through [`take_shell_replies`](Self::take_shell_replies).
+    pub fn open(&self, path: &str) -> Ticket {
+        let ticket = self.ticket();
+        self.opens.send(Job {
+            request: Request::Open {
+                path: path.to_owned(),
+            },
+            ticket,
+        });
+        ticket
+    }
+
+    /// Builds Explorer's menu for `paths` in the shell helper and throws it away, so the next
+    /// menu is warm. Starts the helper if none is running. No answer comes back.
+    pub fn prepare(&self, paths: &[String]) {
+        self.shell.send(Job {
+            request: Request::Prepare {
+                paths: paths.to_vec(),
+            },
+            ticket: 0,
         });
     }
 
-    /// The answers that have arrived, in the order they were asked for.
+    /// Shows Explorer's menu for `paths` (all in one folder) at `at`, in physical screen
+    /// pixels, with `extras` on top. Only one menu is open at a time: asked for while one is,
+    /// it is answered `Dismissed` at once and never reaches the helper.
+    pub fn menu(&self, paths: &[String], at: POINT, extended: bool, extras: Vec<Extra>) -> Ticket {
+        let ticket = self.ticket();
+        if self.out.menu_open.swap(true, Ordering::SeqCst) {
+            self.out
+                .push(ticket, Reply::Menu(Ok(MenuOutcome::Dismissed)));
+            return ticket;
+        }
+        self.shell.send(Job {
+            request: Request::Menu {
+                paths: paths.to_vec(),
+                at: (at.x, at.y),
+                extended,
+                extras,
+            },
+            ticket,
+        });
+        ticket
+    }
+
+    /// Runs `verb` on `path` in the shell helper.
+    pub fn verb(&self, path: &str, verb: Verb) -> Ticket {
+        let ticket = self.ticket();
+        self.shell.send(Job {
+            request: Request::Verb {
+                path: path.to_owned(),
+                verb,
+            },
+            ticket,
+        });
+        ticket
+    }
+
+    /// Development builds only, for tests: the canonical verbs Explorer's menu offers.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn verbs(&self, paths: &[String]) -> Ticket {
+        let ticket = self.ticket();
+        self.shell.send(Job {
+            request: Request::Verbs {
+                paths: paths.to_vec(),
+            },
+            ticket,
+        });
+        ticket
+    }
+
+    /// Development builds only, for tests: the shell helper opens a plain visible window of
+    /// its own (1 by 1 pixel, off screen) that closes itself after `ms`.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_window(&self, ms: u32) -> Ticket {
+        let ticket = self.ticket();
+        self.shell.send(Job {
+            request: Request::TestWindow { ms },
+            ticket,
+        });
+        ticket
+    }
+
+    /// The icon answers that have arrived, in the order they were asked for.
     pub fn take_replies(&self) -> Vec<IconReply> {
         std::mem::take(&mut self.icons.shared.book().replies)
+    }
+
+    /// The open and shell lanes' answers that have arrived, in arrival order. Empty unless
+    /// made [`with_shell`](Self::with_shell) or [`posting_with_shell`](Self::posting_with_shell).
+    pub fn take_shell_replies(&self) -> Vec<(Ticket, Reply)> {
+        std::mem::take(&mut *self.out.lock())
     }
 
     /// The icon helper's process id, if one is running.
@@ -160,31 +334,63 @@ impl ShellHost {
         self.opens.shared.pid()
     }
 
+    /// The shell helper's process id, if one is running.
+    pub fn shell_helper_pid(&self) -> Option<u32> {
+        self.shell.shared.pid()
+    }
+
     /// Development builds only, for tests: how long a request may go unanswered.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn set_hang_limit(&self, limit: Duration) {
-        for lane in [&self.icons, &self.opens] {
+        for lane in [&self.icons, &self.opens, &self.shell] {
             lane.shared
                 .hang_ms
                 .store(limit.as_millis() as u64, Ordering::Relaxed);
         }
     }
+
+    /// Development builds only, for tests: environment variables (the helper's test
+    /// switches) set for the helpers started from now on, on top of this process's own.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_helper_env(&self, vars: &[(&str, &str)]) {
+        for lane in [&self.icons, &self.opens, &self.shell] {
+            let mut env = lane.shared.env.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in vars {
+                env.retain(|(key, _)| !key.eq_ignore_ascii_case(k));
+                env.push(((*k).to_owned(), (*v).to_owned()));
+            }
+        }
+    }
+}
+
+fn post(window: usize, message: u32) {
+    // SAFETY: posting to a window that has gone fails harmlessly.
+    unsafe { PostMessageW(window as HWND, message, 0, 0) };
+}
+
+/// One request on its way to a lane's dispatcher. `ticket` is 0 for icons and `Prepare`.
+struct Job {
+    request: Request,
+    ticket: Ticket,
 }
 
 /// One dispatcher thread and the helper it runs.
 struct Lane {
-    requests: Sender<Request>,
+    requests: Sender<Job>,
     shared: Arc<Shared>,
 }
 
 impl Lane {
-    fn new(exe: PathBuf, wake: Box<dyn Fn() + Send + Sync>, log: Box<Log>) -> Lane {
+    fn new(exe: PathBuf, wake: Box<Wake>, out: Arc<Out>, log: Box<Log>) -> Lane {
         let shared = Arc::new(Shared {
             book: Mutex::new(Book::default()),
             wake,
+            out,
             log,
             hang_ms: AtomicU64::new(HANG.as_millis() as u64),
+            env: Mutex::new(Vec::new()),
         });
         let (requests, queue) = mpsc::channel();
         let worker = shared.clone();
@@ -201,21 +407,53 @@ impl Lane {
         Lane { requests, shared }
     }
 
-    fn send(&self, request: Request) {
-        if let Err(mpsc::SendError(request)) = self.requests.send(request) {
+    fn send(&self, job: Job) {
+        if let Err(mpsc::SendError(job)) = self.requests.send(job) {
             // The dispatcher never started: answer at once.
-            self.shared.give_up(&request);
+            self.shared.give_up(&job);
         }
     }
 }
 
 // ---- what's in flight ----------------------------------------------------------------------
 
+/// The open and shell lanes' answers, shared by both.
+struct Out {
+    replies: Mutex<Vec<(Ticket, Reply)>>,
+    wake: Box<Wake>,
+    /// Whether answers are kept for the app (else only logged).
+    keep: bool,
+    /// A menu is in flight.
+    menu_open: AtomicBool,
+}
+
+impl Out {
+    fn lock(&self) -> MutexGuard<'_, Vec<(Ticket, Reply)>> {
+        self.replies.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push(&self, ticket: Ticket, reply: Reply) {
+        if !self.keep {
+            return;
+        }
+        let mut replies = self.lock();
+        let was_empty = replies.is_empty();
+        replies.push((ticket, reply));
+        drop(replies);
+        if was_empty {
+            (self.wake)();
+        }
+    }
+}
+
 struct Shared {
     book: Mutex<Book>,
-    wake: Box<dyn Fn() + Send + Sync>,
+    wake: Box<Wake>,
+    out: Arc<Out>,
     log: Box<Log>,
     hang_ms: AtomicU64,
+    /// Environment variables set for helpers on top of this process's (tests only).
+    env: Mutex<Vec<(String, String)>>,
 }
 
 #[derive(Default)]
@@ -229,13 +467,69 @@ struct Book {
 }
 
 struct Pending {
+    /// When it was written, or came to the front of the line, whichever is later.
     since: Instant,
     kind: Kind,
 }
 
+/// What a request in flight was, enough to answer it.
 enum Kind {
-    Icon { path: String, px: u32 },
-    Open,
+    Icon {
+        path: String,
+        px: u32,
+    },
+    Open(Ticket),
+    Prepare,
+    Menu(Ticket),
+    Verb(Ticket),
+    #[cfg(debug_assertions)]
+    Verbs(Ticket),
+    #[cfg(debug_assertions)]
+    TestWindow(Ticket),
+}
+
+impl Kind {
+    fn of(job: &Job) -> Kind {
+        let t = job.ticket;
+        match &job.request {
+            Request::Icon { path, px } => Kind::Icon {
+                path: path.clone(),
+                px: *px,
+            },
+            Request::Open { .. } => Kind::Open(t),
+            Request::Prepare { .. } => Kind::Prepare,
+            Request::Menu { .. } => Kind::Menu(t),
+            Request::Verb { .. } => Kind::Verb(t),
+            #[cfg(debug_assertions)]
+            Request::Verbs { .. } => Kind::Verbs(t),
+            #[cfg(debug_assertions)]
+            Request::TestWindow { .. } => Kind::TestWindow(t),
+        }
+    }
+
+    /// Whether [`HANG`] applies: requests that wait for the user have no limit.
+    fn hangs(&self) -> bool {
+        match self {
+            Kind::Icon { .. } | Kind::Prepare => true,
+            #[cfg(debug_assertions)]
+            Kind::Verbs(_) | Kind::TestWindow(_) => true,
+            Kind::Open(_) | Kind::Menu(_) | Kind::Verb(_) => false,
+        }
+    }
+
+    /// Whether the request shows UI, so its helper may need to come to the front.
+    fn shows_ui(&self) -> bool {
+        matches!(self, Kind::Open(_) | Kind::Menu(_) | Kind::Verb(_))
+    }
+}
+
+/// How the dispatcher should wait for its next request.
+enum InFlight {
+    Nothing,
+    /// Only requests with no hang limit at the front.
+    Unlimited,
+    /// The front request has waited this long.
+    Waited(Duration),
 }
 
 impl Shared {
@@ -265,21 +559,14 @@ impl Shared {
 
     /// Records a request about to be written to helper `generation`. False if that helper has
     /// died meanwhile.
-    fn push(&self, generation: u64, request: &Request) -> bool {
+    fn push(&self, generation: u64, job: &Job) -> bool {
         let mut book = self.book();
         if book.live != Some(generation) {
             return false;
         }
-        let kind = match request {
-            Request::Icon { path, px } => Kind::Icon {
-                path: path.clone(),
-                px: *px,
-            },
-            Request::Open { .. } => Kind::Open,
-        };
         book.pending.push_back(Pending {
             since: Instant::now(),
-            kind,
+            kind: Kind::of(job),
         });
         true
     }
@@ -293,13 +580,17 @@ impl Shared {
         }
     }
 
-    /// How long the oldest request in flight to helper `generation` has waited.
-    fn oldest_wait(&self, generation: u64) -> Option<Duration> {
+    /// What is in flight to helper `generation`, for the watchdog.
+    fn in_flight(&self, generation: u64) -> InFlight {
         let book = self.book();
         if book.live != Some(generation) {
-            return None;
+            return InFlight::Nothing;
         }
-        book.pending.front().map(|p| p.since.elapsed())
+        match book.pending.front() {
+            None => InFlight::Nothing,
+            Some(p) if p.kind.hangs() => InFlight::Waited(p.since.elapsed()),
+            Some(_) => InFlight::Unlimited,
+        }
     }
 
     /// A reply from helper `generation`. Err when it doesn't match what was asked: the helper
@@ -310,18 +601,32 @@ impl Shared {
             return Err(());
         }
         let was_empty = book.replies.is_empty();
-        let failed_open = match (book.pending.pop_front().map(|p| p.kind), reply) {
-            (Some(Kind::Icon { path, px }), Reply::Icon(icon)) => {
-                book.replies.push(IconReply { path, px, icon });
-                None
-            }
-            (Some(Kind::Open), Reply::Opened(result)) => result.err(),
-            _ => return Err(()),
+        let Some(front) = book.pending.pop_front() else {
+            return Err(());
         };
+        // The next in line starts its wait now: it waited behind this one, not on the helper.
+        if let Some(next) = book.pending.front_mut() {
+            next.since = Instant::now();
+        }
+        let mut out = None;
+        match (front.kind, reply) {
+            (Kind::Icon { path, px }, Reply::Icon(icon)) => {
+                book.replies.push(IconReply { path, px, icon });
+            }
+            (Kind::Open(t), reply @ Reply::Opened(_)) => out = Some((t, reply)),
+            (Kind::Prepare, Reply::Prepared) => {}
+            (Kind::Menu(t), reply @ Reply::Menu(_)) => out = Some((t, reply)),
+            (Kind::Verb(t), reply @ Reply::Verb(_)) => out = Some((t, reply)),
+            #[cfg(debug_assertions)]
+            (Kind::Verbs(t), reply @ Reply::Verbs(_)) => out = Some((t, reply)),
+            #[cfg(debug_assertions)]
+            (Kind::TestWindow(t), reply @ Reply::TestWindow) => out = Some((t, reply)),
+            _ => return Err(()),
+        }
         let woke = was_empty && !book.replies.is_empty();
         drop(book);
-        if let Some(code) = failed_open {
-            (self.log)("Couldn't open an item.", Some(code));
+        if let Some((ticket, reply)) = out {
+            self.deliver(ticket, reply);
         }
         if woke {
             (self.wake)();
@@ -329,7 +634,37 @@ impl Shared {
         Ok(())
     }
 
-    /// Helper `generation` is gone: everything in flight to it is answered with no icon.
+    /// Hands an open or shell answer to the app, logging a failed open (with no path) and
+    /// noting a menu's end.
+    fn deliver(&self, ticket: Ticket, reply: Reply) {
+        match &reply {
+            Reply::Opened(Err(code)) if *code == HELPER_GONE => {
+                (self.log)("The shell helper stopped before opening an item.", None)
+            }
+            Reply::Opened(Err(code)) => (self.log)("Couldn't open an item.", Some(*code)),
+            Reply::Menu(_) => self.out.menu_open.store(false, Ordering::SeqCst),
+            _ => {}
+        }
+        self.out.push(ticket, reply);
+    }
+
+    /// The answer for a request its helper will never give: no icon, or an error.
+    fn failed(&self, kind: Kind) -> Option<(Ticket, Reply)> {
+        let gone = Err(HELPER_GONE);
+        Some(match kind {
+            Kind::Icon { .. } | Kind::Prepare => return None,
+            Kind::Open(t) => (t, Reply::Opened(gone)),
+            Kind::Menu(t) => (t, Reply::Menu(Err(HELPER_GONE))),
+            Kind::Verb(t) => (t, Reply::Verb(gone)),
+            #[cfg(debug_assertions)]
+            Kind::Verbs(t) => (t, Reply::Verbs(Err(HELPER_GONE))),
+            #[cfg(debug_assertions)]
+            Kind::TestWindow(_) => return None,
+        })
+    }
+
+    /// Helper `generation` is gone: everything in flight to it is answered with no icon or an
+    /// error.
     fn fail(&self, generation: u64) {
         let mut book = self.book();
         if book.live != Some(generation) {
@@ -338,7 +673,7 @@ impl Shared {
         book.live = None;
         book.pid = None;
         let was_empty = book.replies.is_empty();
-        let mut opens = 0;
+        let mut others = Vec::new();
         while let Some(p) = book.pending.pop_front() {
             match p.kind {
                 Kind::Icon { path, px } => book.replies.push(IconReply {
@@ -346,13 +681,13 @@ impl Shared {
                     px,
                     icon: None,
                 }),
-                Kind::Open => opens += 1,
+                kind => others.extend(self.failed(kind)),
             }
         }
         let woke = was_empty && !book.replies.is_empty();
         drop(book);
-        if opens > 0 {
-            (self.log)("The shell helper stopped before opening an item.", None);
+        for (ticket, reply) in others {
+            self.deliver(ticket, reply);
         }
         if woke {
             (self.wake)();
@@ -371,14 +706,14 @@ impl Shared {
     }
 
     /// Answers a request no helper will see.
-    fn give_up(&self, request: &Request) {
-        match request {
-            Request::Icon { path, px } => {
+    fn give_up(&self, job: &Job) {
+        match Kind::of(job) {
+            Kind::Icon { path, px } => {
                 let mut book = self.book();
                 let was_empty = book.replies.is_empty();
                 book.replies.push(IconReply {
-                    path: path.clone(),
-                    px: *px,
+                    path,
+                    px,
                     icon: None,
                 });
                 drop(book);
@@ -386,11 +721,40 @@ impl Shared {
                     (self.wake)();
                 }
             }
-            Request::Open { .. } => (self.log)(
-                "Couldn't open an item: the shell helper isn't running.",
-                None,
-            ),
+            Kind::Open(t) => {
+                (self.log)(
+                    "Couldn't open an item: the shell helper isn't running.",
+                    None,
+                );
+                self.out.push(t, Reply::Opened(Err(HELPER_GONE)));
+            }
+            kind => {
+                if let Some((ticket, reply)) = self.failed(kind) {
+                    self.deliver(ticket, reply);
+                }
+            }
         }
+    }
+
+    /// The environment block for a new helper: None to inherit this process's as it is.
+    fn env_block(&self) -> Option<Vec<u16>> {
+        let extra = self.env.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if extra.is_empty() {
+            return None;
+        }
+        let mut vars: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .filter(|(k, _)| !extra.iter().any(|(e, _)| e.eq_ignore_ascii_case(k)))
+            .collect();
+        vars.extend(extra);
+        vars.sort_by_key(|(k, _)| k.to_uppercase());
+        let mut block: Vec<u16> = Vec::new();
+        for (k, v) in vars {
+            block.extend(format!("{k}={v}").encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        Some(block)
     }
 }
 
@@ -414,31 +778,38 @@ impl Helper {
     }
 }
 
-fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Request>) {
+fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Job>) {
     // Made at the first start; closing it (when this thread ends) ends any helper left.
-    let mut job: Option<Option<OwnedHandle>> = None;
+    let mut job_object: Option<Option<OwnedHandle>> = None;
     let mut helper: Option<Helper> = None;
     let mut generation = 0u64;
     let mut start_failing = false;
     loop {
-        // With something in flight, wait no longer than until the oldest would count as
-        // stuck; with nothing in flight, just wait.
-        let waited = helper
+        // With something in flight that may hang, wait no longer than until it would count as
+        // stuck; with only requests that wait for the user, look again now and then; with
+        // nothing in flight, just wait.
+        let in_flight = helper
             .as_ref()
-            .and_then(|h| shared.oldest_wait(h.generation));
-        let request = match waited {
+            .map_or(InFlight::Nothing, |h| shared.in_flight(h.generation));
+        let wait = match in_flight {
+            InFlight::Nothing => None,
+            InFlight::Unlimited => Some(RECHECK),
+            InFlight::Waited(waited) => Some(shared.hang().saturating_sub(waited)),
+        };
+        let job = match wait {
             None => match queue.recv() {
                 Ok(r) => r,
                 Err(_) => break,
             },
-            Some(waited) => match queue.recv_timeout(shared.hang().saturating_sub(waited)) {
+            Some(wait) => match queue.recv_timeout(wait) {
                 Ok(r) => r,
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(h) = &helper
-                        && shared
-                            .oldest_wait(h.generation)
-                            .is_some_and(|w| w >= shared.hang())
+                        && matches!(
+                            shared.in_flight(h.generation),
+                            InFlight::Waited(w) if w >= shared.hang()
+                        )
                     {
                         (shared.log)("The shell helper stopped answering.", None);
                         shared.fail(h.generation);
@@ -464,14 +835,14 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Request>) {
             }
             if helper.is_none() {
                 generation += 1;
-                let job = job.get_or_insert_with(|| {
+                let job_object = job_object.get_or_insert_with(|| {
                     let made = make_job();
                     if let Err(code) = &made {
                         (shared.log)("Couldn't make the shell helper's job.", Some(*code));
                     }
                     made.ok()
                 });
-                match start(exe, job.as_ref()) {
+                match start(exe, job_object.as_ref(), shared.env_block()) {
                     Ok((started, stdout)) => {
                         start_failing = false;
                         let started = Helper {
@@ -504,15 +875,15 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Request>) {
                 }
             }
             let Some(h) = helper.as_mut() else { break };
-            if !shared.push(h.generation, &request) {
+            if !shared.push(h.generation, &job) {
                 continue; // died just now; the next attempt starts a new one
             }
-            if matches!(request, Request::Open { .. }) {
-                // So the opened app may come to the front.
+            if Kind::of(&job).shows_ui() {
+                // So the opened app, the menu or the dialog may come to the front.
                 // SAFETY: no preconditions.
                 unsafe { AllowSetForegroundWindow(h.pid) };
             }
-            match write_request(&mut h.stdin, &request) {
+            match write_request(&mut h.stdin, &job.request) {
                 Ok(()) => {
                     h.last_used = Instant::now();
                     answered = true;
@@ -531,11 +902,11 @@ fn dispatch(exe: &Path, shared: &Arc<Shared>, queue: Receiver<Request>) {
             }
         }
         if !answered {
-            shared.give_up(&request);
+            shared.give_up(&job);
         }
     }
-    // The client is gone: dropping `helper` closes its stdin and it exits; dropping `job`
-    // ends it if it hasn't.
+    // The client is gone: dropping `helper` closes its stdin and it exits; dropping
+    // `job_object` ends it if it hasn't.
     drop(helper);
 }
 
@@ -580,15 +951,22 @@ fn make_job() -> Result<OwnedHandle, u32> {
     Ok(job)
 }
 
-/// Starts `exe --shell-host` in `exe`'s folder, with anonymous pipes for its stdin and
-/// stdout, no console window and no busy cursor, suspended until it is in `job`. Only the
-/// child's two pipe ends are inherited, by an explicit handle list; the parent's copies of
-/// them are closed here. Returns the helper (its stdin's write end) and its stdout's read
-/// end, or a Win32 error code.
-fn start(exe: &Path, job: Option<&OwnedHandle>) -> Result<(Helper, File), u32> {
+/// Starts `exe --shell-host --parent <this pid>` in `exe`'s folder, with anonymous pipes for
+/// its stdin and stdout, no console window and no busy cursor, suspended until it is in
+/// `job`. `env` is its environment block, or None for this process's. Only the child's two
+/// pipe ends are inherited, by an explicit handle list; the parent's copies of them are
+/// closed here. Returns the helper (its stdin's write end) and its stdout's read end, or a
+/// Win32 error code.
+fn start(
+    exe: &Path,
+    job: Option<&OwnedHandle>,
+    env: Option<Vec<u16>>,
+) -> Result<(Helper, File), u32> {
+    // SAFETY: no preconditions.
+    let parent = unsafe { GetCurrentProcessId() };
     let mut line: Vec<u16> = quote(exe.as_os_str())
         .into_iter()
-        .chain(format!(" {VERB}").encode_utf16())
+        .chain(format!(" {VERB} --parent {parent}").encode_utf16())
         .chain(Some(0))
         .collect();
     let folder: Option<Vec<u16>> = exe
@@ -624,8 +1002,11 @@ fn start(exe: &Path, job: Option<&OwnedHandle>) -> Result<(Helper, File), u32> {
                 ptr::null(),
                 ptr::null(),
                 1,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
-                ptr::null(),
+                CREATE_NO_WINDOW
+                    | CREATE_SUSPENDED
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT,
+                env.as_ref().map_or(ptr::null(), |e| e.as_ptr().cast()),
                 folder.as_ref().map_or(ptr::null(), |f| f.as_ptr()),
                 &si.StartupInfo,
                 &mut pi,

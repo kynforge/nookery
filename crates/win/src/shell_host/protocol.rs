@@ -11,6 +11,22 @@
 //! | `1`, `1`, width `u32`, height `u32`, pixels   | `Reply::Icon(Some(..))`       |
 //! | `2`, `0`                                      | `Reply::Opened(Ok(()))`       |
 //! | `2`, `1`, Win32 error `u32`                   | `Reply::Opened(Err(code))`    |
+//! | `3`, paths                                    | `Request::Prepare`            |
+//! | `4`, x `i32`, y `i32`, extended `u8`, paths, extras | `Request::Menu`         |
+//! | `5`, verb `u8`, path (UTF-8, the rest)        | `Request::Verb`               |
+//! | `6`, paths                                    | `Request::Verbs` (debug)      |
+//! | `7`, milliseconds `u32`                       | `Request::TestWindow` (debug) |
+//! | `3`, `0`                                      | `Reply::Prepared`             |
+//! | `4`, `0`, outcome `u8` (then id `u16` for `3`) | `Reply::Menu(Ok(..))`        |
+//! | `4`, `1`, Win32 error `u32`                   | `Reply::Menu(Err(code))`      |
+//! | `5`, `0` / `5`, `1`, Win32 error `u32`        | `Reply::Verb(..)`             |
+//! | `6`, `0`, strings / `6`, `1`, error `u32`     | `Reply::Verbs(..)` (debug)    |
+//! | `7`, `0`                                      | `Reply::TestWindow` (debug)   |
+//!
+//! A string inside a body is its UTF-8 length as a `u32`, then its bytes; a list of them
+//! (`paths`, `strings`) is their count as a `u32`, then each. `extras` is a count `u32`, then
+//! for each an id `u16`, default `u8` and a string. Verbs: `0` RunAs, `1` OpenWith, `2`
+//! Properties, `3` ShowTarget. Outcomes: `0` Dismissed, `1` Ran, `2` Rename, `3` Extra.
 //!
 //! Integers are little-endian; pixels are `width * height * 4` bytes, premultiplied BGRA, top
 //! row first. The helper answers each request with one reply, in the order they came, so
@@ -24,6 +40,13 @@ pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 const ICON: u8 = 1;
 const OPEN: u8 = 2;
+const PREPARE: u8 = 3;
+const MENU: u8 = 4;
+const VERB: u8 = 5;
+#[cfg(debug_assertions)]
+const VERBS: u8 = 6;
+#[cfg(debug_assertions)]
+const TEST_WINDOW: u8 = 7;
 
 /// What the client asks the helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,14 +55,101 @@ pub enum Request {
     Icon { path: String, px: u32 },
     /// Opens `path` as a double-click in Explorer would.
     Open { path: String },
+    /// Builds Explorer's menu for `paths` and throws it away, so the next one is warm: the
+    /// shell add-ons it loads stay loaded in the helper.
+    Prepare { paths: Vec<String> },
+    /// Explorer's menu for `paths` (all in one folder) at `at`, in physical screen pixels,
+    /// with `extras` on top and then a separator. `extended` adds the Shift+right-click verbs.
+    Menu {
+        paths: Vec<String>,
+        at: (i32, i32),
+        extended: bool,
+        extras: Vec<Extra>,
+    },
+    /// One of the verbs Nookery's own menu lines run.
+    Verb { path: String, verb: Verb },
+    /// Development builds only, for tests: the canonical verbs Explorer's menu offers for
+    /// `paths`, top level only.
+    #[cfg(debug_assertions)]
+    Verbs { paths: Vec<String> },
+    /// Development builds only, for tests: opens a plain visible window of the helper's own
+    /// (1 by 1 pixel, off screen) that closes itself after `ms`.
+    #[cfg(debug_assertions)]
+    TestWindow { ms: u32 },
 }
 
-/// The helper's answer to one request.
+/// One of Nookery's own lines on top of Explorer's menu. `id` is 1 to
+/// [`MAX_EXTRA_ID`]; the helper leaves out a line with any other id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extra {
+    pub id: u16,
+    pub text: String,
+    /// Drawn bold, as the line a double-click runs.
+    pub default: bool,
+}
+
+/// The highest id an [`Extra`] may have: Explorer's own commands start at 1000.
+pub const MAX_EXTRA_ID: u16 = 999;
+
+/// What [`Request::Verb`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    /// Open as administrator (`runas`).
+    RunAs,
+    /// "Open with…": Windows' app chooser (`openas`).
+    OpenWith,
+    /// Explorer's Properties sheet.
+    Properties,
+    /// A shortcut's target, selected in Explorer.
+    ShowTarget,
+}
+
+/// How a menu ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuOutcome {
+    /// One of Nookery's own lines, by its id.
+    Extra(u16),
+    /// Explorer's "Rename", which Nookery does itself.
+    Rename,
+    /// Explorer ran the command picked.
+    Ran,
+    /// Nothing was picked.
+    Dismissed,
+}
+
+/// The helper's answer to one request. Each `Err` holds a Win32 error code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Icon(Option<IconPixels>),
-    /// `Err` holds a Win32 error code.
     Opened(Result<(), u32>),
+    Prepared,
+    Menu(Result<MenuOutcome, u32>),
+    Verb(Result<(), u32>),
+    #[cfg(debug_assertions)]
+    Verbs(Result<Vec<String>, u32>),
+    #[cfg(debug_assertions)]
+    TestWindow,
+}
+
+impl Verb {
+    fn code(self) -> u8 {
+        match self {
+            Verb::RunAs => 0,
+            Verb::OpenWith => 1,
+            Verb::Properties => 2,
+            Verb::ShowTarget => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> io::Result<Verb> {
+        Ok(match code {
+            0 => Verb::RunAs,
+            1 => Verb::OpenWith,
+            2 => Verb::Properties,
+            3 => Verb::ShowTarget,
+            _ => return Err(invalid("an unknown verb")),
+        })
+    }
 }
 
 pub fn write_request(w: &mut impl Write, request: &Request) -> io::Result<()> {
@@ -53,6 +163,43 @@ pub fn write_request(w: &mut impl Write, request: &Request) -> io::Result<()> {
         Request::Open { path } => {
             body.push(OPEN);
             body.extend(path.as_bytes());
+        }
+        Request::Prepare { paths } => {
+            body.push(PREPARE);
+            put_strs(&mut body, paths)?;
+        }
+        Request::Menu {
+            paths,
+            at,
+            extended,
+            extras,
+        } => {
+            body.push(MENU);
+            body.extend(at.0.to_le_bytes());
+            body.extend(at.1.to_le_bytes());
+            body.push(u8::from(*extended));
+            put_strs(&mut body, paths)?;
+            put_len(&mut body, extras.len())?;
+            for extra in extras {
+                body.extend(extra.id.to_le_bytes());
+                body.push(u8::from(extra.default));
+                put_str(&mut body, &extra.text)?;
+            }
+        }
+        Request::Verb { path, verb } => {
+            body.push(VERB);
+            body.push(verb.code());
+            body.extend(path.as_bytes());
+        }
+        #[cfg(debug_assertions)]
+        Request::Verbs { paths } => {
+            body.push(VERBS);
+            put_strs(&mut body, paths)?;
+        }
+        #[cfg(debug_assertions)]
+        Request::TestWindow { ms } => {
+            body.push(TEST_WINDOW);
+            body.extend(ms.to_le_bytes());
         }
     }
     write_frame(w, body)
@@ -75,8 +222,45 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<Request>> {
         OPEN => Request::Open {
             path: b.rest_str()?,
         },
+        PREPARE => Request::Prepare { paths: b.strs()? },
+        MENU => {
+            let at = (b.i32()?, b.i32()?);
+            let extended = b.bool()?;
+            let paths = b.strs()?;
+            let count = b.u32()? as usize;
+            let mut extras = Vec::with_capacity(count.min(64));
+            for _ in 0..count {
+                let id = b.u16()?;
+                let default = b.bool()?;
+                extras.push(Extra {
+                    id,
+                    text: b.str()?,
+                    default,
+                });
+            }
+            Request::Menu {
+                paths,
+                at,
+                extended,
+                extras,
+            }
+        }
+        VERB => {
+            let verb = Verb::from_code(b.u8()?)?;
+            Request::Verb {
+                path: b.rest_str()?,
+                verb,
+            }
+        }
+        #[cfg(debug_assertions)]
+        VERBS => Request::Verbs { paths: b.strs()? },
+        #[cfg(debug_assertions)]
+        TEST_WINDOW => Request::TestWindow { ms: b.u32()? },
         _ => return Err(invalid("an unknown request")),
     };
+    if !b.0.is_empty() {
+        return Err(invalid("a request with bytes left over"));
+    }
     Ok(Some(request))
 }
 
@@ -102,6 +286,40 @@ pub fn write_reply(w: &mut impl Write, reply: &Reply) -> io::Result<()> {
             body.extend([OPEN, 1]);
             body.extend(code.to_le_bytes());
         }
+        Reply::Prepared => body.extend([PREPARE, 0]),
+        Reply::Menu(Ok(outcome)) => {
+            body.extend([MENU, 0]);
+            match outcome {
+                MenuOutcome::Dismissed => body.push(0),
+                MenuOutcome::Ran => body.push(1),
+                MenuOutcome::Rename => body.push(2),
+                MenuOutcome::Extra(id) => {
+                    body.push(3);
+                    body.extend(id.to_le_bytes());
+                }
+            }
+        }
+        Reply::Menu(Err(code)) => {
+            body.extend([MENU, 1]);
+            body.extend(code.to_le_bytes());
+        }
+        Reply::Verb(Ok(())) => body.extend([VERB, 0]),
+        Reply::Verb(Err(code)) => {
+            body.extend([VERB, 1]);
+            body.extend(code.to_le_bytes());
+        }
+        #[cfg(debug_assertions)]
+        Reply::Verbs(Ok(verbs)) => {
+            body.extend([VERBS, 0]);
+            put_strs(&mut body, verbs)?;
+        }
+        #[cfg(debug_assertions)]
+        Reply::Verbs(Err(code)) => {
+            body.extend([VERBS, 1]);
+            body.extend(code.to_le_bytes());
+        }
+        #[cfg(debug_assertions)]
+        Reply::TestWindow => body.extend([TEST_WINDOW, 0]),
     }
     write_frame(w, body)
 }
@@ -128,6 +346,23 @@ pub fn read_reply(r: &mut impl Read) -> io::Result<Option<Reply>> {
         }
         (OPEN, 0) => Reply::Opened(Ok(())),
         (OPEN, 1) => Reply::Opened(Err(b.u32()?)),
+        (PREPARE, 0) => Reply::Prepared,
+        (MENU, 0) => Reply::Menu(Ok(match b.u8()? {
+            0 => MenuOutcome::Dismissed,
+            1 => MenuOutcome::Ran,
+            2 => MenuOutcome::Rename,
+            3 => MenuOutcome::Extra(b.u16()?),
+            _ => return Err(invalid("an unknown menu outcome")),
+        })),
+        (MENU, 1) => Reply::Menu(Err(b.u32()?)),
+        (VERB, 0) => Reply::Verb(Ok(())),
+        (VERB, 1) => Reply::Verb(Err(b.u32()?)),
+        #[cfg(debug_assertions)]
+        (VERBS, 0) => Reply::Verbs(Ok(b.strs()?)),
+        #[cfg(debug_assertions)]
+        (VERBS, 1) => Reply::Verbs(Err(b.u32()?)),
+        #[cfg(debug_assertions)]
+        (TEST_WINDOW, 0) => Reply::TestWindow,
         _ => return Err(invalid("an unknown reply")),
     };
     if !b.0.is_empty() {
@@ -179,6 +414,27 @@ fn read_frame(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(body))
 }
 
+fn put_len(body: &mut Vec<u8>, len: usize) -> io::Result<()> {
+    let len = u32::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a message too long to send"))?;
+    body.extend(len.to_le_bytes());
+    Ok(())
+}
+
+fn put_str(body: &mut Vec<u8>, s: &str) -> io::Result<()> {
+    put_len(body, s.len())?;
+    body.extend(s.as_bytes());
+    Ok(())
+}
+
+fn put_strs(body: &mut Vec<u8>, list: &[String]) -> io::Result<()> {
+    put_len(body, list.len())?;
+    for s in list {
+        put_str(body, s)?;
+    }
+    Ok(())
+}
+
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
 }
@@ -198,6 +454,40 @@ impl<'a> Body<'a> {
 
     fn u8(&mut self) -> io::Result<u8> {
         Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> io::Result<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn i32(&mut self) -> io::Result<i32> {
+        Ok(self.u32()? as i32)
+    }
+
+    fn bool(&mut self) -> io::Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid("a flag that isn't 0 or 1")),
+        }
+    }
+
+    /// A length-prefixed string.
+    fn str(&mut self) -> io::Result<String> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| invalid("a string that isn't UTF-8"))
+    }
+
+    /// A count, then that many length-prefixed strings. The count is checked against the
+    /// bytes left (each string takes at least 4), so a bad count allocates nothing.
+    fn strs(&mut self) -> io::Result<Vec<String>> {
+        let count = self.u32()? as usize;
+        if count > self.0.len() / 4 {
+            return Err(invalid("a message cut short"));
+        }
+        (0..count).map(|_| self.str()).collect()
     }
 
     fn u32(&mut self) -> io::Result<u32> {
