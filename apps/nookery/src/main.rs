@@ -35,6 +35,15 @@ fn main() -> ExitCode {
         return exit_code(code);
     }
 
+    // Development builds only, for tests: whether the embedded manifest made this process
+    // Per-Monitor v2. Prints `per-monitor-v2` or `other`.
+    #[cfg(debug_assertions)]
+    if args.first().map(String::as_str) == Some("--dpi-awareness") {
+        let v2 = nookery_win::displays::is_per_monitor_v2();
+        println!("{}", if v2 { "per-monitor-v2" } else { "other" });
+        return ExitCode::SUCCESS;
+    }
+
     // When the installer starts Nookery to install, update or uninstall it, Velopack handles
     // that here and exits. Uninstalling puts everything back on the desktop, so no file is
     // left hidden by an app that's gone. Updates are applied only when Nookery asks, never on
@@ -62,27 +71,27 @@ fn normal_start() -> i32 {
         eprintln!("A development build of Nookery needs NOOKERY_SANDBOX.");
         return 1;
     }
-    let lock = nookery_win::instance::Instance::acquire(&places::instance_name(), || {}, || {});
-    // Another copy is running and has been asked to show itself.
-    if let Ok(None) = lock {
-        return 0;
-    }
-    // Checked before the engine reads or writes anything, and before any log line.
+    // Checked before the lock is taken, so a copy stopped here (with its message box up)
+    // never blocks release-all or ignores another start's request to show itself; and before
+    // the engine reads or writes anything, and before any log line. It only looks for a folder.
     if places::old_nooks_installed() {
         tell_old_nooks_is_installed();
         return 2;
     }
-    let _instance = match lock {
-        Ok(Some(instance)) => instance,
-        Ok(None) => return 0,
-        Err(e) => {
-            log::report(
-                "Couldn't take the single-instance lock.",
-                e.raw_os_error().map(|c| c as u32),
-            );
-            return 1;
-        }
-    };
+    // Held until this returns; `app::run` keeps it for the life of the app.
+    let _instance =
+        match nookery_win::instance::Instance::acquire(&places::instance_name(), || {}, || {}) {
+            Ok(Some(instance)) => instance,
+            // Another copy is running and has been asked to show itself.
+            Ok(None) => return 0,
+            Err(e) => {
+                log::report(
+                    "Couldn't take the single-instance lock.",
+                    e.raw_os_error().map(|c| c as u32),
+                );
+                return 1;
+            }
+        };
     0
 }
 
@@ -98,11 +107,11 @@ fn tell_old_nooks_is_installed() {
             .chain(std::iter::once(0))
             .collect::<Vec<u16>>()
     };
-    let text = wide(
-        "Nooks 0.1.4 is still installed, and it looks after your desktop until it's          uninstalled. Nookery hasn't changed anything.
-
-Uninstall Nooks, then start          Nookery again.",
-    );
+    let text = wide(concat!(
+        "Nooks 0.1.4 is still installed, and it looks after your desktop until it's ",
+        "uninstalled. Nookery hasn't changed anything.\n\nUninstall Nooks, then start ",
+        "Nookery again.",
+    ));
     let caption = wide("Nookery");
     unsafe {
         MessageBoxW(

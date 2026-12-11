@@ -197,19 +197,25 @@ struct Running {
     slot: std::sync::Arc<std::sync::Mutex<Option<Instance>>>,
     shown: mpsc::Receiver<()>,
     exited: mpsc::Receiver<()>,
+    /// Whether `watched` was still hidden when the copy was asked to exit.
+    hidden_at_exit: mpsc::Receiver<bool>,
 }
 
-fn running_copy(sb: &TempDir, closes: bool) -> Running {
+fn running_copy(sb: &TempDir, closes: bool, watched: Option<String>) -> Running {
     let slot: std::sync::Arc<std::sync::Mutex<Option<Instance>>> = Default::default();
     let in_exit = slot.clone();
     let (shown_tx, shown) = mpsc::channel();
     let (exited_tx, exited) = mpsc::channel();
+    let (hidden_tx, hidden_at_exit) = mpsc::channel();
     let held = Instance::acquire(
         &instance::sandbox_name(sb.path()),
         move || {
             let _ = shown_tx.send(());
         },
         move || {
+            if let Some(path) = &watched {
+                let _ = hidden_tx.send(hider::is_hidden(path));
+            }
             let _ = exited_tx.send(());
             if closes {
                 in_exit.lock().unwrap().take();
@@ -223,6 +229,7 @@ fn running_copy(sb: &TempDir, closes: bool) -> Running {
         slot,
         shown,
         exited,
+        hidden_at_exit,
     }
 }
 
@@ -246,11 +253,13 @@ fn release_all_closes_a_running_copy_first() {
         &HiddenJournal::empty().with(&a, "n", None),
     )
     .unwrap();
-    let running = running_copy(&sb, true);
+    let running = running_copy(&sb, true, Some(a.clone()));
 
     assert_eq!(nookery(&sb, &["--release-all"]).code(), Some(0));
 
     running.exited.recv_timeout(WAIT).expect("asked to exit");
+    // The copy was closed before anything was shown.
+    assert!(running.hidden_at_exit.recv_timeout(WAIT).unwrap());
     assert!(running.slot.lock().unwrap().is_none());
     assert!(!hider::is_hidden(&a));
     assert!(load_layout(&sb).nooks.is_empty());
@@ -274,7 +283,7 @@ fn release_all_changes_nothing_when_a_running_copy_wont_close() {
         &HiddenJournal::empty().with(&a, "n", None),
     )
     .unwrap();
-    let running = running_copy(&sb, false);
+    let running = running_copy(&sb, false, None);
 
     assert_eq!(nookery(&sb, &["--release-all"]).code(), Some(1));
 
@@ -287,7 +296,7 @@ fn release_all_changes_nothing_when_a_running_copy_wont_close() {
 #[test]
 fn a_second_start_asks_the_running_copy_to_show_itself_and_exits() {
     let sb = sandbox();
-    let running = running_copy(&sb, true);
+    let running = running_copy(&sb, true, None);
 
     assert_eq!(nookery(&sb, &[]).code(), Some(0));
 
@@ -330,4 +339,15 @@ fn a_start_while_old_nooks_is_installed_starts_nothing_and_exits_2() {
 
     assert_eq!(status.code(), Some(2));
     assert!(!sb.path().join("data").exists());
+}
+
+#[test]
+fn the_built_exe_runs_per_monitor_v2() {
+    let out = Command::new(env!("CARGO_BIN_EXE_nookery"))
+        .arg("--dpi-awareness")
+        .output()
+        .expect("run nookery.exe");
+
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "per-monitor-v2");
 }

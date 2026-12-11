@@ -135,10 +135,15 @@ pub fn close_running(name: &str, wait: Duration) -> io::Result<Option<InstanceGu
 }
 
 /// The instance name for a sandbox run: its own per sandbox folder, so sandbox runs never
-/// meet the real Nookery or each other. Stable for a folder whatever its case.
+/// meet the real Nookery or each other. Stable for a folder however it's written: relative or
+/// absolute, any case, with or without a trailing separator.
 pub fn sandbox_name(sandbox: &Path) -> String {
+    let absolute = std::path::absolute(sandbox).unwrap_or_else(|_| sandbox.to_path_buf());
+    let text = absolute
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
     // FNV-1a, 64-bit: the same in every build, so tests can work out a copy's name.
-    let text = sandbox.to_string_lossy().to_lowercase();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.bytes() {
         hash ^= u64::from(byte);
@@ -195,23 +200,44 @@ fn take(name: &str) -> io::Result<Option<Held>> {
 
 impl Held {
     /// Waits for show and exit requests until `stop` is set, then releases the lock. Exit is
-    /// passed on once, as 0.1.4 did.
+    /// passed on once, as 0.1.4 did. The lock lasts exactly as long as the `Instance`: a
+    /// callback that panics, or a wait that fails, never lets it go early, or a second copy
+    /// or a release could start beside a running engine.
     fn watch(self, stop: &Handle, on_show: &dyn Fn(), on_exit: &dyn Fn()) {
         let mut exit_pending = true;
         loop {
             let handles = [stop.0, self.show.0, self.exit.0];
             let count = if exit_pending { 3 } else { 2 };
             match unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) } {
-                w if w == WAIT_OBJECT_0 + 1 => on_show(),
+                WAIT_OBJECT_0 => break,
+                w if w == WAIT_OBJECT_0 + 1 => guarded(on_show),
                 w if w == WAIT_OBJECT_0 + 2 => {
                     exit_pending = false;
-                    on_exit();
+                    guarded(on_exit);
                 }
-                // Stop, or a wait that failed: either way, let the lock go.
-                _ => break,
+                // The wait failed: requests can't be watched any more, but the lock is kept
+                // until the `Instance` drops.
+                _ => {
+                    wait_for_stop(stop);
+                    break;
+                }
             }
         }
         unsafe { ReleaseMutex(self.mutex.0) };
+    }
+}
+
+/// Runs a callback, keeping a panic in it from ending the waiting thread (which would leave
+/// the lock abandoned, so free, while this copy runs on).
+fn guarded(callback: &dyn Fn()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback));
+}
+
+/// Blocks until `stop` is set. Should even that wait fail, it tries again a little later: this
+/// runs only after something has already gone wrong, so the polling costs nothing normally.
+fn wait_for_stop(stop: &Handle) {
+    while unsafe { WaitForSingleObject(stop.0, INFINITE) } != WAIT_OBJECT_0 {
+        thread::sleep(Duration::from_millis(100));
     }
 }
 

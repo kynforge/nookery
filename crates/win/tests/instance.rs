@@ -137,3 +137,44 @@ fn sandbox_names_differ_by_sandbox_and_are_stable() {
         instance::sandbox_name(std::path::Path::new(r"c:\TEMP\one"))
     );
 }
+
+#[test]
+fn sandbox_names_ignore_a_trailing_separator() {
+    let plain = instance::sandbox_name(std::path::Path::new(r"C:\sb"));
+    assert_eq!(
+        plain,
+        instance::sandbox_name(std::path::Path::new(r"C:\sb\"))
+    );
+    assert_eq!(
+        plain,
+        instance::sandbox_name(std::path::Path::new("C:/sb/"))
+    );
+}
+
+#[test]
+fn a_panicking_callback_keeps_the_lock() {
+    let name = unique("panic");
+    let (shown, was_shown) = mpsc::channel();
+    let first = Instance::acquire(
+        &name,
+        move || {
+            shown.send(()).unwrap();
+            panic!("a callback that fails");
+        },
+        || {},
+    )
+    .unwrap()
+    .unwrap();
+
+    assert!(Instance::acquire(&name, || {}, || {}).unwrap().is_none());
+    was_shown.recv_timeout(WAIT).unwrap();
+    // Still held after the panic: another start is refused and the release times out.
+    assert!(Instance::acquire(&name, || {}, || {}).unwrap().is_none());
+    assert!(
+        instance::close_running(&name, Duration::from_millis(200))
+            .unwrap()
+            .is_none()
+    );
+    drop(first);
+    assert!(Instance::acquire(&name, || {}, || {}).unwrap().is_some());
+}

@@ -38,6 +38,9 @@ pub fn run(deadline: Option<Duration>) -> i32 {
         "Putting everything back on the desktop (--release-all)."
     });
 
+    // No 0.1.4 guard here, on purpose: a release only shows items listed in Nookery's own
+    // journal, which is safe whether or not 0.1.4 is installed.
+    //
     // Held to the end, so no copy starts while items are being shown.
     let _lock = match instance::close_running(&places::instance_name(), CLOSE_WAIT) {
         Ok(Some(lock)) => lock,
