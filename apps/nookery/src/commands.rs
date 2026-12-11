@@ -9,79 +9,31 @@
 //!   with a fresh one after each change.
 //! - [`TidyPlan`]: what "Tidy my desktop" would do, from `App::tidy_plan`, for its preview.
 //!
-//! Until the UI process exists, "Tidy my desktop…" shows a task dialog with the words below
-//! ([`tidy_question`], [`tidy_done`]), as 0.1.4's `TidyWindow` worded it.
+//! These are `nookery_ipc`'s types, re-exported: the UI process sends and reads the same ones.
+//!
+//! When the UI process can't be started, "Tidy my desktop…" falls back to a task dialog with
+//! the words below ([`tidy_question`], [`tidy_done`]), as 0.1.4's `TidyWindow` worded it,
+//! until the UI plan's Task 8 removes it.
 
-use nookery_core::model::{Category, NookKind, Settings};
 use nookery_core::tidy;
 
-/// What a person can ask the app for.
-// The UI plan's pipe sends the variants nothing here builds in a release build yet.
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq)]
-pub enum Command {
-    /// A new empty nook, with its title's editor open.
-    NewNook,
-    /// Windows' folder picker (in the shell helper), then a folder view of the folder picked.
-    NewFolderView,
-    RenameNook {
-        id: String,
-        title: String,
-    },
-    /// Asks inside the nook first ("Delete this nook?").
-    DeleteNook {
-        id: String,
-    },
-    /// Opens "Tidy my desktop" (its preview, then the tidy and an undo). A task dialog until
-    /// the UI plan's Tidy window replaces it.
-    OpenTidy,
-    /// Tidies at once, with no preview: what the preview's "Tidy my desktop" button does.
-    Tidy,
-    /// Undoes the last Tidy, while its layout is still kept (until the next Tidy or exit).
-    UndoTidy,
-    /// Shows everything and empties the layout; Nookery keeps running.
-    ReleaseEverything,
-    /// Saves the settings and applies them at once.
-    SetSettings(Settings),
-    /// "Hide nooks" or "Show nooks".
-    ToggleHidden,
-    Exit,
-}
+pub use nookery_ipc::{
+    Command, NookChange, NookColour, NookSummary, Outcome, SettingChange, Status, TidyPlan,
+    WindowRequest,
+};
 
-/// What a [`Command`] came to.
-// The UI plan's pipe reads the variants nothing here looks at yet.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Done,
-    /// Something of its own is showing (the folder picker, the Tidy dialog, the "Delete this
-    /// nook?" notice): its answer comes later.
-    Started,
-    /// Tidy found nothing loose.
-    NothingToDo,
-    /// UndoTidy with no Tidy to undo: none yet, or something changed since.
-    NoUndo,
-    /// Shared shortcuts stayed in their nook: Windows didn't give its OK to show them.
-    SharedStayPut,
-    /// Every nook went, but some hidden item couldn't be reached to show it yet.
-    NotAllBack,
-    /// Not done, and why (no such nook, no monitor, closing).
-    Refused(&'static str),
-}
-
+/// Development builds: the test message's answer for this outcome.
 #[cfg(any(debug_assertions, feature = "measure"))]
-impl Outcome {
-    /// Development builds: the test message's answer for this outcome.
-    pub fn test_code(self) -> isize {
-        match self {
-            Outcome::Done => 0,
-            Outcome::Started => 1,
-            Outcome::NothingToDo => 2,
-            Outcome::NoUndo => 3,
-            Outcome::SharedStayPut => 4,
-            Outcome::NotAllBack => 5,
-            Outcome::Refused(_) => 6,
-        }
+pub fn outcome_test_code(outcome: &Outcome) -> isize {
+    match outcome {
+        Outcome::Done => 0,
+        Outcome::Started => 1,
+        Outcome::NothingToDo => 2,
+        Outcome::NoUndo => 3,
+        Outcome::SharedStayPut => 4,
+        Outcome::NotAllBack => 5,
+        Outcome::Refused(_) => 6,
+        Outcome::Unknown => 7,
     }
 }
 
@@ -89,75 +41,31 @@ impl Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListenerId(pub u64);
 
-/// One nook, as Settings lists it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct NookSummary {
-    pub id: String,
-    pub title: String,
-    pub kind: NookKind,
-    /// The items it shows: a group's own, or what a folder view's folder holds.
-    pub items: usize,
-}
-
-/// What Settings shows (0.1.4's `NookManager` properties it read).
-// Read by the test switches now, and by the UI plan's Settings window.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq)]
-pub struct Status {
-    pub nooks: Vec<NookSummary>,
-    /// Items in group nooks.
-    pub claimed: usize,
-    /// Desktop items in no nook.
-    pub loose: usize,
-    /// Of those, the ones shared with everyone on the PC.
-    pub shared_loose: usize,
-    /// Items Nookery hid that are in no nook and couldn't be shown again.
-    pub stuck: usize,
-    pub settings: Settings,
-    /// Explorer shows hidden files, so a nook's items still show on the desktop, faded.
-    pub shows_hidden_files: bool,
-    pub nooks_hidden: bool,
-    /// The last Tidy can still be undone (nothing changed since).
-    pub can_undo: bool,
-}
-
+/// Development builds, for tests: the counts on one line, then `title|kind|items` for each
+/// nook.
 #[cfg(debug_assertions)]
-impl Status {
-    /// Development builds, for tests: the counts on one line, then `title|kind|items` for
-    /// each nook.
-    pub fn test_line(&self) -> String {
-        let mut text = format!(
-            "nooks={} claimed={} loose={} shared_loose={} stuck={} hidden={} quick_hide={} keep_tidy={} shows_hidden_files={} can_undo={}",
-            self.nooks.len(),
-            self.claimed,
-            self.loose,
-            self.shared_loose,
-            self.stuck,
-            self.nooks_hidden,
-            self.settings.quick_hide,
-            self.settings.keep_tidy,
-            self.shows_hidden_files,
-            self.can_undo,
-        );
-        for n in &self.nooks {
-            text.push_str(&format!(
-                "
+pub fn status_test_line(status: &Status) -> String {
+    let mut text = format!(
+        "nooks={} claimed={} loose={} shared_loose={} stuck={} hidden={} quick_hide={} keep_tidy={} shows_hidden_files={} can_undo={}",
+        status.nooks.len(),
+        status.claimed,
+        status.loose,
+        status.shared_loose,
+        status.stuck,
+        status.nooks_hidden,
+        status.settings.quick_hide,
+        status.settings.keep_tidy,
+        status.shows_hidden_files,
+        status.can_undo,
+    );
+    for n in &status.nooks {
+        text.push_str(&format!(
+            "
 {}|{:?}|{}",
-                n.title, n.kind, n.items
-            ));
-        }
-        text
+            n.title, n.kind, n.items
+        ));
     }
-}
-
-/// What "Tidy my desktop" would do: the nooks it fills, by category, with how many items
-/// each, in category order.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TidyPlan {
-    pub rows: Vec<(Category, usize)>,
-    pub loose: usize,
-    /// Loose items shared with everyone on the PC: tidying them needs Windows' OK once.
-    pub shared: usize,
+    text
 }
 
 /// A button of the Tidy stopgap's task dialog.
@@ -268,6 +176,7 @@ pub fn tidy_done(items: usize, nooks: usize, can_undo: bool) -> Ask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nookery_core::model::Category;
 
     fn labels(ask: &Ask) -> Vec<&str> {
         ask.buttons.iter().map(|(_, l)| l.as_str()).collect()

@@ -1,0 +1,1118 @@
+//! The UI host, run for real in a sandbox against a **stub UI**: this test binary itself. The
+//! app is started with `NOOKERY_UI_EXE` naming this binary and `NOOKERY_UI_STUB` naming a
+//! base path; started that way, `main` acts as the UI process instead of running the tests
+//! (so it has no test harness: libtest would print to stdout, which is the pipe).
+//!
+//! The stub, from the base path `<base>`:
+//! - appends its pid to `<base>.pids`, and records what it gets in `<base>-<pid>.got`, one
+//!   line each: `args …`, then `recv <json>` for each frame, and `eof` at the end;
+//! - reads flags from `<base>.init`: `noread` (don't read until told), `ignore-close` (stay
+//!   after `Close` and after the pipe ends), `hello <n>` (say hello with protocol `n`);
+//! - says hello, then follows `<base>-<pid>.cmd` as the test appends to it: `send <json>`
+//!   writes a frame, `raw <text>` writes a frame whose body is `text` as it is, `read` starts
+//!   reading.
+//!
+//! The app's nook windows appear on the screen briefly; every test ends the app. A release
+//! build ignores the sandbox and `NOOKERY_UI_EXE`, so these tests run only in debug builds.
+
+use std::path::PathBuf;
+
+fn main() {
+    if let Some(base) = std::env::var_os("NOOKERY_UI_STUB") {
+        stub::run(PathBuf::from(base));
+    }
+    #[cfg(debug_assertions)]
+    tests::run_all();
+}
+
+mod stub {
+    use nookery_ipc::{PROTOCOL, read_frame};
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static OUT: Mutex<()> = Mutex::new(());
+
+    fn append(path: &Path, line: &str) {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
+        let mut s = base.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    }
+
+    fn write_body(body: &[u8]) {
+        let _held = OUT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(&(body.len() as u32).to_le_bytes());
+        let _ = out.write_all(body);
+        let _ = out.flush();
+    }
+
+    fn start_reading(got: PathBuf, ignore_close: bool) {
+        std::thread::spawn(move || {
+            let mut input = io::stdin().lock();
+            loop {
+                match read_frame::<serde_json::Value>(&mut input) {
+                    Ok(Some(v)) => {
+                        append(&got, &format!("recv {v}"));
+                        if v["type"] == "Close" && !ignore_close {
+                            std::process::exit(0);
+                        }
+                    }
+                    _ => {
+                        append(&got, "eof");
+                        if !ignore_close {
+                            std::process::exit(0);
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn run(base: PathBuf) -> ! {
+        let pid = std::process::id();
+        let got = with_suffix(&base, &format!("-{pid}.got"));
+        let cmd = with_suffix(&base, &format!("-{pid}.cmd"));
+        let init = fs::read_to_string(with_suffix(&base, ".init")).unwrap_or_default();
+        let flag = |name: &str| init.lines().any(|l| l.trim() == name);
+        let ignore_close = flag("ignore-close");
+        let hello = init
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("hello ")?.parse::<u32>().ok())
+            .unwrap_or(PROTOCOL);
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        append(&got, &format!("args {}", args.join(" ")));
+        append(&with_suffix(&base, ".pids"), &pid.to_string());
+
+        write_body(format!(r#"{{"type":"Hello","Protocol":{hello}}}"#).as_bytes());
+        if !flag("noread") {
+            start_reading(got.clone(), ignore_close);
+        }
+        let mut done = 0;
+        loop {
+            let text = fs::read_to_string(&cmd).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            for line in &lines[done.min(lines.len())..] {
+                if let Some(json) = line.strip_prefix("send ") {
+                    write_body(json.as_bytes());
+                } else if let Some(raw) = line.strip_prefix("raw ") {
+                    write_body(raw.as_bytes());
+                } else if *line == "read" {
+                    start_reading(got.clone(), ignore_close);
+                }
+            }
+            done = lines.len();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+mod tests {
+    use nookery_core::json_file;
+    use nookery_core::model::{Layout, Look, Nook, NookKind, Placement, Rect, SortOrder};
+    use nookery_ipc::{Command, NookChange, SettingChange, ToMain};
+    use nookery_win::hider;
+    use serde_json::Value;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command as Process, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, SendMessageW, WM_APP,
+    };
+    use windows_sys::core::BOOL;
+
+    // The app's test messages (see `test_messages` in app.rs).
+    const TEST_MENU: u32 = WM_APP + 20;
+    const TEST_ROLL: u32 = WM_APP + 22;
+    const TEST_STATE: u32 = WM_APP + 23;
+    const TEST_COMMAND: u32 = WM_APP + 43;
+    const TEST_TRAY_SETTINGS: u32 = WM_APP + 45;
+    const TEST_NOOK_SETTINGS: u32 = WM_APP + 46;
+    const TEST_UI_PID: u32 = WM_APP + 47;
+    const COMMAND_NEW_NOOK: usize = 0;
+    const COMMAND_TIDY: usize = 3;
+    const COMMAND_EXIT: usize = 7;
+
+    type Test = (&'static str, fn());
+
+    pub fn run_all() {
+        let tests: &[Test] = &[
+            (
+                "settings_starts_one_ui_that_gets_hello_then_a_status_and_a_second_settings_reuses_it",
+                settings_starts_one_ui_that_gets_hello_then_a_status_and_a_second_settings_reuses_it,
+            ),
+            (
+                "set_nook_transparency_saves_it_then_a_status_and_the_outcome_follow",
+                set_nook_transparency_saves_it_then_a_status_and_the_outcome_follow,
+            ),
+            (
+                "unknown_ids_empty_titles_and_big_numbers_are_refused_or_clamped",
+                unknown_ids_empty_titles_and_big_numbers_are_refused_or_clamped,
+            ),
+            (
+                "the_ship_plans_commands_are_refused_and_start_with_windows_is_hidden",
+                the_ship_plans_commands_are_refused_and_start_with_windows_is_hidden,
+            ),
+            (
+                "a_burst_of_changes_while_the_ui_reads_nothing_keeps_the_app_free_and_queues_one_status",
+                a_burst_of_changes_while_the_ui_reads_nothing_keeps_the_app_free_and_queues_one_status,
+            ),
+            (
+                "killing_the_ui_leaves_the_app_running_and_the_next_settings_starts_another",
+                killing_the_ui_leaves_the_app_running_and_the_next_settings_starts_another,
+            ),
+            (
+                "exit_sends_close_and_a_ui_that_ignores_it_is_gone_within_2_s",
+                exit_sends_close_and_a_ui_that_ignores_it_is_gone_within_2_s,
+            ),
+            (
+                "a_malformed_frame_closes_the_connection_with_one_line_and_no_body",
+                a_malformed_frame_closes_the_connection_with_one_line_and_no_body,
+            ),
+            (
+                "another_protocol_gets_hello_and_close_and_is_logged",
+                another_protocol_gets_hello_and_close_and_is_logged,
+            ),
+            (
+                "a_command_that_arrives_during_a_nook_menu_runs_after_it_closes",
+                a_command_that_arrives_during_a_nook_menu_runs_after_it_closes,
+            ),
+            (
+                "nook_settings_opens_the_nooks_own_page",
+                nook_settings_opens_the_nooks_own_page,
+            ),
+            (
+                "delete_nook_now_removes_the_nook_without_a_notice_and_shows_its_items",
+                delete_nook_now_removes_the_nook_without_a_notice_and_shows_its_items,
+            ),
+            (
+                "open_data_folder_asks_for_the_sandboxs_data_folder",
+                open_data_folder_asks_for_the_sandboxs_data_folder,
+            ),
+            (
+                "apply_look_to_all_sets_every_nook_and_the_default_that_new_nooks_take",
+                apply_look_to_all_sets_every_nook_and_the_default_that_new_nooks_take,
+            ),
+            (
+                "a_second_start_opens_settings_or_welcome_with_no_nooks",
+                a_second_start_opens_settings_or_welcome_with_no_nooks,
+            ),
+            (
+                "an_idle_connected_ui_costs_the_app_no_cpu",
+                an_idle_connected_ui_costs_the_app_no_cpu,
+            ),
+        ];
+        let filters: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| !a.starts_with('-'))
+            .collect();
+        let chosen: Vec<&Test> = tests
+            .iter()
+            .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.contains(f)))
+            .collect();
+        println!("\nrunning {} tests", chosen.len());
+        let mut failed = Vec::new();
+        for (name, test) in chosen {
+            let began = Instant::now();
+            let ok = std::panic::catch_unwind(test).is_ok();
+            println!(
+                "test {name} ... {} ({:.1} s)",
+                if ok { "ok" } else { "FAILED" },
+                began.elapsed().as_secs_f64()
+            );
+            if !ok {
+                failed.push(*name);
+            }
+        }
+        if failed.is_empty() {
+            println!("\ntest result: ok.");
+        } else {
+            println!("\nfailures: {failed:?}\ntest result: FAILED.");
+            std::process::exit(101);
+        }
+    }
+
+    // ---- the sandbox and the app ----------------------------------------------------------
+
+    struct Sandbox {
+        dir: TempDir,
+    }
+
+    impl Sandbox {
+        fn new() -> Sandbox {
+            let dir = tempfile::Builder::new()
+                .prefix("nookery-ui-")
+                .tempdir()
+                .unwrap();
+            for d in ["user", "shared", "folder", "data"] {
+                fs::create_dir(dir.path().join(d)).unwrap();
+            }
+            fs::write(
+                dir.path().join("data").join("settings.json"),
+                r#"{"QuickHide": false}"#,
+            )
+            .unwrap();
+            Sandbox { dir }
+        }
+
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn data(&self, name: &str) -> PathBuf {
+            self.path().join("data").join(name)
+        }
+
+        fn file(&self, name: &str) -> String {
+            let p = self.path().join("user").join(name);
+            fs::write(&p, "x").unwrap();
+            p.to_str().unwrap().to_owned()
+        }
+
+        /// A group nook `group` with `files`, and a folder view `folder`.
+        fn nooks(&self, files: &[String], title: &str) {
+            let r = Rect {
+                x: 40.0,
+                y: 40.0,
+                width: 300.0,
+                height: 200.0,
+            };
+            let nook = |id: &str, x: f64| Nook {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                kind: NookKind::Group,
+                folder_path: None,
+                items: Vec::new(),
+                placement: Placement {
+                    display_id: "TEST".to_owned(),
+                    display_bounds: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1920.0,
+                        height: 1080.0,
+                    },
+                    rect: Rect { x, ..r },
+                },
+                rolled_up: false,
+                tint: Default::default(),
+                icon_size: Default::default(),
+                sort: Default::default(),
+                collects: None,
+                look: Default::default(),
+                gradient: None,
+                transparency: 0,
+            };
+            let group = Nook {
+                items: files.to_vec(),
+                title: title.to_owned(),
+                ..nook("group", 40.0)
+            };
+            let folder = Nook {
+                kind: NookKind::Folder,
+                folder_path: Some(self.path().join("folder").to_str().unwrap().to_owned()),
+                sort: SortOrder::Name,
+                ..nook("folder", 360.0)
+            };
+            json_file::save(
+                &self.data("layout.json"),
+                &Layout {
+                    nooks: vec![group, folder],
+                    ..Layout::default()
+                },
+            )
+            .unwrap();
+        }
+
+        fn layout(&self) -> Layout {
+            json_file::load(&self.data("layout.json"), Layout::default, &|_| {}).unwrap()
+        }
+
+        /// The saved layout, once `ready` holds for it (saving waits 400 ms after a change).
+        fn layout_when(&self, ready: impl Fn(&Layout) -> bool) -> Layout {
+            let mut layout = Layout::default();
+            assert!(
+                eventually(Duration::from_secs(5), || {
+                    layout = self.layout();
+                    ready(&layout)
+                }),
+                "the layout was saved as expected: {:?}",
+                layout.nooks.iter().map(|n| &n.id).collect::<Vec<_>>()
+            );
+            layout
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(self.path().join("data").join("logs").join("nookery.log"))
+                .unwrap_or_default()
+        }
+
+        /// The stub's base path.
+        fn stub(&self) -> PathBuf {
+            self.path().join("stub")
+        }
+
+        fn init(&self, flags: &str) {
+            fs::write(self.path().join("stub.init"), flags).unwrap();
+        }
+
+        fn command(&self, args: &[&str]) -> Process {
+            let mut c = Process::new(env!("CARGO_BIN_EXE_nookery"));
+            c.args(args)
+                .env("NOOKERY_SANDBOX", self.path())
+                .env("NOOKERY_UI_EXE", std::env::current_exe().unwrap())
+                .env("NOOKERY_UI_STUB", self.stub())
+                .env("NOOKERY_TEST_FOCUS", "lenient")
+                .env("NOOKERY_TEST_NOTIFY", "record")
+                .env("NOOKERY_TEST_OPEN", "record")
+                .env_remove("NOOKERY_OLD_NOOKS_ROOT")
+                .env_remove("NOOKERY_TOPMOST")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            c
+        }
+
+        fn start(&self, extra: &[(&str, &str)]) -> App {
+            let mut c = self.command(&[]);
+            for (k, v) in extra {
+                c.env(k, v);
+            }
+            let child = c.spawn().expect("start nookery.exe");
+            let pid = child.id();
+            let mut app = App {
+                child,
+                hwnd: std::ptr::null_mut(),
+            };
+            assert!(
+                eventually(Duration::from_secs(10), || {
+                    app.hwnd = windows_of(pid, "Nookery.App")
+                        .first()
+                        .copied()
+                        .unwrap_or(std::ptr::null_mut());
+                    !app.hwnd.is_null()
+                }),
+                "the app's window"
+            );
+            app.ask(TEST_STATE, 0); // started and free
+            app
+        }
+
+        /// Ends the app the way an uninstall would.
+        fn release_all(&self, mut app: App) {
+            let mut c = self.command(&["--release-all"]).spawn().unwrap();
+            let _ = c.wait();
+            assert!(app.exited_within(Duration::from_secs(10)), "the app closed");
+        }
+    }
+
+    struct App {
+        child: Child,
+        hwnd: HWND,
+    }
+
+    impl App {
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
+        /// Sends a test message, again until the app isn't busy (it answers -1 then).
+        fn ask(&self, msg: u32, wparam: usize) -> isize {
+            let mut answer = -1;
+            eventually(Duration::from_secs(5), || {
+                answer = unsafe { SendMessageW(self.hwnd, msg, wparam, 0) };
+                answer != -1
+            });
+            assert_ne!(answer, -1, "the app stayed busy");
+            answer
+        }
+
+        fn exited_within(&mut self, wait: Duration) -> bool {
+            eventually(wait, || self.child.try_wait().unwrap().is_some())
+        }
+
+        /// The tray's Settings, then the stub's pid once it has greeted and been answered.
+        fn open_settings(&self, sb: &Sandbox) -> u32 {
+            self.ask(TEST_TRAY_SETTINGS, 0);
+            let mut pid = 0;
+            assert!(
+                eventually(Duration::from_secs(10), || {
+                    pid = self.ask(TEST_UI_PID, 0) as u32;
+                    pid != 0 && received(sb, pid).iter().any(|m| m["type"] == "Status")
+                }),
+                "the stub UI started and got a status"
+            );
+            pid
+        }
+    }
+
+    impl Drop for App {
+        fn drop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    fn eventually(wait: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let until = Instant::now() + wait;
+        loop {
+            if done() {
+                return true;
+            }
+            if Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn windows_of(pid: u32, class: &str) -> Vec<HWND> {
+        struct Search<'a> {
+            pid: u32,
+            class: &'a str,
+            found: Vec<HWND>,
+        }
+        unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> BOOL {
+            // SAFETY: `data` is the `&mut Search` below, alive for the enumeration.
+            let search = unsafe { &mut *(data as *mut Search) };
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == search.pid {
+                let mut buf = [0u16; 64];
+                let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+                if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == search.class {
+                    search.found.push(hwnd);
+                }
+            }
+            1
+        }
+        let mut search = Search {
+            pid,
+            class,
+            found: Vec::new(),
+        };
+        unsafe { EnumWindows(Some(each), &mut search as *mut Search as LPARAM) };
+        search.found
+    }
+
+    // ---- the stub -------------------------------------------------------------------------
+
+    fn stub_file(sb: &Sandbox, pid: u32, ext: &str) -> PathBuf {
+        let mut s = sb.stub().into_os_string();
+        s.push(format!("-{pid}.{ext}"));
+        PathBuf::from(s)
+    }
+
+    fn stub_pids(sb: &Sandbox) -> Vec<u32> {
+        let mut s = sb.stub().into_os_string();
+        s.push(".pids");
+        fs::read_to_string(PathBuf::from(s))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
+
+    fn got(sb: &Sandbox, pid: u32) -> String {
+        fs::read_to_string(stub_file(sb, pid, "got")).unwrap_or_default()
+    }
+
+    /// The frames stub `pid` has received, in order.
+    fn received(sb: &Sandbox, pid: u32) -> Vec<Value> {
+        got(sb, pid)
+            .lines()
+            .filter_map(|l| l.strip_prefix("recv "))
+            .filter_map(|j| serde_json::from_str(j).ok())
+            .collect()
+    }
+
+    fn tell(sb: &Sandbox, pid: u32, line: &str) {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(stub_file(sb, pid, "cmd"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    /// The stub sends command `command` with sequence number `seq`.
+    fn send(sb: &Sandbox, pid: u32, seq: u32, command: Command) {
+        let json = serde_json::to_string(&ToMain::Command { seq, command }).unwrap();
+        tell(sb, pid, &format!("send {json}"));
+    }
+
+    /// The outcome stub `pid` got for `seq`, once it has.
+    fn outcome(sb: &Sandbox, pid: u32, seq: u32) -> Value {
+        let mut found = Value::Null;
+        assert!(
+            eventually(Duration::from_secs(10), || {
+                found = received(sb, pid)
+                    .into_iter()
+                    .find(|m| m["type"] == "Outcome" && m["Seq"] == seq)
+                    .map(|m| m["Outcome"].clone())
+                    .unwrap_or(Value::Null);
+                !found.is_null()
+            }),
+            "an outcome for {seq}: {}",
+            got(sb, pid)
+        );
+        found
+    }
+
+    fn alive(pid: u32) -> bool {
+        // SAFETY: plain calls; the handle is closed below.
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+            CloseHandle(h);
+            running
+        }
+    }
+
+    fn kill(pid: u32) {
+        // SAFETY: as above.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            assert!(!h.is_null());
+            TerminateProcess(h, 9);
+            CloseHandle(h);
+        }
+    }
+
+    /// Process `pid`'s CPU time so far, in 100 ns units.
+    fn cpu(pid: u32) -> u64 {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut a, mut b, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: as above; the out pointers are live.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            assert!(!h.is_null());
+            GetProcessTimes(h, &mut a, &mut b, &mut kernel, &mut user);
+            CloseHandle(h);
+        }
+        let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+        t(kernel) + t(user)
+    }
+
+    // ---- the tests ------------------------------------------------------------------------
+
+    fn settings_starts_one_ui_that_gets_hello_then_a_status_and_a_second_settings_reuses_it() {
+        let sb = Sandbox::new();
+        let files = [sb.file("a.txt"), sb.file("b.txt")];
+        sb.file("loose.txt");
+        sb.nooks(&files, "group");
+        let app = sb.start(&[]);
+
+        let pid = app.open_settings(&sb);
+
+        let got = received(&sb, pid);
+        assert_eq!(got[0]["type"], "Hello", "{got:?}");
+        assert_eq!(got[0]["Protocol"], nookery_ipc::PROTOCOL);
+        assert_eq!(got[1]["type"], "Status", "{got:?}");
+        let status = &got[1];
+        assert_eq!(status["Nooks"].as_array().unwrap().len(), 2);
+        assert_eq!(status["Claimed"], 2);
+        assert_eq!(status["Loose"], 1);
+        assert_eq!(status["Tidy"]["Loose"], 1);
+        assert_eq!(status["Version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(got[2]["type"], "Open");
+        let args = self::got(&sb, pid);
+        assert!(
+            args.lines().next().unwrap().starts_with(&format!(
+                "args --window settings --parent {} --sandbox",
+                app.pid()
+            )),
+            "{args}"
+        );
+
+        app.ask(TEST_TRAY_SETTINGS, 0);
+
+        assert!(
+            eventually(Duration::from_secs(5), || received(&sb, pid)
+                .iter()
+                .filter(|m| m["type"] == "Open")
+                .count()
+                == 2),
+            "a second Open to the same UI"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(stub_pids(&sb), [pid], "no second UI started");
+        sb.release_all(app);
+        assert!(!files.iter().any(|f| hider::is_hidden(f)));
+    }
+
+    fn set_nook_transparency_saves_it_then_a_status_and_the_outcome_follow() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+        let before = received(&sb, pid).len();
+
+        send(
+            &sb,
+            pid,
+            41,
+            Command::SetNook {
+                id: "group".into(),
+                change: NookChange::Transparency(50),
+            },
+        );
+
+        assert_eq!(outcome(&sb, pid, 41), "Done");
+        let after: Vec<Value> = received(&sb, pid).split_off(before);
+        let status_at = after.iter().position(|m| m["type"] == "Status");
+        let outcome_at = after.iter().position(|m| m["type"] == "Outcome");
+        assert!(status_at.is_some() && status_at < outcome_at, "{after:?}");
+        let status = &after[status_at.unwrap()];
+        assert_eq!(status["Nooks"][0]["Transparency"], 50);
+        assert!(
+            eventually(Duration::from_secs(5), || fs::read_to_string(
+                sb.data("layout.json")
+            )
+            .unwrap()
+            .contains("\"Transparency\": 50")),
+            "saved"
+        );
+        sb.release_all(app);
+    }
+
+    fn unknown_ids_empty_titles_and_big_numbers_are_refused_or_clamped() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        send(
+            &sb,
+            pid,
+            1,
+            Command::RenameNook {
+                id: "nope".into(),
+                title: "x".into(),
+            },
+        );
+        send(
+            &sb,
+            pid,
+            2,
+            Command::SetNook {
+                id: "group".into(),
+                change: NookChange::Title("   ".into()),
+            },
+        );
+        send(
+            &sb,
+            pid,
+            3,
+            Command::SetNook {
+                id: "group".into(),
+                change: NookChange::Transparency(200),
+            },
+        );
+        send(&sb, pid, 4, Command::DeleteNookNow { id: "nope".into() });
+        send(
+            &sb,
+            pid,
+            5,
+            Command::SetNook {
+                id: "folder".into(),
+                change: NookChange::Collects(Some(nookery_core::model::Category::Pictures)),
+            },
+        );
+        tell(
+            &sb,
+            pid,
+            r#"send {"type":"Command","Seq":6,"Command":"MakeCoffee"}"#,
+        );
+
+        assert!(outcome(&sb, pid, 1)["Refused"].is_string());
+        assert!(outcome(&sb, pid, 2)["Refused"].is_string());
+        assert_eq!(outcome(&sb, pid, 3), "Done");
+        assert!(outcome(&sb, pid, 4)["Refused"].is_string());
+        assert!(outcome(&sb, pid, 5)["Refused"].is_string());
+        assert!(outcome(&sb, pid, 6)["Refused"].is_string());
+        let layout = sb.layout_when(|l| l.nooks[0].transparency != 0);
+        assert_eq!(layout.nooks[0].transparency, 90);
+        assert_eq!(layout.nooks[0].title, "group");
+        assert_eq!(layout.nooks[1].collects, None);
+        assert_eq!(stub_pids(&sb), [pid], "the UI is still connected");
+        sb.release_all(app);
+    }
+
+    fn the_ship_plans_commands_are_refused_and_start_with_windows_is_hidden() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        send(&sb, pid, 1, Command::BringNooksOver);
+        send(&sb, pid, 2, Command::ShowLeftovers);
+        send(&sb, pid, 3, Command::SetStartWithWindows(true));
+
+        for seq in 1..=3 {
+            assert_eq!(
+                outcome(&sb, pid, seq)["Refused"],
+                "not in this build yet",
+                "{seq}"
+            );
+        }
+        let status = received(&sb, pid)
+            .into_iter()
+            .find(|m| m["type"] == "Status")
+            .unwrap();
+        assert!(status["StartWithWindows"].is_null());
+        assert!(status["OldNooks"].is_null());
+        sb.release_all(app);
+    }
+
+    fn a_burst_of_changes_while_the_ui_reads_nothing_keeps_the_app_free_and_queues_one_status() {
+        let sb = Sandbox::new();
+        // Long titles make each status big, so the pipe holds only a few.
+        sb.nooks(&[], &"t".repeat(1500));
+        sb.init("noread");
+        let app = sb.start(&[]);
+        app.ask(TEST_TRAY_SETTINGS, 0);
+        let mut pid = 0;
+        assert!(eventually(Duration::from_secs(10), || {
+            pid = app.ask(TEST_UI_PID, 0) as u32;
+            pid != 0 && sb.log().contains("Started the settings window's process.")
+        }));
+        std::thread::sleep(Duration::from_millis(500)); // its hello is answered
+
+        for _ in 0..11 {
+            let began = Instant::now();
+            app.ask(TEST_ROLL, 0);
+            assert!(
+                began.elapsed() < Duration::from_secs(1),
+                "the app stays free"
+            );
+        }
+        tell(&sb, pid, "read");
+
+        assert!(
+            eventually(Duration::from_secs(10), || {
+                let statuses: Vec<Value> = received(&sb, pid)
+                    .into_iter()
+                    .filter(|m| m["type"] == "Status")
+                    .collect();
+                // Eleven rolls: rolled up at the end.
+                statuses
+                    .last()
+                    .is_some_and(|s| s["Nooks"][0]["RolledUp"] == true)
+            }),
+            "the newest status arrives"
+        );
+        std::thread::sleep(Duration::from_millis(1000));
+        let statuses = received(&sb, pid)
+            .into_iter()
+            .filter(|m| m["type"] == "Status")
+            .count();
+        // The first, what the pipe held (two of ~3 KB in its 4 KB), the one being written
+        // and at most one queued: never one per change.
+        assert!(statuses <= 6, "{statuses} statuses for 10 changes");
+        sb.release_all(app);
+    }
+
+    fn killing_the_ui_leaves_the_app_running_and_the_next_settings_starts_another() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let mut app = sb.start(&[]);
+        let first = app.open_settings(&sb);
+
+        kill(first);
+
+        assert!(
+            eventually(Duration::from_secs(5), || app.ask(TEST_UI_PID, 0) == 0),
+            "the app saw the UI go"
+        );
+        assert!(!app.exited_within(Duration::from_millis(200)));
+        let second = app.open_settings(&sb);
+        assert_ne!(first, second);
+        assert_eq!(stub_pids(&sb), [first, second]);
+        sb.release_all(app);
+    }
+
+    fn exit_sends_close_and_a_ui_that_ignores_it_is_gone_within_2_s() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        sb.init("ignore-close");
+        let mut app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        unsafe { PostMessageW(app.hwnd, TEST_COMMAND, COMMAND_EXIT, 0) };
+
+        assert!(app.exited_within(Duration::from_secs(5)), "the app exited");
+        let exited = Instant::now();
+        assert!(
+            received(&sb, pid).iter().any(|m| m["type"] == "Close"),
+            "{}",
+            got(&sb, pid)
+        );
+        assert!(
+            eventually(Duration::from_secs(2), || !alive(pid)),
+            "the stub is gone"
+        );
+        assert!(exited.elapsed() <= Duration::from_secs(2));
+    }
+
+    fn a_malformed_frame_closes_the_connection_with_one_line_and_no_body() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        tell(
+            &sb,
+            pid,
+            r#"raw {"type":"Command","Seq":1,"Command":{"Secret title"#,
+        );
+
+        assert!(
+            eventually(Duration::from_secs(5), || !alive(pid)),
+            "the stub was let go"
+        );
+        assert_eq!(app.ask(TEST_UI_PID, 0), 0);
+        let log = sb.log();
+        assert_eq!(
+            log.matches("The settings window sent something unreadable.")
+                .count(),
+            1,
+            "{log}"
+        );
+        assert!(!log.contains("Secret"), "{log}");
+        sb.release_all(app);
+    }
+
+    fn another_protocol_gets_hello_and_close_and_is_logged() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        sb.init("hello 999");
+        let app = sb.start(&[]);
+        app.ask(TEST_TRAY_SETTINGS, 0);
+        let mut pid = 0;
+        assert!(eventually(Duration::from_secs(10), || {
+            pid = stub_pids(&sb).first().copied().unwrap_or(0);
+            pid != 0 && received(&sb, pid).iter().any(|m| m["type"] == "Close")
+        }));
+
+        let got = received(&sb, pid);
+        let kinds: Vec<&Value> = got.iter().map(|m| &m["type"]).collect();
+        assert_eq!(kinds, ["Hello", "Close"]);
+        assert!(
+            sb.log()
+                .contains("The settings window is from another version.")
+        );
+        assert!(
+            eventually(Duration::from_secs(5), || !alive(pid)),
+            "the stub went"
+        );
+        sb.release_all(app);
+    }
+
+    fn a_command_that_arrives_during_a_nook_menu_runs_after_it_closes() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[("NOOKERY_TEST_MENU_CLOSE_MS", "1500")]);
+        let pid = app.open_settings(&sb);
+
+        unsafe { PostMessageW(app.hwnd, TEST_MENU, 0, 0) };
+        assert!(
+            eventually(Duration::from_secs(5), || unsafe {
+                SendMessageW(app.hwnd, TEST_STATE, 0, 0)
+            } == -1),
+            "the menu opened"
+        );
+        send(
+            &sb,
+            pid,
+            7,
+            Command::SetNook {
+                id: "group".into(),
+                change: NookChange::Look(Look::Neon),
+            },
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            unsafe { SendMessageW(app.hwnd, TEST_STATE, 0, 0) },
+            -1,
+            "the menu is still open"
+        );
+        assert!(
+            !received(&sb, pid).iter().any(|m| m["type"] == "Outcome"),
+            "nothing ran yet"
+        );
+
+        assert_eq!(outcome(&sb, pid, 7), "Done");
+        sb.layout_when(|l| l.nooks[0].look == Look::Neon);
+        sb.release_all(app);
+    }
+
+    fn nook_settings_opens_the_nooks_own_page() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        app.ask(TEST_NOOK_SETTINGS, 0);
+
+        assert!(
+            eventually(Duration::from_secs(5), || received(&sb, pid).iter().any(
+                |m| m["type"] == "Open" && m["Window"]["Settings"]["Nook"] == "group"
+            )),
+            "{}",
+            got(&sb, pid)
+        );
+        sb.release_all(app);
+    }
+
+    fn delete_nook_now_removes_the_nook_without_a_notice_and_shows_its_items() {
+        let sb = Sandbox::new();
+        let files = [sb.file("a.txt"), sb.file("b.txt")];
+        sb.nooks(&files, "group");
+        let app = sb.start(&[]);
+        assert!(eventually(Duration::from_secs(5), || files
+            .iter()
+            .all(|f| hider::is_hidden(f))));
+        let pid = app.open_settings(&sb);
+
+        send(&sb, pid, 3, Command::DeleteNookNow { id: "group".into() });
+
+        assert_eq!(outcome(&sb, pid, 3), "Done");
+        assert_eq!(app.ask(TEST_STATE, 0) & 8, 0, "no notice");
+        let layout = sb.layout_when(|l| l.nooks.len() == 1);
+        assert_eq!(layout.nooks[0].id, "folder");
+        assert!(
+            eventually(Duration::from_secs(5), || files
+                .iter()
+                .all(|f| !hider::is_hidden(f))),
+            "its items show again"
+        );
+        sb.release_all(app);
+    }
+
+    fn open_data_folder_asks_for_the_sandboxs_data_folder() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        send(&sb, pid, 1, Command::OpenDataFolder);
+        assert_eq!(outcome(&sb, pid, 1), "Started");
+        assert_eq!(
+            fs::read_to_string(sb.data("test-opens.txt")).unwrap(),
+            sb.path().join("data").to_str().unwrap()
+        );
+        send(&sb, pid, 2, Command::OpenLogFolder);
+        assert_eq!(outcome(&sb, pid, 2), "Started");
+        assert_eq!(
+            fs::read_to_string(sb.data("test-opens.txt")).unwrap(),
+            sb.path().join("data").join("logs").to_str().unwrap()
+        );
+        sb.release_all(app);
+    }
+
+    fn apply_look_to_all_sets_every_nook_and_the_default_that_new_nooks_take() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let loose = sb.file("loose.txt");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        send(&sb, pid, 1, Command::ApplyLookToAll(Look::Glass));
+        assert_eq!(outcome(&sb, pid, 1), "Done");
+        sb.layout_when(|l| l.nooks.iter().all(|n| n.look == Look::Glass));
+        assert!(
+            fs::read_to_string(sb.data("settings.json"))
+                .unwrap()
+                .contains("\"DefaultLook\": \"Glass\"")
+        );
+
+        send(
+            &sb,
+            pid,
+            2,
+            Command::SetSetting(SettingChange::DefaultLook(Look::Minimal)),
+        );
+        assert_eq!(outcome(&sb, pid, 2), "Done");
+        app.ask(TEST_COMMAND, COMMAND_NEW_NOOK);
+        assert!(
+            eventually(Duration::from_secs(5), || sb.layout().nooks.len() == 3),
+            "a new nook"
+        );
+        let layout = sb.layout();
+        assert_eq!(layout.nooks[2].look, Look::Minimal);
+        assert_eq!(layout.nooks[0].look, Look::Glass);
+
+        // Tidy's new nook takes it too.
+        app.ask(TEST_COMMAND, COMMAND_TIDY);
+        let layout = sb.layout_when(|l| l.nooks.len() == 4);
+        assert!(layout.nooks[3].items.contains(&loose));
+        assert_eq!(layout.nooks[3].look, Look::Minimal);
+        sb.release_all(app);
+    }
+
+    fn a_second_start_opens_settings_or_welcome_with_no_nooks() {
+        for (nooks, window) in [(true, "settings"), (false, "welcome")] {
+            let sb = Sandbox::new();
+            if nooks {
+                sb.nooks(&[], "group");
+            } else {
+                json_file::save(&sb.data("layout.json"), &Layout::default()).unwrap();
+            }
+            let app = sb.start(&[]);
+
+            let mut again = sb.command(&[]).spawn().unwrap();
+            assert_eq!(again.wait().unwrap().code(), Some(0));
+
+            assert!(
+                eventually(Duration::from_secs(10), || stub_pids(&sb)
+                    .first()
+                    .is_some_and(
+                        |&pid| got(&sb, pid).starts_with(&format!("args --window {window} "))
+                    )),
+                "{window}"
+            );
+            sb.release_all(app);
+        }
+    }
+
+    fn an_idle_connected_ui_costs_the_app_no_cpu() {
+        let sb = Sandbox::new();
+        sb.nooks(&[], "group");
+        let app = sb.start(&[]);
+        app.open_settings(&sb);
+        std::thread::sleep(Duration::from_secs(2)); // settled
+
+        let before = cpu(app.pid());
+        std::thread::sleep(Duration::from_secs(10));
+        let used = cpu(app.pid()) - before;
+
+        // A clock tick (15.6 ms) at most.
+        assert!(used <= 156_250, "{} ms of CPU", used / 10_000);
+        sb.release_all(app);
+    }
+}

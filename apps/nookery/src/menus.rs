@@ -1,9 +1,13 @@
 //! The nook's menu, a group nook's item menu and the tray's, as 0.1.4's `BuildNookMenu`,
-//! `BuildItemMenu` and `TrayIcon` built them, less Settings, which arrives with the UI plan. A menu is built as plain data
-//! (tested), then shown with `TrackPopupMenu`. A folder view's items get Explorer's own menu
-//! from the shell helper instead.
+//! `BuildItemMenu` and `TrayIcon` built them, with the UI plan's additions: the gradients in
+//! Colour, a Look submenu, "Nook settings…" and the tray's Settings. A menu is built as plain
+//! data (tested), then shown with `TrackPopupMenu`. A folder view's items get Explorer's own
+//! menu from the shell helper instead.
 
-use nookery_core::model::{Category, IconSize, Layout, Nook, NookKind, NookTint, SortOrder};
+use nookery_core::appearance::{gradient_name, look_name};
+use nookery_core::model::{
+    Category, Gradient, IconSize, Layout, Look, Nook, NookKind, NookTint, SortOrder,
+};
 use nookery_core::tidy;
 use nookery_core::view::Notice;
 use windows_sys::Win32::Foundation::{HWND, POINT};
@@ -54,7 +58,11 @@ pub enum NookCommand {
     ToggleRolledUp,
     IconSize(IconSize),
     Sort(SortOrder),
+    /// A solid tint (or none): clears any gradient.
     Tint(NookTint),
+    /// A gradient colour theme, drawn instead of the tint.
+    Gradient(Gradient),
+    Look(Look),
     /// "Keep tidy": the category this nook collects, or none.
     KeepTidy(Option<Category>),
     OpenFolder,
@@ -63,6 +71,8 @@ pub enum NookCommand {
     NewFolderView,
     /// "Tidy my desktop…": its preview first.
     Tidy,
+    /// "Nook settings…": the nook's own page in Settings (the UI process).
+    NookSettings,
     /// "Delete nook…": asks first, with a notice inside the nook.
     DeleteNook,
 }
@@ -89,7 +99,8 @@ const TINTS: [NookTint; 6] = [
 
 fn tint_label(t: NookTint) -> &'static str {
     match t {
-        NookTint::None => "Glass",
+        // "Glass" is a look now.
+        NookTint::None => "None",
         NookTint::Blue => "Blue",
         NookTint::Green => "Green",
         NookTint::Amber => "Amber",
@@ -152,11 +163,23 @@ pub fn nook_menu(nook: &Nook) -> Vec<Entry<NookCommand>> {
     ));
     menu.push(sub("Sort by", sorts));
 
-    menu.push(sub(
-        "Colour",
-        TINTS
+    let solid = nook.gradient.is_none();
+    let mut colours: Vec<Entry<NookCommand>> = TINTS
+        .into_iter()
+        .map(|t| item(tint_label(t), C::Tint(t), solid && nook.tint == t))
+        .collect();
+    colours.push(Entry::Separator);
+    colours.extend(
+        Gradient::ALL
             .into_iter()
-            .map(|t| item(tint_label(t), C::Tint(t), nook.tint == t))
+            .map(|g| item(gradient_name(g), C::Gradient(g), nook.gradient == Some(g))),
+    );
+    menu.push(sub("Colour", colours));
+    menu.push(sub(
+        "Look",
+        Look::ALL
+            .into_iter()
+            .map(|l| item(look_name(l), C::Look(l), nook.look == l))
             .collect(),
     ));
 
@@ -179,6 +202,7 @@ pub fn nook_menu(nook: &Nook) -> Vec<Entry<NookCommand>> {
     menu.push(item("New folder view…", C::NewFolderView, false));
     menu.push(item("Tidy my desktop…", C::Tidy, false));
     menu.push(Entry::Separator);
+    menu.push(item("Nook settings…", C::NookSettings, false));
     menu.push(item("Delete nook…", C::DeleteNook, false));
     menu
 }
@@ -291,10 +315,12 @@ pub enum TrayCommand {
     NewFolderView,
     Tidy,
     ToggleHidden,
+    /// Settings, in the UI process. Also what a left-click on the icon does.
+    Settings,
     Exit,
 }
 
-/// `TrayIcon`'s menu, less Settings (with the UI plan).
+/// `TrayIcon`'s menu. Settings is drawn bold: a left-click on the icon opens it.
 pub fn tray_menu(nooks_hidden: bool) -> Vec<Entry<TrayCommand>> {
     vec![
         item("New nook", TrayCommand::NewNook, false),
@@ -310,6 +336,12 @@ pub fn tray_menu(nooks_hidden: bool) -> Vec<Entry<TrayCommand>> {
             TrayCommand::ToggleHidden,
             false,
         ),
+        Entry::Item {
+            label: "Settings".to_owned(),
+            command: TrayCommand::Settings,
+            checked: false,
+            bold: true,
+        },
         Entry::Separator,
         item("Exit", TrayCommand::Exit, false),
     ]
@@ -486,12 +518,14 @@ mod tests {
                 "Icon size",
                 "Sort by",
                 "Colour",
+                "Look",
                 "Keep tidy",
                 "-",
                 "New nook",
                 "New folder view…",
                 "Tidy my desktop…",
                 "-",
+                "Nook settings…",
                 "Delete nook…"
             ]
         );
@@ -509,7 +543,20 @@ mod tests {
         );
         assert_eq!(
             labels(submenu(&menu, "Colour")),
-            ["Glass", "Blue", "Green", "Amber", "Rose", "Violet"]
+            [
+                "None",
+                "Blue",
+                "Green",
+                "Amber",
+                "Rose",
+                "Violet",
+                "-",
+                "Aurora",
+                "Cyber",
+                "Ember",
+                "Deep space",
+                "Matrix"
+            ]
         );
         assert_eq!(
             checked(submenu(&menu, "Colour")),
@@ -540,12 +587,14 @@ mod tests {
                 "Icon size",
                 "Sort by",
                 "Colour",
+                "Look",
                 "Open folder",
                 "-",
                 "New nook",
                 "New folder view…",
                 "Tidy my desktop…",
                 "-",
+                "Nook settings…",
                 "Delete nook…"
             ]
         );
@@ -557,6 +606,73 @@ mod tests {
             checked(submenu(&menu, "Sort by")),
             [NookCommand::Sort(SortOrder::Name)]
         );
+    }
+
+    #[test]
+    fn a_gradient_is_checked_instead_of_any_tint_and_tint_commands_follow_it() {
+        let mut n = nook("n", NookKind::Group);
+        n.gradient = Some(Gradient::DeepSpace);
+        let menu = nook_menu(&n);
+        let colour = submenu(&menu, "Colour");
+        assert_eq!(
+            checked(colour),
+            [NookCommand::Gradient(Gradient::DeepSpace)]
+        );
+        let commands: Vec<NookCommand> = colour
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item { command, .. } => Some(*command),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commands[0], NookCommand::Tint(NookTint::None));
+        assert_eq!(commands[5], NookCommand::Tint(NookTint::Violet));
+        assert_eq!(commands[6], NookCommand::Gradient(Gradient::Aurora));
+        assert_eq!(commands[10], NookCommand::Gradient(Gradient::Matrix));
+        n.gradient = None;
+        n.tint = NookTint::None;
+        assert_eq!(
+            checked(submenu(&nook_menu(&n), "Colour")),
+            [NookCommand::Tint(NookTint::None)]
+        );
+    }
+
+    #[test]
+    fn the_look_submenu_lists_the_four_looks_with_the_current_one_checked() {
+        let mut n = nook("n", NookKind::Folder);
+        let menu = nook_menu(&n);
+        assert_eq!(
+            labels(submenu(&menu, "Look")),
+            ["Fluent", "Glass", "Neon", "Minimal"]
+        );
+        assert_eq!(
+            checked(submenu(&menu, "Look")),
+            [NookCommand::Look(Look::Fluent)]
+        );
+        n.look = Look::Neon;
+        assert_eq!(
+            checked(submenu(&nook_menu(&n), "Look")),
+            [NookCommand::Look(Look::Neon)]
+        );
+    }
+
+    #[test]
+    fn nook_settings_is_the_last_line_before_delete_after_the_separator() {
+        for kind in [NookKind::Group, NookKind::Folder] {
+            let menu = nook_menu(&nook("n", kind));
+            let l = labels(&menu);
+            let at = l.iter().position(|x| x == "Nook settings…").unwrap();
+            assert_eq!(l[at - 1], "-");
+            assert_eq!(l[at + 1], "Delete nook…");
+            assert_eq!(at + 2, l.len());
+            assert!(menu.iter().any(|e| matches!(
+                e,
+                Entry::Item {
+                    command: NookCommand::NookSettings,
+                    ..
+                }
+            )));
+        }
     }
 
     #[test]
@@ -596,10 +712,12 @@ mod tests {
                 "Tidy my desktop…",
                 "-",
                 "Hide nooks",
+                "Settings",
                 "-",
                 "Exit"
             ]
         );
+        assert_eq!(bold(&tray_menu(false)), ["Settings"]);
         assert_eq!(labels(&tray_menu(true))[4], "Show nooks");
     }
 

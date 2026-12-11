@@ -29,22 +29,30 @@
 //! ([`QuickHide`]), which runs only while the setting is on. Settings apply at once
 //! (`update_settings`).
 //!
-//! What a person asks for (the tray, a nook's menu, and later the UI process's windows) goes
+//! What a person asks for (the tray, a nook's menu, and the UI process's windows) goes
 //! through one entry point, [`App::run_command`], with [`App::status`],
 //! [`App::tidy_plan`] and [`App::on_status_changed`] to report back (see `commands`).
 //! "New folder view…" asks the shell helper's folder picker and makes the nook when it
-//! answers. "Tidy my desktop…" shows a task dialog until the UI plan's Tidy window exists; it
-//! runs from the hidden window with the app not borrowed (`show_tidy`), so everything else
-//! goes on while it's open.
+//! answers.
 //!
-//! Still to come with the UI and ship plans: Welcome, Settings and Start with Windows. Each
-//! slots in as a command here.
+//! Settings, Welcome and "Tidy my desktop…" are windows of the UI process
+//! ([`UiHost`](crate::ui_host::UiHost)), started when one is asked for: by the tray (its
+//! Settings, or a left-click on the icon), a nook's menu, a second start, or the UI itself.
+//! Its commands arrive at the hidden window (`WM_UI`) and run when the app is free, as the
+//! tray's do; each new [`Status`] is sent to it from `on_status_changed`. If the UI can't be
+//! started, "Tidy my desktop…" falls back to a task dialog, run from the hidden window with
+//! the app not borrowed (`show_tidy`), until the UI plan's Task 8 removes it.
+//!
+//! Still to come with the ship plan: Start with Windows and the 0.1.4 import, refused here
+//! until then.
 
 use crate::commands::{
-    self, Command, ListenerId, NookSummary, Outcome, Status, TidyChoice, TidyPlan,
+    self, Command, ListenerId, NookChange, NookColour, NookSummary, Outcome, SettingChange, Status,
+    TidyChoice, TidyPlan, WindowRequest,
 };
 use crate::menus::{self, ItemCommand, NookCommand, TrayCommand};
 use crate::tray::{self, Tray};
+use crate::ui_host::{UiEvent, UiHost};
 use crate::{log, places};
 use nookery_core::drops::{self, DropContext, DropEffect, DropPlan};
 use nookery_core::items::{self, ItemInfo, ItemMetrics};
@@ -84,8 +92,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EndMenu, GetCursorPos, GetWindowRect,
     IsWindowVisible, KillTimer, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage,
     RegisterClassExW, SetForegroundWindow, SetTimer, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
-    WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -104,6 +112,8 @@ const WM_SHELL: u32 = WM_APP + 4;
 /// or log lines waiting (wParam 1), which are written here so that thread never waits on
 /// the log file.
 const WM_QUICK_HIDE: u32 = WM_APP + 5;
+/// The UI process sent something, or its connection ended.
+const WM_UI: u32 = WM_APP + 6;
 
 /// `ERROR_CANCELLED`: the user said no (at the admin prompt, say). Not a failure.
 const CANCELLED: u32 = 1223;
@@ -137,6 +147,10 @@ const REFRESH_MS: u32 = 250;
 /// Brings back what arrived while the app was busy.
 const RETRY_TIMER: usize = 4;
 const RETRY_MS: u32 = 100;
+/// Development builds in a sandbox, with `NOOKERY_TEST_MENU_CLOSE_MS`: ends a nook's menu that
+/// long after it shows.
+#[cfg(debug_assertions)]
+const TEST_MENU_CLOSE_TIMER: usize = 5;
 
 /// 0.1.4's `FindFree` spacing.
 const SPACING: f64 = 16.0;
@@ -213,9 +227,15 @@ mod test_messages {
     /// process would.
     pub const COMMAND: u32 = WM_APP + 43;
     /// Development builds: writes `status()` to the sandbox's `data\test-status.txt`
-    /// (`Status::test_line`).
+    /// (`commands::status_test_line`).
     pub const STATUS: u32 = WM_APP + 44;
-    pub const LAST: u32 = STATUS;
+    /// Development builds: the tray's Settings, as its menu or a left-click on the icon does.
+    pub const TRAY_SETTINGS: u32 = WM_APP + 45;
+    /// Development builds: "Nook settings…" from the first nook's menu.
+    pub const NOOK_SETTINGS: u32 = WM_APP + 46;
+    /// Development builds: the UI process's id, or 0 when none runs.
+    pub const UI_PID: u32 = WM_APP + 47;
+    pub const LAST: u32 = UI_PID;
 
     /// The commands `COMMAND` runs, by wParam.
     #[cfg(any(debug_assertions, feature = "measure"))]
@@ -294,8 +314,13 @@ struct Inbox {
     explorer: Cell<bool>,
     end_session: Cell<bool>,
     double_click: Cell<bool>,
-    /// "Tidy my desktop…" was chosen: its dialog shows once the app is free.
+    /// "Tidy my desktop…" was chosen and the UI couldn't start: its dialog shows once the app
+    /// is free.
     tidy: Cell<bool>,
+    /// The UI process sent something, or its connection ended.
+    ui: Cell<bool>,
+    /// A left-click on the tray icon: Settings.
+    tray_click: Cell<bool>,
 }
 
 /// The layout waiting for the save timer, and where it goes: reachable without borrowing the
@@ -626,6 +651,10 @@ pub struct App {
     /// The loose count the listeners last heard, so a desktop-only change that alters it is
     /// told too.
     last_loose: Option<usize>,
+    /// The UI process (Settings, Welcome, Tidy), while one runs.
+    ui: UiHost,
+    /// The status listener that sends the UI each new status.
+    ui_listener: Option<ListenerId>,
     closed: bool,
 }
 
@@ -754,6 +783,8 @@ impl App {
                 status_listeners: Vec::new(),
                 next_listener: 0,
                 last_loose: None,
+                ui: UiHost::new(hwnd, WM_UI, sandbox),
+                ui_listener: None,
                 closed: false,
             })
         }))
@@ -928,15 +959,104 @@ impl App {
         if inbox(|i| &i.shell) {
             self.take_shell_replies();
         }
+        if inbox(|i| &i.ui) {
+            self.take_ui();
+        }
         for id in std::mem::take(&mut self.to_delete) {
             self.delete_nook(&id);
         }
+        if self.closed {
+            return;
+        }
+        if inbox(|i| &i.tray_click) {
+            self.run_tray_command(TrayCommand::Settings);
+        }
         if self.signals.show.swap(false, Ordering::SeqCst) {
-            // Started again while running: bring the nooks back if they're hidden. (Welcome
-            // and Settings, which 0.1.4 opened here, arrive with the UI plan.)
+            // Started again while running (`OnOpenedAgain`): bring the nooks back if they're
+            // hidden, then Welcome with no nooks, else Settings.
             log::line("Started again: showing the nooks.");
             if self.hidden {
                 self.toggle_hidden();
+            }
+            self.open_window(if self.engine.layout().nooks.is_empty() {
+                WindowRequest::Welcome
+            } else {
+                WindowRequest::Settings { nook: None }
+            });
+        }
+    }
+
+    /// What the UI process sent, in order: its hello, its commands (each answered with its
+    /// outcome, after any status the command changed), and the end of its connection.
+    fn take_ui(&mut self) {
+        for event in self.ui.take_events() {
+            if self.closed {
+                return;
+            }
+            match event {
+                UiEvent::Hello(protocol) => match nookery_ipc::check_hello(protocol) {
+                    Ok(()) => {
+                        let status = self.status();
+                        if let Some(sender) = self.ui.greet(status) {
+                            if let Some(old) = self.ui_listener.take() {
+                                self.remove_status_listener(old);
+                            }
+                            self.ui_listener =
+                                Some(self.on_status_changed(Box::new(move |status: &Status| {
+                                    sender.send_latest(nookery_ipc::ToUi::Status(status.clone()))
+                                })));
+                        }
+                    }
+                    Err(_) => {
+                        self.forget_ui_listener();
+                        self.ui.refuse();
+                    }
+                },
+                UiEvent::Command { seq, command } => {
+                    let outcome = if self.ui.greeted() {
+                        self.run_command(command)
+                    } else {
+                        Outcome::Refused("the settings window hasn't said hello".to_owned())
+                    };
+                    self.ui.send(nookery_ipc::ToUi::Outcome { seq, outcome });
+                }
+                UiEvent::Closed(end) => {
+                    self.forget_ui_listener();
+                    self.ui.closed(end);
+                }
+            }
+        }
+    }
+
+    fn forget_ui_listener(&mut self) {
+        if let Some(id) = self.ui_listener.take() {
+            self.remove_status_listener(id);
+        }
+    }
+
+    /// Opens a window of the UI process, starting it if needed. If it can't start, "Tidy my
+    /// desktop…" falls back to its task dialog.
+    fn open_window(&mut self, window: WindowRequest) -> Outcome {
+        if self.closed {
+            return Outcome::Refused("Nookery is closing".to_owned());
+        }
+        let tidy = window == WindowRequest::Tidy;
+        match self.ui.open(window) {
+            Ok(()) => Outcome::Started,
+            Err(e) => {
+                log::report(
+                    "Couldn't start the settings window.",
+                    e.raw_os_error().map(|c| c as u32),
+                );
+                if tidy {
+                    // Shown by the hidden window once the app is free (`show_tidy`): a nook's
+                    // menu chooses this from inside its own call.
+                    INBOX.with(|i| i.tidy.set(true));
+                    unsafe { PostMessageW(self.hwnd, WM_WAKE, 0, 0) };
+                    Outcome::Started
+                } else {
+                    Outcome::Refused("the settings window couldn't start".to_owned())
+                }
             }
         }
     }
@@ -1448,7 +1568,7 @@ impl App {
             icon_size: Default::default(),
             sort: Default::default(),
             collects: None,
-            look: Default::default(),
+            look: self.settings.default_look,
             gradient: None,
             transparency: 0,
         };
@@ -1500,7 +1620,17 @@ impl App {
             NookCommand::ToggleRolledUp => self.toggle_rolled_up(id),
             NookCommand::IconSize(size) => self.set(id, |n| n.icon_size = size),
             NookCommand::Sort(sort) => self.set(id, |n| n.sort = sort),
-            NookCommand::Tint(tint) => self.set(id, |n| n.tint = tint),
+            NookCommand::Tint(tint) => self.set(id, |n| {
+                n.tint = tint;
+                n.gradient = None;
+            }),
+            NookCommand::Gradient(gradient) => self.set(id, |n| n.gradient = Some(gradient)),
+            NookCommand::Look(look) => self.set(id, |n| n.look = look),
+            NookCommand::NookSettings => {
+                self.open_window(WindowRequest::Settings {
+                    nook: Some(id.to_owned()),
+                });
+            }
             NookCommand::KeepTidy(None) => self.set(id, |n| n.collects = None),
             NookCommand::KeepTidy(Some(c)) => {
                 self.change(|l| menus::claim_category(l, id, c), false)
@@ -1636,20 +1766,23 @@ impl App {
     }
 
     /// `DeleteNook`, once the user said yes: its items go back on the desktop (shared ones
-    /// only if Windows lets them show again, else nothing changes) and the nook goes.
-    fn delete_nook(&mut self, id: &str) {
+    /// only if Windows lets them show again, else nothing changes) and the nook goes. False if
+    /// it stayed.
+    fn delete_nook(&mut self, id: &str) -> bool {
         if self.closed {
-            return;
+            return false;
         }
         let Some(nook) = self.engine.layout().find(id).cloned() else {
-            return;
+            return false;
         };
         if !self.engine.ensure_releasable(&nook.items) {
+            self.after_engine();
             self.notify(SHARED_STAY_PUT.0, SHARED_STAY_PUT.1);
-            return;
+            return false;
         }
         self.change(|l| l.delete(id).0, false);
         log::line("A nook was deleted.");
+        true
     }
 
     /// `Recycle`: Nookery's own items are shown first, so they're visible in the bin and come
@@ -1853,19 +1986,27 @@ impl App {
             TrayCommand::NewFolderView => Command::NewFolderView,
             TrayCommand::Tidy => Command::OpenTidy,
             TrayCommand::ToggleHidden => Command::ToggleHidden,
+            TrayCommand::Settings => {
+                self.open_window(WindowRequest::Settings { nook: None });
+                return;
+            }
             TrayCommand::Exit => Command::Exit,
         });
     }
 
     // ---- the command API: one entry point for the tray, the menus and the UI process -----------
 
-    /// Does what a person asked for. The tray, a nook's menu and the test messages all come
-    /// here; the UI plan's pipe will too. Commands that show something of their own (the
-    /// folder picker, the Tidy dialog) start it and return: its answer arrives later.
+    /// Does what a person asked for. The tray, a nook's menu, the UI process and the test
+    /// messages all come here. Commands that show something of their own (the folder picker,
+    /// a window of the UI process, a notice) start it and return: its answer arrives later.
+    /// Every id, title and number is checked here: the UI process's commands are trusted no
+    /// more than that.
     pub fn run_command(&mut self, command: Command) -> Outcome {
+        let refused = |why: &str| Outcome::Refused(why.to_owned());
         if self.closed {
-            return Outcome::Refused("Nookery is closing");
+            return refused("Nookery is closing");
         }
+        let no_such_nook = |a: &App, id: &str| a.engine.layout().find(id).is_none();
         match command {
             Command::NewNook => {
                 self.create_nook();
@@ -1878,32 +2019,61 @@ impl App {
             }
             Command::RenameNook { id, title } => {
                 if title.trim().is_empty() {
-                    return Outcome::Refused("a nook's title can't be empty");
+                    return refused("a nook's title can't be empty");
                 }
-                if self.engine.layout().find(&id).is_none() {
-                    return Outcome::Refused("there's no such nook");
+                if no_such_nook(self, &id) {
+                    return refused("there's no such nook");
                 }
                 self.rename_nook_to(&id, &title);
                 Outcome::Done
             }
             Command::DeleteNook { id } => {
-                if self.engine.layout().find(&id).is_none() {
-                    return Outcome::Refused("there's no such nook");
+                if no_such_nook(self, &id) {
+                    return refused("there's no such nook");
                 }
                 self.ask_delete_nook(&id);
                 Outcome::Started
             }
-            Command::OpenTidy => {
-                // Shown by the hidden window once the app is free (`show_tidy`): a nook's
-                // menu chooses this from inside its own call.
-                INBOX.with(|i| i.tidy.set(true));
-                unsafe { PostMessageW(self.hwnd, WM_WAKE, 0, 0) };
-                Outcome::Started
+            Command::DeleteNookNow { id } => {
+                if no_such_nook(self, &id) {
+                    return refused("there's no such nook");
+                }
+                if self.delete_nook(&id) {
+                    Outcome::Done
+                } else {
+                    Outcome::SharedStayPut
+                }
             }
+            Command::OpenNookFolder { id } => {
+                match self
+                    .engine
+                    .layout()
+                    .find(&id)
+                    .map(|n| n.folder_path.clone())
+                {
+                    None => refused("there's no such nook"),
+                    Some(None) => refused("that nook isn't a folder view"),
+                    Some(Some(folder)) => {
+                        self.open_paths(&[folder]);
+                        Outcome::Started
+                    }
+                }
+            }
+            Command::OpenTidy => self.open_window(WindowRequest::Tidy),
             Command::Tidy => self.tidy(),
             Command::UndoTidy => self.undo_tidy(),
             Command::ReleaseEverything => self.release_everything(),
-            Command::SetSettings(settings) => {
+            Command::SetSetting(change) => {
+                let mut settings = self.settings.clone();
+                match change {
+                    SettingChange::QuickHide(on) => settings.quick_hide = on,
+                    SettingChange::KeepTidy(on) => settings.keep_tidy = on,
+                    SettingChange::CheckForUpdates(on) => settings.check_for_updates = on,
+                    SettingChange::DefaultLook(look) => settings.default_look = look,
+                    SettingChange::Unknown => {
+                        return refused("this build doesn't know that setting");
+                    }
+                }
                 self.update_settings(settings);
                 Outcome::Done
             }
@@ -1915,7 +2085,117 @@ impl App {
                 self.shut_down("Exit chosen");
                 Outcome::Done
             }
+            Command::SetNook { id, change } => {
+                if no_such_nook(self, &id) {
+                    return refused("there's no such nook");
+                }
+                self.set_nook(&id, change)
+            }
+            Command::ApplyLookToAll(look) => {
+                self.change(
+                    |l| {
+                        let mut next = l.clone();
+                        for n in &mut next.nooks {
+                            n.look = look;
+                        }
+                        next
+                    },
+                    false,
+                );
+                let mut settings = self.settings.clone();
+                settings.default_look = look;
+                self.update_settings(settings);
+                Outcome::Done
+            }
+            Command::OpenDataFolder => match places::data_dir() {
+                Ok(dir) => self.open_folder(&dir),
+                Err(_) => refused("there's no data folder"),
+            },
+            Command::OpenLogFolder => match places::data_dir() {
+                Ok(dir) => self.open_folder(&dir.join("logs")),
+                Err(_) => refused("there's no data folder"),
+            },
+            Command::Welcomed => {
+                if !self.settings.has_welcomed {
+                    let mut settings = self.settings.clone();
+                    settings.has_welcomed = true;
+                    self.update_settings(settings);
+                }
+                Outcome::Done
+            }
+            // The ship plan's: their controls stay hidden until it handles them.
+            Command::SetStartWithWindows(_) | Command::BringNooksOver | Command::ShowLeftovers => {
+                refused("not in this build yet")
+            }
+            Command::Unknown => refused("this build doesn't know that command"),
         }
+    }
+
+    /// One change to one nook that exists, from its Settings page, checked as the nook's menu
+    /// checks it.
+    fn set_nook(&mut self, id: &str, change: NookChange) -> Outcome {
+        match change {
+            NookChange::Title(title) => {
+                if title.trim().is_empty() {
+                    return Outcome::Refused("a nook's title can't be empty".to_owned());
+                }
+                self.rename_nook_to(id, &title);
+            }
+            NookChange::Look(look) => self.set(id, |n| n.look = look),
+            NookChange::Colour(NookColour::Solid(tint)) => {
+                self.run_nook_command(id, NookCommand::Tint(tint))
+            }
+            NookChange::Colour(NookColour::Gradient(g)) => {
+                self.run_nook_command(id, NookCommand::Gradient(g))
+            }
+            // Clamped and rounded to a step the nook draws.
+            NookChange::Transparency(t) => self.set(id, |n| n.set_transparency(f64::from(t))),
+            NookChange::IconSize(size) => self.set(id, |n| n.icon_size = size),
+            NookChange::Sort(sort) => self.set(id, |n| n.sort = sort),
+            NookChange::Collects(collects) => {
+                let group = self
+                    .engine
+                    .layout()
+                    .find(id)
+                    .is_some_and(|n| n.kind == NookKind::Group);
+                match collects {
+                    Some(_) if !group => {
+                        return Outcome::Refused("a folder view can't keep things tidy".to_owned());
+                    }
+                    c => self.run_nook_command(id, NookCommand::KeepTidy(c)),
+                }
+            }
+            NookChange::RolledUp(rolled) => {
+                if self
+                    .engine
+                    .layout()
+                    .find(id)
+                    .is_some_and(|n| n.rolled_up != rolled)
+                {
+                    self.toggle_rolled_up(id);
+                }
+            }
+            NookChange::Unknown => {
+                return Outcome::Refused("this build doesn't know that change".to_owned());
+            }
+        }
+        Outcome::Done
+    }
+
+    /// Opens one of Nookery's own folders in Explorer, through the open lane. Development
+    /// builds in a sandbox with `NOOKERY_TEST_OPEN=record` only write it to the sandbox's
+    /// `data\test-opens.txt`, so tests check the request without an Explorer window.
+    fn open_folder(&mut self, folder: &Path) -> Outcome {
+        let folder = folder.to_string_lossy().into_owned();
+        #[cfg(debug_assertions)]
+        if self.sandbox && std::env::var("NOOKERY_TEST_OPEN").is_ok_and(|v| v == "record") {
+            if let Ok(dir) = places::data_dir() {
+                let _ = std::fs::write(dir.join("test-opens.txt"), &folder);
+            }
+            return Outcome::Started;
+        }
+        self.open_paths(&[folder]);
+        Outcome::Started
     }
 
     /// What Settings shows (0.1.4's `NookManager` properties).
@@ -1937,6 +2217,17 @@ impl App {
                             folder_items(n.folder_path.as_deref(), self.hide_extensions).len()
                         }
                     },
+                    folder: n.folder_path.clone(),
+                    collects: n.collects,
+                    rolled_up: n.rolled_up,
+                    look: n.look,
+                    colour: match n.gradient {
+                        Some(g) => NookColour::Gradient(g),
+                        None => NookColour::Solid(n.tint),
+                    },
+                    transparency: n.transparency,
+                    icon_size: n.icon_size,
+                    sort: n.sort,
                 })
                 .collect(),
             claimed: layout.claimed().len(),
@@ -1947,6 +2238,11 @@ impl App {
             shows_hidden_files: read_shows_hidden_files(),
             nooks_hidden: self.hidden,
             can_undo: self.before_tidy.is_some(),
+            tidy: self.tidy_plan(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            // The ship plan's: hidden until then.
+            start_with_windows: None,
+            old_nooks: None,
         }
     }
 
@@ -1962,12 +2258,10 @@ impl App {
     }
 
     /// Calls `f` with a fresh [`Status`] after each change: the layout, hiding the nooks, the
-    /// settings, or the loose count. The UI plan's pipe hooks in here. `f` runs while the app
-    /// is borrowed: it may only send the status on (to a pipe, a channel, a file), never call
-    /// back into the app. Returns the id [`remove_status_listener`](Self::remove_status_listener)
-    /// takes.
-    // Used by the test switches now, and by the UI plan.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    /// settings, or the loose count. The UI process's connection hooks in here. `f` runs while
+    /// the app is borrowed: it may only send the status on (to a pipe, a channel, a file),
+    /// never call back into the app. Returns the id
+    /// [`remove_status_listener`](Self::remove_status_listener) takes.
     pub fn on_status_changed(&mut self, f: StatusListener) -> ListenerId {
         self.next_listener += 1;
         let id = ListenerId(self.next_listener);
@@ -1976,8 +2270,6 @@ impl App {
     }
 
     /// Stops calling the listener `on_status_changed` gave `id`.
-    // For the UI plan (a pipe that closes).
-    #[allow(dead_code)]
     pub fn remove_status_listener(&mut self, id: ListenerId) {
         self.status_listeners.retain(|(i, _)| *i != id);
     }
@@ -2047,7 +2339,7 @@ impl App {
             icon_size: Default::default(),
             sort: SortOrder::Name,
             collects: None,
-            look: Default::default(),
+            look: self.settings.default_look,
             gradient: None,
             transparency: 0,
         };
@@ -2069,11 +2361,21 @@ impl App {
         }
         let Some(primary) = primary(&current_displays()) else {
             log::line("No monitor was reported, so nothing was tidied.");
-            return Outcome::Refused("no monitor was reported");
+            return Outcome::Refused("no monitor was reported".to_owned());
         };
         let before = self.engine.layout().clone();
+        // Tidy's new nooks take the default look, as new nooks do.
+        let look = self.settings.default_look;
         self.change(
-            |l| tidy::tidy(l, &loose, &primary, &natural_names, &mut new_id),
+            |l| {
+                let mut next = tidy::tidy(l, &loose, &primary, &natural_names, &mut new_id);
+                for n in &mut next.nooks {
+                    if l.find(&n.id).is_none() {
+                        n.look = look;
+                    }
+                }
+                next
+            },
             true,
         );
         self.before_tidy = Some((before, self.engine.layout().clone()));
@@ -2155,6 +2457,9 @@ impl App {
         }
         self.closed = true;
         log::line(&format!("Nookery exiting ({reason})."));
+        // The UI's windows close first: it holds nothing of its own to save.
+        self.forget_ui_listener();
+        self.ui.close();
         for timer in [SAVE_TIMER, TICK_TIMER, REFRESH_TIMER, RETRY_TIMER] {
             unsafe { KillTimer(self.hwnd, timer) };
         }
@@ -2255,6 +2560,14 @@ impl NookHost for App {
             return;
         };
         let entries = menus::nook_menu(nook);
+        #[cfg(debug_assertions)]
+        if let Some(ms) = std::env::var("NOOKERY_TEST_MENU_CLOSE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|_| self.sandbox)
+        {
+            unsafe { SetTimer(self.hwnd, TEST_MENU_CLOSE_TIMER, ms, None) };
+        }
         if let Some(command) = menus::show(&entries, owner, at_px)
             && !self.closed
         {
@@ -2556,9 +2869,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             pump(hwnd);
         }
+        WM_UI => {
+            flag(|i| &i.ui);
+            pump(hwnd);
+        }
         WM_TIMER => {
             #[cfg(feature = "measure")]
             nookery_win::measure::timer_fired();
+            #[cfg(debug_assertions)]
+            if wparam == TEST_MENU_CLOSE_TIMER {
+                unsafe {
+                    KillTimer(hwnd, TEST_MENU_CLOSE_TIMER);
+                    EndMenu();
+                }
+                return 0;
+            }
             if wparam == RETRY_TIMER {
                 unsafe { KillTimer(hwnd, RETRY_TIMER) };
                 pump(hwnd);
@@ -2573,8 +2898,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let event = (lparam & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                 show_tray_menu(hwnd);
+            } else if event == WM_LBUTTONUP {
+                // Settings, as 0.1.4's left-click: once the app is free.
+                flag(|i| &i.tray_click);
+                pump(hwnd);
             }
-            // A left-click does nothing yet (Settings arrives with the UI plan).
         }
         WM_DISPLAYCHANGE => {
             flag(|i| &i.displays);
@@ -2838,28 +3166,44 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::SETTING => {
             let on = wparam & 1 == 1;
-            let mut settings = a.settings.clone();
-            match wparam >> 1 {
-                0 => settings.quick_hide = on,
-                1 => settings.keep_tidy = on,
+            let change = match wparam >> 1 {
+                0 => SettingChange::QuickHide(on),
+                1 => SettingChange::KeepTidy(on),
                 _ => return -2,
-            }
-            a.run_command(Command::SetSettings(settings));
+            };
+            a.run_command(Command::SetSetting(change));
             0
         }
         #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::COMMAND => match test_messages::COMMANDS.get(wparam) {
-            Some(command) => a.run_command(command()).test_code(),
+            Some(command) => commands::outcome_test_code(&a.run_command(command())),
             None => -2,
         },
         #[cfg(debug_assertions)]
         test_messages::STATUS => match places::data_dir() {
             Ok(dir) => {
-                let _ = std::fs::write(dir.join("test-status.txt"), a.status().test_line());
+                let _ = std::fs::write(
+                    dir.join("test-status.txt"),
+                    commands::status_test_line(&a.status()),
+                );
                 0
             }
             Err(_) => -2,
         },
+        #[cfg(debug_assertions)]
+        test_messages::TRAY_SETTINGS => {
+            a.run_tray_command(TrayCommand::Settings);
+            0
+        }
+        #[cfg(debug_assertions)]
+        test_messages::NOOK_SETTINGS => {
+            if let Some(id) = first {
+                a.run_nook_command(&id, NookCommand::NookSettings);
+            }
+            0
+        }
+        #[cfg(debug_assertions)]
+        test_messages::UI_PID => a.ui.pid().map_or(0, |p| p as LRESULT),
         #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::DELETE_NOOK => {
             if let Some(id) = first {
@@ -2990,7 +3334,7 @@ fn record_status_change(status: &Status) {
     let Ok(dir) = places::data_dir() else {
         return;
     };
-    let line = status.test_line();
+    let line = commands::status_test_line(status);
     let first = line.lines().next().unwrap_or_default();
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)

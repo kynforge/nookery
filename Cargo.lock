@@ -521,7 +521,9 @@ name = "nookery"
 version = "0.1.0"
 dependencies = [
  "nookery-core",
+ "nookery-ipc",
  "nookery-win",
+ "serde_json",
  "tempfile",
  "velopack",
  "windows-sys 0.101.0",

@@ -128,6 +128,10 @@ fn command(sb: &TempDir, args: &[&str]) -> Command {
         .env_remove("NOOKERY_TOPMOST")
         // Rename editors stay open while the user works in another app.
         .env("NOOKERY_TEST_FOCUS", "lenient")
+        // No UI process (whether or not `nookery-ui.exe` has been built): Settings doesn't
+        // open, and "Tidy my desktop…" falls back to its task dialog. `tests/ui.rs` covers the
+        // UI process with a stub.
+        .env("NOOKERY_UI_EXE", sb.path().join("no-ui.exe"))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     c

@@ -4,12 +4,14 @@
 //! app itself (`app::run`).
 
 mod app;
+mod child;
 mod commands;
 mod log;
 mod menus;
 mod places;
 mod release_all;
 mod tray;
+mod ui_host;
 
 use std::process::ExitCode;
 use std::time::Duration;

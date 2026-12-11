@@ -10,9 +10,11 @@
 //! The main process owns every file and every decision: no message from the UI carries a path,
 //! and the main process checks every id, title and number it is sent.
 
+pub mod connection;
 pub mod frame;
 pub mod messages;
 
+pub use connection::{Connection, Message, Sender};
 pub use frame::{MAX_FRAME, read_frame, write_frame};
 pub use messages::{
     Command, Gradient, Look, NookChange, NookColour, NookSummary, OldNooks, Outcome, SettingChange,
