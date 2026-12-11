@@ -69,7 +69,7 @@ pub enum Outcome {
     Refused(&'static str),
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "measure"))]
 impl Outcome {
     /// Development builds: the test message's answer for this outcome.
     pub fn test_code(self) -> isize {

@@ -132,6 +132,17 @@ unsafe extern "system" fn owner_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    #[cfg(feature = "measure")]
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER
+        && wparam == crate::measure::MENU_CLOSE_TIMER
+    {
+        // SAFETY: this thread's own window; ending a menu that has gone is no matter.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, wparam);
+            windows_sys::Win32::UI::WindowsAndMessaging::EndMenu();
+        }
+        return 0;
+    }
     #[cfg(debug_assertions)]
     if let Some(result) = test::on_message(hwnd, msg, wparam)
         .or_else(|| super::file_ops::test::on_message(msg, wparam))
@@ -148,7 +159,10 @@ unsafe extern "system" fn owner_proc(
 /// Passes the open menu's owner-drawn and submenu messages to Explorer's handler
 /// (`IContextMenu3`, else `IContextMenu2`), as `ShellContextMenu.HandleMessage` did. `Some`
 /// when handled.
-#[cfg_attr(not(debug_assertions), allow(unused_variables))]
+#[cfg_attr(
+    not(any(debug_assertions, feature = "measure")),
+    allow(unused_variables)
+)]
 fn forward(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     if !matches!(
         msg,
@@ -162,6 +176,21 @@ fn forward(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESU
         let active = guard.as_mut()?;
         if msg == WM_INITMENUPOPUP && !active.shown {
             active.shown = true;
+            #[cfg(feature = "measure")]
+            {
+                crate::measure::stamp("menu shown");
+                if let Some(ms) = crate::measure::menu_close_ms() {
+                    // SAFETY: the owner window is this thread's.
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(
+                            hwnd,
+                            crate::measure::MENU_CLOSE_TIMER,
+                            ms,
+                            None,
+                        )
+                    };
+                }
+            }
             #[cfg(debug_assertions)]
             test::menu_shown(hwnd, active.extras);
         }

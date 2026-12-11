@@ -218,7 +218,7 @@ mod test_messages {
     pub const LAST: u32 = STATUS;
 
     /// The commands `COMMAND` runs, by wParam.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "measure"))]
     pub const COMMANDS: [fn() -> crate::commands::Command; 8] = {
         use crate::commands::Command as C;
         [
@@ -2300,6 +2300,8 @@ impl NookHost for App {
             .find(id)
             .is_some_and(|n| n.kind == NookKind::Folder);
         if folder && !self.closed {
+            #[cfg(feature = "measure")]
+            nookery_win::measure::stamp("hover");
             self.warm_up(path);
         }
     }
@@ -2667,9 +2669,9 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             0
         }
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::SHELL_PID => a.shell.shell_helper_pid().map_or(0, |p| p as LRESULT),
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::HOVER => {
             let target = a
                 .engine
@@ -2686,7 +2688,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             0
         }
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::ITEM_COMMAND => {
             const COMMANDS: [ItemCommand; 8] = [
                 ItemCommand::Open,
@@ -2752,7 +2754,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             LRESULT::from(!open.is_empty())
         }
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::RENAME_ITEM => {
             let target = a
                 .engine
@@ -2779,7 +2781,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             _ => -2,
         },
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::DROP => {
             let Some(id) = a
                 .engine
@@ -2807,12 +2809,12 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             NookHost::dropped(&mut *a, &id, data, index, wparam & 0x100 != 0);
             0
         }
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::DOUBLE_CLICK => {
             a.on_double_click();
             0
         }
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::SETTING => {
             let on = wparam & 1 == 1;
             let mut settings = a.settings.clone();
@@ -2824,7 +2826,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             a.run_command(Command::SetSettings(settings));
             0
         }
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::COMMAND => match test_messages::COMMANDS.get(wparam) {
             Some(command) => a.run_command(command()).test_code(),
             None => -2,
@@ -2837,14 +2839,14 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             Err(_) => -2,
         },
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::DELETE_NOOK => {
             if let Some(id) = first {
                 a.run_command(Command::DeleteNook { id });
             }
             0
         }
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::NOTICE_BUTTON => {
             let Some(id) = first.filter(|id| a.asking.contains_key(id)) else {
                 return -2;

@@ -338,6 +338,8 @@ pub fn show<C: Copy>(entries: &[Entry<C>], owner: HWND, at: POINT) -> Option<C> 
         return None;
     }
     build(menu, entries, &mut commands);
+    #[cfg(feature = "measure")]
+    let _watch = nookery_win::measure::MenuWatch::new();
     let chosen = unsafe {
         // The owner must be in front, or the menu doesn't close when the user clicks away.
         SetForegroundWindow(owner);

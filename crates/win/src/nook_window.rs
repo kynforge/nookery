@@ -1874,6 +1874,8 @@ impl State {
                 Handled::with(0)
             }
             WM_RBUTTONUP => {
+                #[cfg(feature = "measure")]
+                crate::measure::stamp("right-click");
                 let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
                 let at = self.client_to_screen(x_of(lparam), y_of(lparam));
                 match self.view.hit(x, y) {

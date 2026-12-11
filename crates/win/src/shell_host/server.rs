@@ -88,6 +88,8 @@ pub fn host_main(args: &[String]) -> i32 {
     {
         menu::set_parent(pid);
     }
+    #[cfg(feature = "measure")]
+    crate::measure::stamp("helper started");
     let _ole = Ole::init();
     // Dropped before OLE is.
     let _process_ref = menu::process_ref();
@@ -243,6 +245,8 @@ fn answer(request: Request) -> Reply {
         Request::Open { path } => Reply::Opened(open(&path)),
         Request::Prepare { paths } => {
             menu::prepare(&paths);
+            #[cfg(feature = "measure")]
+            crate::measure::stamp("prepared");
             Reply::Prepared
         }
         Request::Menu {
