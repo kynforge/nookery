@@ -9,7 +9,8 @@
 //! - Nothing is sent but `User-Agent: Nookery/<version>`: no cookies, no ids.
 //! - Every read stops at a cap. A download is hashed (SHA-256, BCrypt) as it is written, and
 //!   a wrong size or hash leaves no file.
-//! - [`signer`] and [`verify_signature`]: `WinVerifyTrust`, then the signer's name.
+//! - [`signer`] and [`verify_signature`]: `WinVerifyTrust` with revocation checked along the
+//!   whole chain, then the signing certificate's SHA-256 thumbprint against [`SIGNER_SHA256`].
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -28,11 +29,11 @@ use windows_sys::Win32::Networking::WinHttp::{
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash,
-    BCryptFinishHash, BCryptHashData, CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW,
+    BCryptFinishHash, BCryptHashData,
 };
 use windows_sys::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
-    WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows_sys::core::w;
@@ -520,9 +521,16 @@ const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
 const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003_u32 as i32;
 const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001_u32 as i32;
 
-/// The name of whoever signed `path` (an embedded Authenticode signature that Windows
-/// trusts), None for an unsigned file, or an error for a signature that doesn't verify.
-pub fn signer(path: &Path) -> Result<Option<String>, Error> {
+/// The SHA-256 thumbprint (of the DER encoding) of the certificate that must sign a
+/// downloaded setup file. `None` while Nookery's releases are unsigned: then no signature is
+/// checked at all (see [`verify_signature`]). When signing is added, set this to the signing
+/// certificate's thumbprint, and every update must be signed by exactly that certificate.
+pub const SIGNER_SHA256: Option<[u8; 32]> = None;
+
+/// The SHA-256 thumbprint of the certificate that signed `path` (an embedded Authenticode
+/// signature that Windows trusts, revocation checked along the whole chain), None for an
+/// unsigned file, or an error for a signature that doesn't verify.
+pub fn signer(path: &Path) -> Result<Option<[u8; 32]>, Error> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut file = WINTRUST_FILE_INFO {
@@ -534,7 +542,7 @@ pub fn signer(path: &Path) -> Result<Option<String>, Error> {
     let mut data = WINTRUST_DATA {
         cbStruct: size_of::<WINTRUST_DATA>() as u32,
         dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_NONE,
+        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
         dwUnionChoice: WTD_CHOICE_FILE,
         dwStateAction: WTD_STATEACTION_VERIFY,
         ..Default::default()
@@ -549,7 +557,7 @@ pub fn signer(path: &Path) -> Result<Option<String>, Error> {
             (&raw mut data).cast(),
         )
     };
-    let named = if result == 0 {
+    let thumbprint = if result == 0 {
         // SAFETY: verified, so the state data holds the signer's chain.
         unsafe {
             let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
@@ -561,19 +569,17 @@ pub fn signer(path: &Path) -> Result<Option<String>, Error> {
             if signer.is_null() || (*signer).csCertChain == 0 {
                 None
             } else {
+                // The chain's first element is the signing (leaf) certificate.
                 let cert = (*(*signer).pasCertChain).pCert;
-                let mut name = vec![0u16; 512];
-                let n = CertGetNameStringW(
-                    cert,
-                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                    0,
-                    std::ptr::null(),
-                    name.as_mut_ptr(),
-                    name.len() as u32,
-                );
-                Some(String::from_utf16_lossy(
-                    &name[..(n as usize).saturating_sub(1)],
-                ))
+                if cert.is_null() || (*cert).pbCertEncoded.is_null() {
+                    None
+                } else {
+                    let der = std::slice::from_raw_parts(
+                        (*cert).pbCertEncoded,
+                        (*cert).cbCertEncoded as usize,
+                    );
+                    Some(sha256(der))
+                }
             }
         }
     } else {
@@ -590,20 +596,28 @@ pub fn signer(path: &Path) -> Result<Option<String>, Error> {
         )
     };
     match result {
-        0 => Ok(Some(named.unwrap_or_default())),
+        // Verified, but no certificate could be read: never treated as unsigned.
+        0 => thumbprint.map(Some).ok_or(Error::WrongSigner),
         TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN => Ok(None),
         other => Err(Error::Win32(other as u32)),
     }
 }
 
-/// Checks `path` against `expected`, the running exe's own signer: with one, `path` must be
-/// validly signed by that same name; with none (an unsigned build), anything passes but a
-/// broken signature. The SHA-256 from the feed is checked separately, always.
-pub fn verify_signature(path: &Path, expected: Option<&str>) -> Result<(), Error> {
-    let got = signer(path)?;
-    match expected {
-        None => Ok(()),
-        Some(want) if got.as_deref() == Some(want) => Ok(()),
-        Some(_) => Err(Error::WrongSigner),
+/// Checks `path`'s signature against `expected`, a certificate's SHA-256 thumbprint
+/// (normally [`SIGNER_SHA256`]).
+///
+/// - With one, it fails closed: an unsigned file, a signature that doesn't verify (revoked
+///   included), or any other certificate is an error.
+/// - With none (today: releases are unsigned), no signature is checked at all; the file passes.
+///
+/// Either way this is on top of, never instead of, the size and SHA-256 from the feed that
+/// [`download`] always checks: a file reaches here only after those matched.
+pub fn verify_signature(path: &Path, expected: Option<&[u8; 32]>) -> Result<(), Error> {
+    let Some(want) = expected else {
+        return Ok(());
+    };
+    match signer(path)? {
+        Some(got) if got == *want => Ok(()),
+        _ => Err(Error::WrongSigner),
     }
 }

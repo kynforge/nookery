@@ -263,43 +263,73 @@ fn the_sha256_of_nothing_is_the_known_one() {
 }
 
 #[test]
-fn an_unsigned_file_has_no_signer_and_only_passes_with_none_expected() {
+fn an_unsigned_file_has_no_signer_and_fails_closed_once_a_signer_is_pinned() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("plain.exe");
     std::fs::write(&f, b"MZ not really").unwrap();
     assert_eq!(fetch::signer(&f), Ok(None));
-    assert_eq!(fetch::verify_signature(&f, None), Ok(()));
     assert_eq!(
-        fetch::verify_signature(&f, Some("Kynforge")),
+        fetch::verify_signature(&f, Some(&[7; 32])),
         Err(Error::WrongSigner)
     );
 }
 
-/// Needs a file with an embedded signature: Git for Windows' `git-bash.exe` if it's here.
 #[test]
-fn a_signed_file_names_its_signer_and_a_changed_copy_fails() {
-    let candidates = [r"C:\Program Files\Git\git-bash.exe"];
-    let Some(signed) = candidates.iter().map(Path::new).find(|p| p.is_file()) else {
+fn with_no_signer_pinned_the_signature_is_not_checked() {
+    // Today's releases are unsigned: nothing is pinned.
+    assert_eq!(fetch::SIGNER_SHA256, None);
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("plain.exe");
+    std::fs::write(&f, b"MZ not really").unwrap();
+    assert_eq!(fetch::verify_signature(&f, None), Ok(()));
+    // Even a file whose signature is broken: the feed's size and SHA-256 are what count then.
+    if let Some(signed) = signed_file() {
+        let copy = dir.path().join("changed.exe");
+        std::fs::write(&copy, broken(signed)).unwrap();
+        assert_eq!(fetch::verify_signature(&copy, None), Ok(()));
+    }
+}
+
+/// A file with an embedded signature: Git for Windows' `git-bash.exe` if it's here.
+fn signed_file() -> Option<&'static Path> {
+    [r"C:\Program Files\Git\git-bash.exe"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+}
+
+/// `signed`'s bytes with one changed, so its signature no longer verifies.
+fn broken(signed: &Path) -> Vec<u8> {
+    let mut bytes = std::fs::read(signed).unwrap();
+    let mid = bytes.len() / 3;
+    bytes[mid] ^= 0xFF;
+    bytes
+}
+
+/// Needs a file with an embedded signature (see `signed_file`).
+#[test]
+fn a_signed_file_passes_only_against_its_own_certificate_and_a_changed_copy_fails() {
+    let Some(signed) = signed_file() else {
         eprintln!("no embedded-signed file to try: skipped");
         return;
     };
-    let subject = fetch::signer(signed).unwrap().expect("signed");
-    assert!(!subject.is_empty());
-    assert_eq!(fetch::verify_signature(signed, Some(&subject)), Ok(()));
+    let thumbprint = fetch::signer(signed).unwrap().expect("signed");
+    assert_ne!(thumbprint, [0; 32]);
+    assert_eq!(fetch::verify_signature(signed, Some(&thumbprint)), Ok(()));
+    // Another certificate's thumbprint: a mismatch fails closed.
+    let mut other = thumbprint;
+    other[0] ^= 1;
     assert_eq!(
-        fetch::verify_signature(signed, Some("Someone Else")),
+        fetch::verify_signature(signed, Some(&other)),
         Err(Error::WrongSigner)
     );
 
     let dir = tempfile::tempdir().unwrap();
     let copy = dir.path().join("changed.exe");
-    let mut bytes = std::fs::read(signed).unwrap();
-    let mid = bytes.len() / 3;
-    bytes[mid] ^= 0xFF;
-    std::fs::write(&copy, &bytes).unwrap();
+    std::fs::write(&copy, broken(signed)).unwrap();
     assert!(
         fetch::signer(&copy).is_err(),
         "a broken signature is an error"
     );
-    assert!(fetch::verify_signature(&copy, Some(&subject)).is_err());
+    assert!(fetch::verify_signature(&copy, Some(&thumbprint)).is_err());
 }
