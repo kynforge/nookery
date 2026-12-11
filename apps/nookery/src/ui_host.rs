@@ -290,7 +290,7 @@ impl UiHost {
     }
 
     /// The running UI's process id, if one runs (for the test messages).
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "measure"))]
     pub fn pid(&self) -> Option<u32> {
         self.link.as_ref().map(|l| l.process.pid)
     }

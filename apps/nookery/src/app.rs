@@ -978,6 +978,8 @@ impl App {
             if let Some(shown) = self.windows.get_mut(id) {
                 looks.put(&mut shown.nook);
                 shown.window.update(&shown.nook, shown.items.clone());
+                #[cfg(feature = "measure")]
+                nookery_win::measure::stamp("looks drawn");
             }
             // Restarting the timer restarts its wait, as the engine's saves do.
             unsafe { SetTimer(self.hwnd, SAVE_TIMER, SAVE_MS, None) };
@@ -3455,23 +3457,23 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             Err(_) => -2,
         },
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::TRAY_SETTINGS => {
             a.run_tray_command(TrayCommand::Settings);
             0
         }
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::NOOK_SETTINGS => {
             if let Some(id) = first {
                 a.run_nook_command(&id, NookCommand::NookSettings);
             }
             0
         }
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::UI_PID => a.ui.pid().map_or(0, |p| p as LRESULT),
         #[cfg(debug_assertions)]
         test_messages::WHAT_RUNS => what_runs(),
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "measure"))]
         test_messages::TRAY_TIDY => {
             a.run_tray_command(TrayCommand::Tidy);
             0
