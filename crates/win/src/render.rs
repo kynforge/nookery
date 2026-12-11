@@ -10,26 +10,30 @@
 use nookery_core::appearance::{self, Fill, NookStyle, Stroke, TitleFont};
 use nookery_core::model::{Look, NookTint, Rect};
 use nookery_core::view::{Argb, NookView, tints};
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io;
 use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Foundation::Numerics::Vector2;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT,
+    D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED,
+    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
+    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Brush,
-    ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush, ID2D1SolidColorBrush,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapRenderTarget,
+    ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -183,7 +187,8 @@ type ThreadBound = PhantomData<*const ()>;
 /// send::<nookery_win::render::Icons>();
 /// ```
 pub struct Renderer {
-    factory: ID2D1Factory,
+    /// The Direct2D factory, shared with the surfaces made from it.
+    shared: Rc<Shared>,
     dwrite: IDWriteFactory,
     title: IDWriteTextFormat,
     title_mono: IDWriteTextFormat,
@@ -222,8 +227,8 @@ impl Renderer {
     #[doc(hidden)]
     pub fn with_mono_family(family: &str) -> io::Result<Renderer> {
         unsafe {
-            let factory: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(io_err)?;
+            let shared = Rc::new(Shared::default());
+            shared.factory()?;
             let dwrite: IDWriteFactory =
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(io_err)?;
             // 0.1.4's IconFont: "Segoe Fluent Icons, Segoe MDL2 Assets". DirectWrite takes one
@@ -347,7 +352,7 @@ impl Renderer {
                 ..spec(&ui, LABEL_SIZE, DWRITE_FONT_WEIGHT_NORMAL)
             })?;
             Ok(Renderer {
-                factory,
+                shared,
                 dwrite,
                 title,
                 title_mono,
@@ -376,7 +381,7 @@ impl Renderer {
     /// window's size or DPI changes. A zero width or height gives a surface that draws
     /// nothing.
     pub fn surface(&self, width_px: u32, height_px: u32, dpi: u32) -> io::Result<Surface> {
-        Surface::new(&self.factory, width_px, height_px, dpi)
+        Surface::new(&self.shared, width_px, height_px, dpi)
     }
 
     /// Measures the banner's text at [`NookView::banner_text_width`] and gives the height to
@@ -416,7 +421,9 @@ impl Renderer {
             return Ok(()); // a zero-size surface
         };
         icons.bind(s.id);
-        let mut used: HashSet<(String, u32)> = HashSet::new();
+        let frame = s.frame.get() + 1;
+        s.frame.set(frame);
+        icons.frame = frame;
         let style = appearance::style(view.nook(), view.dark());
         let result = unsafe {
             target.BeginDraw();
@@ -426,7 +433,7 @@ impl Renderer {
                 gradients: &s.gradients,
                 failed: RefCell::new(None),
             };
-            let drawn = self.draw_nook(s, &paint, &style, view, icons, icon_source, &mut used);
+            let drawn = self.draw_nook(s, &paint, &style, view, icons, icon_source);
             let drawn = match paint.failed.into_inner() {
                 Some(e) => drawn.and(Err(e)),
                 None => drawn,
@@ -437,7 +444,9 @@ impl Renderer {
             drawn.and(ended)
         };
         // Keep the bitmaps of the icons on show; the rest are made again if they come back.
-        icons.bitmaps.retain(|k, _| used.contains(k));
+        icons.bitmaps.retain(|_, b| b.seen == frame);
+        // And the words.
+        s.texts.borrow_mut().retain(|_, t| t.seen == frame);
         // And the gradients this draw used.
         s.gradients.borrow_mut().retain(|g| g.used);
         for g in s.gradients.borrow_mut().iter_mut() {
@@ -455,7 +464,6 @@ impl Renderer {
         view: &NookView,
         icons: &mut Icons,
         icon_source: IconSource,
-        used: &mut HashSet<(String, u32)>,
     ) -> io::Result<()> {
         let t = p.target;
         let nook = view.nook();
@@ -508,20 +516,42 @@ impl Renderer {
             } else {
                 &nook.title
             };
-            if let Some(halo) = style.text_halo {
-                let b = p.solid(halo, HALO_OPACITY);
-                for (dx, dy) in HALO_OFFSETS {
-                    let r = ltrb(
-                        title_text.left + dx,
-                        title_text.top + dy,
-                        title_text.right + dx,
-                        title_text.bottom + dy,
-                    );
-                    self.text(t, words, format, r, &b);
+            let key = TextKey {
+                format: match style.title_font {
+                    TitleFont::SegoeSemiBold13 => TextFormat::Title,
+                    TitleFont::MonoSemiBold12_5 => TextFormat::MonoTitle,
+                    TitleFont::SegoeSemiBold12 => TextFormat::SmallTitle,
+                },
+                size: (
+                    title_text.right - title_text.left,
+                    title_text.bottom - title_text.top,
+                ),
+                ink: (packed(style.text), style.title_opacity),
+                halo: style.text_halo.map(packed),
+                fraction: (0.0, 0.0),
+            };
+            let drawn = self.cached_text(s, p, TITLE_SLOT, words, key, title_text, |rt, o| {
+                let at = |dx: f32, dy: f32| {
+                    ltrb(
+                        title_text.left + o.x + dx,
+                        title_text.top + o.y + dy,
+                        title_text.right + o.x + dx,
+                        title_text.bottom + o.y + dy,
+                    )
+                };
+                if let Some(halo) = style.text_halo {
+                    let b = p.solid(halo, HALO_OPACITY);
+                    for (dx, dy) in HALO_OFFSETS {
+                        self.text(rt, words, format, at(dx, dy), &b);
+                    }
                 }
+                let b = p.solid(style.text, style.title_opacity);
+                self.text(rt, words, format, at(0.0, 0.0), &b);
+                Ok(())
+            });
+            if let Err(e) = drawn {
+                p.failed.borrow_mut().get_or_insert(e);
             }
-            let b = p.solid(style.text, style.title_opacity);
-            self.text(t, words, format, title_text, &b);
             let b = p.solid(style.text, style.chevron_opacity);
             let chevron = view.chevron_glyph().to_string();
             self.text(t, &chevron, &self.chevron, d2d(view.chevron_rect()), &b);
@@ -548,7 +578,7 @@ impl Renderer {
             if viewport.right > viewport.left && viewport.bottom > viewport.top {
                 t.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED);
                 // An error doesn't leave early: the clips are popped and the frame ended first.
-                failed = self.draw_items(s, p, style, view, icons, icon_source, used);
+                failed = self.draw_items(s, p, style, view, icons, icon_source);
                 t.PopAxisAlignedClip();
             }
             if let Some(text) = view.empty_text()
@@ -679,7 +709,6 @@ impl Renderer {
         view: &NookView,
         icons: &mut Icons,
         icon_source: IconSource,
-        used: &mut HashSet<(String, u32)>,
     ) -> io::Result<()> {
         let t = p.target;
         let radius = style.item_radius;
@@ -725,17 +754,24 @@ impl Renderer {
                 }
 
                 // The icon, on whole physical pixels so it is copied 1:1.
-                let key = (item.info.path.clone(), icon_px);
-                let bitmap = match icons.bitmaps.get(&key) {
-                    Some(b) => Some(b.clone()),
-                    None => icon_source(&item.info.path, icon_px)
+                let path = item.info.path.as_str();
+                let bitmap = match icons.bitmaps.get_mut(path) {
+                    Some(b) if b.px == icon_px => {
+                        b.seen = icons.frame;
+                        Some(b.bitmap.clone())
+                    }
+                    _ => icon_source(path, icon_px)
                         .and_then(|p| s.bitmap(&p))
                         .inspect(|b| {
-                            icons.bitmaps.insert(key.clone(), b.clone());
+                            let entry = IconBitmap {
+                                px: icon_px,
+                                bitmap: b.clone(),
+                                seen: icons.frame,
+                            };
+                            icons.bitmaps.insert(path.to_owned(), entry);
                         }),
                 };
                 if let Some(bitmap) = bitmap {
-                    used.insert(key);
                     let r = view.icon_rect(i);
                     let size = bitmap.GetPixelSize();
                     let box_px = icon_px as f32;
@@ -773,46 +809,187 @@ impl Renderer {
                     self.text(t, "!", &self.badge, b, &p.solid(BLACK, 1.0));
                 }
 
+                // The label, drawn once into a bitmap and copied from it while it is unchanged.
                 let label = d2d(view.label_rect(i));
-                let layout = match self.dwrite.CreateTextLayout(
-                    &wide(&item.info.name),
-                    &self.label,
-                    label.right - label.left,
-                    label.bottom - label.top,
-                ) {
-                    Ok(layout) => layout,
-                    Err(e) => {
-                        // Keep drawing; the caller pops the clips and ends the frame.
-                        failed = Err(io_err(e));
-                        continue;
-                    }
+                let key = TextKey {
+                    format: TextFormat::Label,
+                    size: (label.right - label.left, label.bottom - label.top),
+                    ink: (packed(style.text), 1.0),
+                    halo: style.text_halo.map(packed),
+                    fraction: (0.0, 0.0),
                 };
-                if let Some(halo) = style.text_halo {
-                    let b = p.solid(halo, HALO_OPACITY);
-                    for (dx, dy) in HALO_OFFSETS {
-                        t.DrawTextLayout(
-                            point(label.left + dx, label.top + dy),
-                            &layout,
-                            &b,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
+                let name = item.info.name.as_str();
+                let drawn = self.cached_text(s, p, path, name, key, label, |rt, o| {
+                    let layout = self
+                        .dwrite
+                        .CreateTextLayout(
+                            &wide(name),
+                            &self.label,
+                            label.right - label.left,
+                            label.bottom - label.top,
+                        )
+                        .map_err(io_err)?;
+                    if let Some(halo) = style.text_halo {
+                        let b = p.solid(halo, HALO_OPACITY);
+                        for (dx, dy) in HALO_OFFSETS {
+                            rt.DrawTextLayout(
+                                point(label.left + o.x + dx, label.top + o.y + dy),
+                                &layout,
+                                &b,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            );
+                        }
                     }
+                    rt.DrawTextLayout(
+                        point(label.left + o.x, label.top + o.y),
+                        &layout,
+                        &p.solid(style.text, 1.0),
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    Ok(())
+                });
+                if let Err(e) = drawn {
+                    // Keep drawing; the caller pops the clips and ends the frame.
+                    failed = Err(e);
                 }
-                t.DrawTextLayout(
-                    point(label.left, label.top),
-                    &layout,
-                    &p.solid(style.text, 1.0),
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                );
             }
         }
         failed
     }
 
+    /// Draws words that `draw` paints inside `area` (DIPs) from a bitmap of them kept on the
+    /// surface under `slot`, made again only when `text` or `key` changes. The bitmap sits on
+    /// whole pixels with the words at their own fraction of a pixel, so it copies 1:1 and they
+    /// land exactly where `draw` would have put them. Drawing the same words again and again
+    /// is what makes Direct2D's factory grow its glyph cache; a bitmap draws them once.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cached_text(
+        &self,
+        s: &Surface,
+        p: &Paint,
+        slot: &str,
+        text: &str,
+        mut key: TextKey,
+        area: D2D_RECT_F,
+        draw: impl FnOnce(&ID2D1RenderTarget, Vector2) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if text.is_empty() || area.right <= area.left || area.bottom <= area.top {
+            return Ok(());
+        }
+        let scale = s.dpi as f32 / 96.0;
+        let (x, y) = (
+            (area.left - TEXT_MARGIN) * scale,
+            (area.top - TEXT_MARGIN) * scale,
+        );
+        let (x0, y0) = (x.floor(), y.floor());
+        let x1 = ((area.right + TEXT_MARGIN) * scale).ceil();
+        let y1 = ((area.bottom + TEXT_MARGIN) * scale).ceil();
+        key.fraction = (x - x0, y - y0);
+        let (w, h) = ((x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32);
+        let mut texts = s.texts.borrow_mut();
+        let bitmap = match texts.get_mut(slot) {
+            Some(t) if t.key == key && t.text == text && t.size == (w, h) => {
+                t.seen = s.frame.get();
+                t.bitmap.clone()
+            }
+            _ => {
+                let bitmap = unsafe { self.make_text(s, p, (x0, y0), (w, h), draw)? };
+                s.owner.texts.set(s.owner.texts.get().saturating_add(1));
+                texts.insert(
+                    slot.to_owned(),
+                    TextBitmap {
+                        text: text.to_owned(),
+                        key,
+                        size: (w, h),
+                        bitmap: bitmap.clone(),
+                        seen: s.frame.get(),
+                    },
+                );
+                bitmap
+            }
+        };
+        drop(texts);
+        let dest = ltrb(
+            x0 / scale,
+            y0 / scale,
+            (x0 + w as f32) / scale,
+            (y0 + h as f32) / scale,
+        );
+        unsafe {
+            p.target.DrawBitmap(
+                &bitmap,
+                Some(&dest),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs `draw` on the surface's scratch target, moved so that physical pixel `at` is its
+    /// origin, and copies the `size` pixels it painted into a new bitmap of the surface.
+    unsafe fn make_text(
+        &self,
+        s: &Surface,
+        p: &Paint,
+        at: (f32, f32),
+        size: (u32, u32),
+        draw: impl FnOnce(&ID2D1RenderTarget, Vector2) -> io::Result<()>,
+    ) -> io::Result<ID2D1Bitmap> {
+        let scale = s.dpi as f32 / 96.0;
+        let scratch = s.scratch(p.target, size)?;
+        let rt: &ID2D1RenderTarget = &scratch;
+        let drawn = unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&color(argb(0))));
+            // Where the target's origin falls on the scratch target, in DIPs.
+            let drawn = draw(rt, point(-at.0 / scale, -at.1 / scale));
+            let ended = rt.EndDraw(None, None).map_err(io_err);
+            drawn.and(ended)
+        };
+        drawn?;
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: s.dpi as f32,
+                dpiY: s.dpi as f32,
+            };
+            let bitmap = p
+                .target
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: size.0,
+                        height: size.1,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+                .map_err(io_err)?;
+            bitmap
+                .CopyFromRenderTarget(
+                    Some(&D2D_POINT_2U { x: 0, y: 0 }),
+                    rt,
+                    Some(&D2D_RECT_U {
+                        left: 0,
+                        top: 0,
+                        right: size.0,
+                        bottom: size.1,
+                    }),
+                )
+                .map_err(io_err)?;
+            Ok(bitmap)
+        }
+    }
+
     /// As [`text`](Self::text), cut off at the rectangle's edges.
     unsafe fn clipped_text(
         &self,
-        t: &ID2D1DCRenderTarget,
+        t: &ID2D1RenderTarget,
         text: &str,
         format: &IDWriteTextFormat,
         r: D2D_RECT_F,
@@ -835,7 +1012,7 @@ impl Renderer {
 
     unsafe fn text(
         &self,
-        t: &ID2D1DCRenderTarget,
+        t: &ID2D1RenderTarget,
         text: &str,
         format: &IDWriteTextFormat,
         r: D2D_RECT_F,
@@ -869,6 +1046,73 @@ fn has_family(dwrite: &IDWriteFactory, name: &str) -> bool {
             .FindFamilyName(&HSTRING::from(name), &mut index, &mut exists)
             .is_ok()
             && exists.as_bool()
+    }
+}
+
+// ---- words -------------------------------------------------------------------------------------
+
+/// Room around words' box for the halo's offsets and glyphs that overhang it, in DIPs.
+const TEXT_MARGIN: f32 = 2.0;
+/// The title's slot among a surface's words (labels use their item's path, never empty).
+const TITLE_SLOT: &str = "";
+/// Text bitmaps a factory may make before it is let go once no surface needs it, which
+/// drops the glyph cache Direct2D grows for words drawn again and again.
+const TEXTS_PER_FACTORY: u32 = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextFormat {
+    Title,
+    MonoTitle,
+    SmallTitle,
+    Label,
+}
+
+/// Everything besides the words that changes how a text bitmap looks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextKey {
+    format: TextFormat,
+    /// The box's width and height, in DIPs.
+    size: (f32, f32),
+    /// The colour and opacity.
+    ink: (u32, f32),
+    halo: Option<u32>,
+    /// Where the box falls within a physical pixel.
+    fraction: (f32, f32),
+}
+
+struct TextBitmap {
+    text: String,
+    key: TextKey,
+    /// In physical pixels.
+    size: (u32, u32),
+    bitmap: ID2D1Bitmap,
+    /// The surface's frame that last drew it.
+    seen: u64,
+}
+
+/// What a renderer and its surfaces share: the Direct2D factory, made when a surface needs it
+/// and let go when the last surface goes after it drew many words (see `TEXTS_PER_FACTORY`).
+#[derive(Default)]
+struct Shared {
+    factory: RefCell<Option<ID2D1Factory>>,
+    /// Surfaces alive.
+    live: Cell<usize>,
+    /// Text bitmaps made with the factory.
+    texts: Cell<u32>,
+}
+
+impl Shared {
+    fn factory(&self) -> io::Result<ID2D1Factory> {
+        let mut f = self.factory.borrow_mut();
+        if let Some(f) = &*f {
+            return Ok(f.clone());
+        }
+        let made: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                .map_err(io_err)?;
+        self.texts.set(0);
+        *f = Some(made.clone());
+        Ok(made)
     }
 }
 
@@ -1076,6 +1320,12 @@ impl Drop for Dib {
 pub struct Surface {
     /// The gradients its looks use, made on its target and dropped with it.
     gradients: RefCell<Vec<GradientBrush>>,
+    /// The words it shows, as bitmaps of its target, by slot (see `Renderer::cached_text`).
+    texts: RefCell<HashMap<String, TextBitmap>>,
+    /// Where text bitmaps are drawn before they are copied out.
+    scratch: RefCell<Option<(ID2D1BitmapRenderTarget, (u32, u32))>>,
+    /// Draws so far.
+    frame: Cell<u64>,
     // Declared (and so dropped) before the DIB it is bound to. `None` for a zero-size
     // surface, which draws nothing.
     target: Option<ID2D1DCRenderTarget>,
@@ -1086,10 +1336,22 @@ pub struct Surface {
     height: u32,
     dpi: u32,
     focus_visible: bool,
+    owner: Rc<Shared>,
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        let live = self.owner.live.get().saturating_sub(1);
+        self.owner.live.set(live);
+        if live == 0 && self.owner.texts.get() >= TEXTS_PER_FACTORY {
+            // The factory goes once this surface's own resources (its fields) have.
+            self.owner.factory.borrow_mut().take();
+        }
+    }
 }
 
 impl Surface {
-    fn new(factory: &ID2D1Factory, width: u32, height: u32, dpi: u32) -> io::Result<Surface> {
+    fn new(owner: &Rc<Shared>, width: u32, height: u32, dpi: u32) -> io::Result<Surface> {
         let dpi = if dpi == 0 { 96 } else { dpi };
         if width > 16_384 || height > 16_384 {
             return Err(io::Error::new(
@@ -1114,7 +1376,10 @@ impl Surface {
                     usage: D2D1_RENDER_TARGET_USAGE_NONE,
                     minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
                 };
-                let target = factory.CreateDCRenderTarget(&props).map_err(io_err)?;
+                let target = owner
+                    .factory()?
+                    .CreateDCRenderTarget(&props)
+                    .map_err(io_err)?;
                 let all = RECT {
                     left: 0,
                     top: 0,
@@ -1132,8 +1397,13 @@ impl Surface {
                 (Some(target), Some(brush))
             }
         };
+        owner.live.set(owner.live.get() + 1);
         Ok(Surface {
             gradients: RefCell::default(),
+            texts: RefCell::default(),
+            scratch: RefCell::default(),
+            frame: Cell::new(0),
+            owner: owner.clone(),
             target,
             brush,
             dib,
@@ -1151,6 +1421,50 @@ impl Surface {
         let len = self.width as usize * self.height as usize * 4;
         // SAFETY: the DIB section holds at least `len` bytes and lives as long as `self`.
         unsafe { std::slice::from_raw_parts(self.dib.bits, len) }
+    }
+
+    /// The scratch target for words, at least `size` physical pixels.
+    fn scratch(
+        &self,
+        target: &ID2D1DCRenderTarget,
+        size: (u32, u32),
+    ) -> io::Result<ID2D1BitmapRenderTarget> {
+        let mut scratch = self.scratch.borrow_mut();
+        if let Some((rt, have)) = &*scratch
+            && have.0 >= size.0
+            && have.1 >= size.1
+        {
+            return Ok(rt.clone());
+        }
+        let have = scratch.as_ref().map_or((0, 0), |(_, h)| *h);
+        let want = (have.0.max(size.0), have.1.max(size.1));
+        let scale = self.dpi as f32 / 96.0;
+        let rt = unsafe {
+            let rt = target
+                .CreateCompatibleRenderTarget(
+                    Some(&D2D_SIZE_F {
+                        width: want.0 as f32 / scale,
+                        height: want.1 as f32 / scale,
+                    }),
+                    Some(&D2D_SIZE_U {
+                        width: want.0,
+                        height: want.1,
+                    }),
+                    None,
+                    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+                )
+                .map_err(io_err)?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt
+        };
+        *scratch = Some((rt.clone(), want));
+        Ok(rt)
+    }
+
+    /// How many words the surface holds as bitmaps.
+    #[doc(hidden)]
+    pub fn texts_held(&self) -> usize {
+        self.texts.borrow().len()
     }
 
     /// How many gradient brushes the surface holds (only those its last draw used).
@@ -1214,13 +1528,24 @@ impl Surface {
 
 // ---- icons -------------------------------------------------------------------------------------
 
+struct IconBitmap {
+    /// Its size in physical pixels.
+    px: u32,
+    bitmap: ID2D1Bitmap,
+    /// The surface's frame that last drew it.
+    seen: u64,
+}
+
 /// The Direct2D bitmaps of one surface's icons, by (path, physical pixels). Bitmaps belong
 /// to the surface's target, so a new surface starts the cache again. Only the icons drawn
 /// last time are kept, so it stays as small as what is on show.
 #[derive(Default)]
 pub struct Icons {
     surface: u64,
-    bitmaps: HashMap<(String, u32), ID2D1Bitmap>,
+    /// By path.
+    bitmaps: HashMap<String, IconBitmap>,
+    /// The surface's frame being drawn.
+    frame: u64,
     _thread: ThreadBound,
 }
 
@@ -1240,7 +1565,7 @@ impl Icons {
 
     /// Drops every bitmap of `path` (its icon changed).
     pub fn forget(&mut self, path: &str) {
-        self.bitmaps.retain(|(p, _), _| p != path);
+        self.bitmaps.remove(path);
     }
 
     pub fn clear(&mut self) {

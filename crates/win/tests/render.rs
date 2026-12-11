@@ -1818,3 +1818,38 @@ fn draw_times() {
         println!("{name}: p50 {:.2} ms, p95 {:.2} ms", p(0.5), p(0.95));
     }
 }
+
+#[test]
+fn words_drawn_again_and_again_keep_no_cache_once_the_surfaces_go() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    let n = styled(
+        Look::Minimal,
+        NookTint::None,
+        Some(Gradient::Aurora),
+        50,
+        32,
+    );
+    let mut v = NookView::new(&n, items(32, &[]), true, 420.0, 560.0);
+    let mut frames = |count: usize| {
+        let mut s = r.surface(630, 840, 144).unwrap();
+        let mut icons = Icons::new();
+        for f in 0..count {
+            v.set_size(420.0, 34.0 + 526.0 * (f % 40) as f64 / 39.0);
+            v.set_hover(Some(f % 32));
+            r.draw(&mut s, &v, &mut icons, &icon_colours).unwrap();
+        }
+        // Each label and the title became one bitmap, kept while shown.
+        assert!(s.texts_held() <= 33, "texts held: {}", s.texts_held());
+    };
+    frames(3);
+    let before = private_bytes();
+    for _ in 0..30 {
+        frames(40);
+    }
+    let after = private_bytes();
+    assert!(
+        after <= before + 3 * 1024 * 1024,
+        "private bytes grew from {before} to {after}"
+    );
+}
