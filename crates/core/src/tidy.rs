@@ -5,7 +5,6 @@ use crate::items::{ItemMetrics, MIN_PLACEMENT_HEIGHT, MIN_PLACEMENT_WIDTH, path_
 use crate::model::{
     Category, Display, IconSize, Layout, Nook, NookKind, NookTint, Placement, Rect,
 };
-use crate::paths::fold;
 use std::cmp::Ordering;
 
 /// A loose item on the desktop.
@@ -92,46 +91,6 @@ fn rank(c: Category) -> u8 {
 
 const SPACING: f64 = 16.0;
 
-type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
-
-fn digit_run(it: &mut Chars) -> String {
-    let mut run = String::new();
-    while let Some(ch) = it.next_if(char::is_ascii_digit) {
-        run.push(ch);
-    }
-    run
-}
-
-/// Names in number order ("file2" before "file10"), ignoring case. Core makes no Windows
-/// call, so this stands in for Explorer's comparison (which only the Windows layer has)
-/// when ordering the items of a new nook.
-fn natural(a: &str, b: &str) -> Ordering {
-    let (fa, fb) = (fold(a), fold(b));
-    let (mut x, mut y) = (fa.chars().peekable(), fb.chars().peekable());
-    loop {
-        match (x.peek().copied(), y.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let (rx, ry) = (digit_run(&mut x), digit_run(&mut y));
-                let (rx, ry) = (rx.trim_start_matches('0'), ry.trim_start_matches('0'));
-                let ord = rx.len().cmp(&ry.len()).then_with(|| rx.cmp(ry));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            (Some(c), Some(d)) => {
-                if c != d {
-                    return c.cmp(&d);
-                }
-                x.next();
-                y.next();
-            }
-        }
-    }
-}
-
 fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
@@ -140,6 +99,7 @@ pub fn tidy(
     layout: &Layout,
     loose: &[DesktopEntry],
     display: &Display,
+    names: &dyn Fn(&str, &str) -> Ordering,
     new_id: &mut dyn FnMut() -> String,
 ) -> Layout {
     // Group by category, then order the groups by category.
@@ -166,7 +126,7 @@ pub fn tidy(
 
     for (category, entries) in groups {
         let mut items: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
-        items.sort_by(|a, b| natural(file_name(a), file_name(b)));
+        items.sort_by(|a, b| names(file_name(a), file_name(b)));
         let existing = result
             .nooks
             .iter()

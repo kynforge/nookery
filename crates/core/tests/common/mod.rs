@@ -83,3 +83,42 @@ pub fn map(pairs: &[(&str, &str)]) -> nookery_core::paths::PathMap<String> {
         .map(|(p, n)| ((*p).into(), n.to_string()))
         .collect()
 }
+
+/// Names in number order ("file2" before "file10"), ignoring case: a portable stand-in for
+/// Explorer's comparison, which only `nookery-win` has.
+pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    type It<'a> = std::iter::Peekable<std::vec::IntoIter<char>>;
+    fn run(it: &mut It) -> String {
+        let mut r = String::new();
+        while let Some(c) = it.next_if(char::is_ascii_digit) {
+            r.push(c);
+        }
+        r
+    }
+    let (fa, fb) = (nookery_core::paths::fold(a), nookery_core::paths::fold(b));
+    let mut x: It = fa.chars().collect::<Vec<_>>().into_iter().peekable();
+    let mut y: It = fb.chars().collect::<Vec<_>>().into_iter().peekable();
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let (rx, ry) = (run(&mut x), run(&mut y));
+                let (rx, ry) = (rx.trim_start_matches('0'), ry.trim_start_matches('0'));
+                let ord = rx.len().cmp(&ry.len()).then_with(|| rx.cmp(ry));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}

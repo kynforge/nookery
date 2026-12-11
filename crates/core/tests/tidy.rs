@@ -1,6 +1,6 @@
 mod common;
 
-use common::{at, at_on, primary};
+use common::{at, at_on, natural, primary};
 use nookery_core::model::{Category, Layout, Nook};
 use nookery_core::tidy::{DesktopEntry, category_of, tidy};
 
@@ -60,7 +60,13 @@ fn tidy_makes_one_nook_per_category_in_a_sensible_order() {
         file("cv.docx"),
     ];
 
-    let layout = tidy(&Layout::default(), &loose, &primary(), &mut id_maker());
+    let layout = tidy(
+        &Layout::default(),
+        &loose,
+        &primary(),
+        &natural,
+        &mut id_maker(),
+    );
 
     let titles: Vec<&str> = layout.nooks.iter().map(|n| n.title.as_str()).collect();
     assert_eq!(
@@ -89,7 +95,13 @@ fn tidy_adds_to_a_nook_that_already_collects_that_category() {
         ..Layout::default()
     };
 
-    let next = tidy(&layout, &[file("new.png")], &primary(), &mut id_maker());
+    let next = tidy(
+        &layout,
+        &[file("new.png")],
+        &primary(),
+        &natural,
+        &mut id_maker(),
+    );
 
     assert_eq!(next.nooks.len(), 1);
     assert_eq!(
@@ -116,7 +128,7 @@ fn tidied_nooks_sit_inside_the_work_area_without_overlapping_anything() {
         ..Layout::default()
     };
 
-    let next = tidy(&layout, &loose, &primary(), &mut id_maker());
+    let next = tidy(&layout, &loose, &primary(), &natural, &mut id_maker());
 
     let boxes: Vec<_> = next.nooks.iter().map(|n| n.placement.rect).collect();
     assert_eq!(boxes.len(), 7);
@@ -142,5 +154,8 @@ fn tidied_nooks_sit_inside_the_work_area_without_overlapping_anything() {
 fn nothing_loose_means_nothing_changes() {
     let layout = Layout::default();
 
-    assert_eq!(tidy(&layout, &[], &primary(), &mut id_maker()), layout);
+    assert_eq!(
+        tidy(&layout, &[], &primary(), &natural, &mut id_maker()),
+        layout
+    );
 }

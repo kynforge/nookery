@@ -75,3 +75,45 @@ fn date_modified_shows_the_newest_first() {
 
     assert_eq!(names(&sorted), ["new", "mid", "old"]);
 }
+
+#[test]
+fn tidy_orders_items_inside_a_nook_like_explorer() {
+    use nookery_core::model::{Display, Layout, Rect};
+    use nookery_core::tidy::{DesktopEntry, tidy};
+    let area = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1040.0,
+    };
+    let display = Display {
+        id: "D1".into(),
+        bounds: area,
+        work_area: area,
+        is_primary: true,
+    };
+    let loose: Vec<DesktopEntry> = ["file10.txt", "File2.txt", "file1.txt"]
+        .iter()
+        .map(|n| DesktopEntry {
+            path: format!(r"C:\Desk\{n}"),
+            is_directory: false,
+        })
+        .collect();
+
+    let layout = tidy(
+        &Layout::default(),
+        &loose,
+        &display,
+        &natural_names,
+        &mut || "n1".to_string(),
+    );
+
+    assert_eq!(
+        layout.nooks[0].items,
+        [
+            r"C:\Desk\file1.txt",
+            r"C:\Desk\File2.txt",
+            r"C:\Desk\file10.txt"
+        ]
+    );
+}
