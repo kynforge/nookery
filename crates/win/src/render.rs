@@ -551,7 +551,7 @@ impl Renderer {
 
             // A notice, over the list and the banner: a more opaque panel in the body's tint
             // (clipped to the inner shape, so its bottom corners are round), its title, its
-            // body and its buttons, the default one accented.
+            // body and its buttons, the primary one accented.
             if let (Some(panel), Some(notice)) = (view.notice_rect(), view.notice()) {
                 let p = d2d(panel);
                 if p.right > p.left && p.bottom > p.top {
@@ -570,7 +570,7 @@ impl Renderer {
                             continue;
                         };
                         let r = d2d(r);
-                        if i == notice.default {
+                        if Some(i) == notice.accent {
                             paint(tints::accent(view.dark()), 1.0);
                             t.FillRoundedRectangle(&rounded(r, BUTTON_RADIUS), brush);
                             paint(tints::on_accent(view.dark()), 1.0);

@@ -57,4 +57,9 @@ windows-core = "0.101"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-windows-sys = { version = "0.101", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Graphics_Dwm",
+    "Win32_System_ProcessStatus",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+] }

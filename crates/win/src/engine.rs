@@ -74,6 +74,9 @@ pub struct DesktopEngine {
     settling: PathMap<Instant>,
     /// Shown for a drag; not hidden again until it ends.
     dragging: PathSet,
+    /// Shown on their way to the Recycle Bin or a folder; not hidden again until the caller
+    /// says they've left ([`DesktopEngine::finish_leaving`]).
+    leaving: PathSet,
     still_showing: PathSet,
 }
 
@@ -90,6 +93,7 @@ impl DesktopEngine {
             missing: PathMap::new(),
             settling: PathMap::new(),
             dragging: PathSet::new(),
+            leaving: PathSet::new(),
             still_showing: PathSet::new(),
         }
     }
@@ -286,14 +290,26 @@ impl DesktopEngine {
     }
 
     /// Shows Nookery's own items before they're recycled or moved into a folder, so they
-    /// arrive visible. Shared items, and items the user hid themselves, are left alone.
+    /// arrive visible. Shared items, and items the user hid themselves, are left alone. They
+    /// stay shown, whatever else changes meanwhile, until [`finish_leaving`]
+    /// (Self::finish_leaving).
     pub fn show_before_leaving(&mut self, paths: &[String]) {
         let own: Vec<String> = paths
             .iter()
             .filter(|p| self.in_journal(p) && !self.folders.is_shared(p))
             .cloned()
             .collect();
+        self.leaving
+            .extend(own.iter().map(|p| PathKey::from(p.as_str())));
         hider::set_hidden(&own, false);
+    }
+
+    /// The items shown with [`show_before_leaving`](Self::show_before_leaving) have gone, or
+    /// the user kept them: the next refresh hides any still in a nook again.
+    pub fn finish_leaving(&mut self, paths: &[String]) {
+        for p in paths {
+            self.leaving.shift_remove(&PathKey::from(p.as_str()));
+        }
     }
 
     // ---- the work queued for later ------------------------------------------------------
@@ -520,7 +536,10 @@ impl DesktopEngine {
         let mut to_hide: Vec<String> = diff
             .to_hide
             .iter()
-            .filter(|p| !self.dragging.contains(&PathKey::from(p.as_str())))
+            .filter(|p| {
+                let key = PathKey::from(p.as_str());
+                !self.dragging.contains(&key) && !self.leaving.contains(&key)
+            })
             .cloned()
             .collect();
 

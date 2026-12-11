@@ -837,9 +837,59 @@ fn the_delete_key_recycles_a_group_nook_item_which_leaves_the_nook_and_the_journ
     assert!(journaled(&sb, &files[1..]));
     assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
     // It went to the bin visible, so it comes back visible if restored.
-    if let Some((_, content)) = in_recycle_bin(&files[0]) {
-        assert!(!hider::is_hidden(content.to_str().unwrap()));
-    }
+    let (_, content) = in_recycle_bin(&files[0]).expect("in this user's Recycle Bin");
+    assert!(!hider::is_hidden(content.to_str().unwrap()));
+    release_all(&sb, &mut app, &files[1..]);
+}
+
+const TEST_REFRESH: u32 = WM_APP + 36;
+
+#[test]
+fn an_item_on_its_way_to_the_bin_isnt_hidden_again_by_a_refresh_meanwhile() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let _bin = FromTheBin(files[0].clone());
+    let mut app = start_recording(
+        &sb,
+        &[
+            ("NOOKERY_TEST_NO_UI", "1"),
+            ("NOOKERY_TEST_RECYCLE", "hold"),
+        ],
+    );
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+
+    press_delete_on_first_item(&app);
+    assert!(
+        eventually(Duration::from_secs(15), || helper_logs(&sb)
+            .contains("recycle held")),
+        "the helper holds the request: {}",
+        helper_logs(&sb)
+    );
+    // Mid-request, something brings every flag in step.
+    ask(hwnd, TEST_REFRESH);
+    assert!(std::path::Path::new(&files[0]).exists(), "still held");
+    assert!(
+        !hider::is_hidden(&files[0]),
+        "still shown, on its way to the bin"
+    );
+
+    assert!(
+        eventually(Duration::from_secs(15), || !std::path::Path::new(&files[0])
+            .exists()),
+        "sent to the Recycle Bin"
+    );
+    let (_, content) = in_recycle_bin(&files[0]).expect("in this user's Recycle Bin");
+    assert!(
+        !hider::is_hidden(content.to_str().unwrap()),
+        "it went to the bin visible"
+    );
+    assert!(eventually(Duration::from_secs(15), || {
+        layout(&sb).is_some_and(|l| l.nooks[0].items == files[1..])
+    }));
     release_all(&sb, &mut app, &files[1..]);
 }
 
@@ -900,6 +950,18 @@ fn delete_nook_asks_in_the_nook_cancel_changes_nothing_and_delete_nook_shows_its
     assert_eq!(nook_windows(app.pid()), 2);
     assert!(files.iter().all(|f| hider::is_hidden(f)));
     assert!(layout(&sb).is_some_and(|l| l.nooks.len() == 2 && l.nooks[0].items == files));
+
+    // "Delete nook…", then Enter: Enter cancels, as in 0.1.4.
+    ask(hwnd, TEST_DELETE_NOOK);
+    assert_ne!(state(hwnd) & NOTICE_SHOWS, 0);
+    unsafe { PostMessageW(nook_window(&app, "group"), WM_KEYDOWN, 0x0D, 0) };
+    assert!(
+        eventually(Duration::from_secs(5), || state(hwnd) & NOTICE_SHOWS == 0),
+        "Enter answered it"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(nook_windows(app.pid()), 2, "and deleted nothing");
+    assert!(files.iter().all(|f| hider::is_hidden(f)));
 
     // "Delete nook…", then "Delete nook".
     ask(hwnd, TEST_DELETE_NOOK);

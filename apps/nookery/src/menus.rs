@@ -193,13 +193,17 @@ pub fn delete_nook_notice(nook: &Nook) -> Notice {
         title: format!("Delete \u{201C}{}\u{201D}?", nook.title),
         body,
         buttons: vec!["Delete nook".to_owned(), "Cancel".to_owned()],
-        default: DELETE_NOOK_BUTTON,
-        cancel: Some(1),
+        // As 0.1.4's `ConfirmDialog`: the delete button is the accented one, but Enter
+        // presses Cancel, so a stray Enter never deletes anything.
+        default: CANCEL_BUTTON,
+        cancel: Some(CANCEL_BUTTON),
+        accent: Some(DELETE_NOOK_BUTTON),
     }
 }
 
-/// The "Delete nook" button of [`delete_nook_notice`].
+/// The "Delete nook" and "Cancel" buttons of [`delete_nook_notice`].
 pub const DELETE_NOOK_BUTTON: usize = 0;
+pub const CANCEL_BUTTON: usize = 1;
 
 /// What a group nook's item menu can ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -538,8 +542,9 @@ mod tests {
         assert_eq!(empty.title, "Delete \u{201C}Projects\u{201D}?");
         assert_eq!(empty.body, "It's empty.");
         assert_eq!(empty.buttons, ["Delete nook", "Cancel"]);
-        assert_eq!(empty.default, DELETE_NOOK_BUTTON);
-        assert_eq!(empty.cancel, Some(1));
+        assert_eq!(empty.default, CANCEL_BUTTON, "Enter cancels");
+        assert_eq!(empty.cancel, Some(CANCEL_BUTTON));
+        assert_eq!(empty.accent, Some(DELETE_NOOK_BUTTON));
         group.items = vec!["a".into()];
         assert_eq!(
             delete_nook_notice(&group).body,

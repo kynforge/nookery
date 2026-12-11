@@ -1179,6 +1179,7 @@ fn delete_notice() -> Notice {
         buttons: vec!["Delete nook".into(), "Cancel".into()],
         default: 0,
         cancel: Some(1),
+        accent: Some(0),
     }
 }
 

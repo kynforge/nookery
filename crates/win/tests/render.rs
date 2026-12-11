@@ -761,13 +761,15 @@ fn delete_notice() -> Notice {
         title: "Delete \u{201C}Projects\u{201D}?".into(),
         body: "Its 2 items go back on your desktop.".into(),
         buttons: vec!["Delete nook".into(), "Cancel".into()],
-        default: 0,
+        // As "Delete nook…": Enter cancels, the delete button is the accented one.
+        default: 1,
         cancel: Some(1),
+        accent: Some(0),
     }
 }
 
 #[test]
-fn a_notice_draws_its_panel_text_and_buttons_with_the_default_accented() {
+fn a_notice_draws_its_panel_text_and_buttons_with_the_primary_accented() {
     let _g = serial();
     let r = Renderer::new().unwrap();
     for dpi in DPIS {
@@ -778,6 +780,7 @@ fn a_notice_draws_its_panel_text_and_buttons_with_the_default_accented() {
             let case = format!("{tint:?}, dark {dark}, {dpi} DPI");
             let body = premul(tints::body(tint, dark));
             let panel_colour = over(premul(tints::notice(tint, dark)), body);
+            assert_eq!(panel_colour[3], 255.0, "opaque");
             let panel = v.notice_rect().unwrap();
             let ok = v.notice_button_rect(0).unwrap();
             let cancel = v.notice_button_rect(1).unwrap();
@@ -798,13 +801,14 @@ fn a_notice_draws_its_panel_text_and_buttons_with_the_default_accented() {
             assert!(title > 20, "title drawn ({title}), {case}");
             let text = ink(v.notice_body_rect().unwrap(), panel_colour);
             assert!(text > 20, "body drawn ({text}), {case}");
-            // The default button is accented; the other one is a plain button.
+            // The primary button is accented, though it isn't the default; the other one is a
+            // plain button.
             let accent = over(premul(tints::accent(dark)), panel_colour);
             assert_near(
                 px(&s, ok.x + 3.0, ok.y + ok.height / 2.0),
                 accent,
                 3.0,
-                &format!("default button, {case}"),
+                &format!("primary button, {case}"),
             );
             let plain = px(&s, cancel.x + 3.0, cancel.y + cancel.height / 2.0);
             assert!(
@@ -829,18 +833,65 @@ fn a_notice_covers_the_items_behind_it() {
     v.set_notice(Some(delete_notice()));
     let mut s = surface(&r, &v, 96);
     paint(&r, &mut s, &v, &mut Icons::new(), &icon);
-    // Where the last item's red icon is (clear of the notice's text), the panel all but
-    // hides it.
-    let panel = over(
-        premul(tints::notice(NookTint::None, true)),
-        premul(tints::body(NookTint::None, true)),
-    );
-    let i = v.icon_rect(5);
-    let got = px(&s, i.x + i.width / 2.0, i.y + i.height / 2.0);
-    assert!(
-        distance(got, panel) < 20.0,
-        "the icon barely shows: got BGRA {got:?}, panel {panel:?}"
-    );
+    // The panel is opaque: where the items are (clear of the notice's text), nothing of
+    // them shows.
+    let panel = premul(tints::notice(NookTint::None, true));
+    assert_eq!(panel[3], 255.0);
+    for i in [4, 5] {
+        for p in pixels_in(&s, v.icon_rect(i)) {
+            assert_near(p, panel, 1.0, &format!("item {i} hidden"));
+        }
+    }
+}
+
+#[test]
+fn a_long_notice_body_is_trimmed_above_the_buttons() {
+    let _g = serial();
+    let r = Renderer::new().unwrap();
+    for dpi in DPIS {
+        let mut v = view(NookTint::Blue, false, 2, &[]);
+        v.set_notice(Some(Notice {
+            body: "Windows needs your OK to put shortcuts that are shared with everyone on \
+                   this PC back on the desktop, so they're staying in their nook for now. "
+                .repeat(8),
+            ..delete_notice()
+        }));
+        let s = draw(&r, &v, dpi);
+        let panel = premul(tints::notice(NookTint::Blue, false));
+        let body = v.notice_body_rect().unwrap();
+        let ok = v.notice_button_rect(0).unwrap();
+        // The body fills its room down to its last line...
+        let lower = Rect {
+            y: body.bottom() - 18.0,
+            height: 18.0,
+            ..body
+        };
+        let ink = pixels_in(&s, lower)
+            .into_iter()
+            .filter(|p| distance(*p, panel) > 60.0)
+            .count();
+        assert!(
+            ink > 20,
+            "the body reaches its last line ({ink}), {dpi} DPI"
+        );
+        // ...and nothing of it spills between it and the buttons, nor beside the buttons.
+        let gap = Rect {
+            y: body.bottom() + 1.0,
+            height: ok.y - body.bottom() - 2.0,
+            ..body
+        };
+        let beside = Rect {
+            y: ok.y,
+            height: ok.height,
+            width: ok.x - body.x - 2.0,
+            ..body
+        };
+        for (what, r) in [("below the body", gap), ("beside the buttons", beside)] {
+            for p in pixels_in(&s, r) {
+                assert_near(p, panel, 1.0, &format!("{what}, {dpi} DPI"));
+            }
+        }
+    }
 }
 
 #[test]

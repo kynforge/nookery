@@ -172,8 +172,12 @@ pub struct Notice {
     pub title: String,
     pub body: String,
     pub buttons: Vec<String>,
-    /// The button Enter presses (and the one drawn accented).
+    /// The button Enter presses. For a question that destroys something it is the safe
+    /// one (Cancel), as 0.1.4's dialogs had it.
     pub default: usize,
+    /// The button drawn accented, the primary one (0.1.4's `AccentButtonStyle`), which
+    /// needn't be the default.
+    pub accent: Option<usize>,
     /// The button Esc presses; with none, Esc dismisses the notice.
     pub cancel: Option<usize>,
 }
@@ -1313,13 +1317,13 @@ pub mod tints {
         )
     }
 
-    /// A notice's panel, over the list: the body's colour, more opaque, so the items behind
-    /// it all but disappear.
+    /// A notice's panel, over the list: the body's colour, opaque, so nothing behind it
+    /// shows (0.1.4 asked in an opaque window).
     pub fn notice(tint: NookTint, dark: bool) -> Argb {
         mix(
             tint,
             dark,
-            0xF8,
+            0xFF,
             if tint == NookTint::None { 0 } else { 0x30 },
         )
     }

@@ -294,3 +294,25 @@ fn after_the_watcher_overflows_a_renamed_item_keeps_its_place() {
     assert_eq!(items(&engine, "n"), v(&renamed));
     assert!(hidden(&renamed));
 }
+
+#[test]
+fn an_item_on_its_way_to_the_bin_stays_shown_until_it_has_left() {
+    let h = Harness::new();
+    let a = h.new_file("a.txt", None);
+    let b = h.new_file("b.txt", None);
+    let mut engine = h.started(vec![nook("n", None, &[&a])]);
+    assert!(hidden(&a));
+
+    engine.show_before_leaving(&v(&a));
+    assert!(!hidden(&a));
+    // Anything else that brings the flags in step meanwhile leaves it shown.
+    engine.refresh(false);
+    engine.change(|l| l.add_items("n", &v(&b), None), false);
+    assert!(!hidden(&a));
+    assert!(hidden(&b));
+
+    // The user kept it: hidden again by the next refresh.
+    engine.finish_leaving(&v(&a));
+    engine.refresh(false);
+    assert!(hidden(&a));
+}

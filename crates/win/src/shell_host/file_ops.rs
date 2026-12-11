@@ -323,6 +323,10 @@ pub(super) fn recycle(paths: &[String]) -> Result<bool, u32> {
         if test::recycle_cancels() {
             return Ok(false);
         }
+        if test::recycle_holds() {
+            menu_log("recycle held");
+            std::thread::sleep(test::RECYCLE_HOLD);
+        }
     }
     let paths: Vec<&String> = paths.iter().filter(|p| check(p).is_ok()).collect();
     #[cfg(debug_assertions)]
@@ -428,6 +432,8 @@ pub(super) fn pick_folder(title: &str) -> Option<String> {
 ///   every item (and a transfer's folder) resolves, through any junction or link, to a
 ///   place inside `NOOKERY_SANDBOX`.
 /// - `NOOKERY_TEST_RECYCLE=cancel`: a recycle answers `Ok(false)` without deleting.
+/// - `NOOKERY_TEST_RECYCLE=hold`: a recycle waits [`RECYCLE_HOLD`](test::RECYCLE_HOLD)
+///   (after logging "recycle held") before it starts, so a test can act mid-request.
 /// - `NOOKERY_TEST_PICK=<folder>`: the picker returns that folder without showing.
 /// - `NOOKERY_TEST_PICK_CLOSE`: the real picker is closed (as Cancel) as soon as it shows.
 /// - `NOOKERY_TEST_TRANSFER_PAUSE_MS`: a transfer waits this long before it starts (after
@@ -470,6 +476,12 @@ pub(super) mod test {
 
     pub fn recycle_cancels() -> bool {
         std::env::var("NOOKERY_TEST_RECYCLE").is_ok_and(|v| v == "cancel")
+    }
+
+    pub const RECYCLE_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
+    pub fn recycle_holds() -> bool {
+        std::env::var("NOOKERY_TEST_RECYCLE").is_ok_and(|v| v == "hold")
     }
 
     /// Every one of `items` strictly inside `NOOKERY_SANDBOX`, and every one of `folders`

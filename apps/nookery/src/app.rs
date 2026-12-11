@@ -150,7 +150,9 @@ mod test_messages {
     /// Development builds: presses button wParam of the notice the first nook shows, as a
     /// click does; -2 when it shows none.
     pub const NOTICE_BUTTON: u32 = WM_APP + 35;
-    pub const LAST: u32 = NOTICE_BUTTON;
+    /// Development builds: brings every item's flags in step, as any change does.
+    pub const REFRESH: u32 = WM_APP + 36;
+    pub const LAST: u32 = REFRESH;
 }
 
 /// Measurement builds: the theme set by `test_messages::THEME` (0 none, 1 light, 2 dark).
@@ -408,8 +410,12 @@ enum Waiting {
     Menu(String),
     Open,
     Verb,
-    /// Items sent to the Recycle Bin.
-    Recycle,
+    /// Items sent to the Recycle Bin from the nook with this id. They stay shown until the
+    /// answer (see `recycled`).
+    Recycle {
+        id: String,
+        paths: Vec<String>,
+    },
 }
 
 /// A notice a nook shows, waiting for its answer.
@@ -854,6 +860,14 @@ impl App {
                 Some(shown) => {
                     let old = std::mem::replace(&mut shown.nook, nook.clone());
                     shown.window.update(nook, items);
+                    // "Delete this nook?" names its title and counts its items: kept true.
+                    if self.asking.get(&nook.id) == Some(&Asking::DeleteNook)
+                        && menus::delete_nook_notice(&old) != menus::delete_nook_notice(nook)
+                    {
+                        shown
+                            .window
+                            .show_notice(Some(menus::delete_nook_notice(nook)));
+                    }
                     if old.kind != nook.kind {
                         shown.window.set_warm_hover(nook.kind == NookKind::Folder);
                     }
@@ -1031,7 +1045,12 @@ impl App {
                     log::report("A menu action failed.", Some(code));
                     self.notify("That didn't work", &tray::error_text(code));
                 }
-                (Waiting::Recycle, Reply::Recycled(result)) => self.recycled(result),
+                (Waiting::Recycle { id, paths }, Reply::Recycled(result)) => {
+                    self.recycled(&id, &paths, result)
+                }
+                // A reply of another kind for a recycle (it can't happen): the items mustn't
+                // stay shown for good.
+                (Waiting::Recycle { id, paths }, _) => self.recycled(&id, &paths, Ok(false)),
                 _ => {}
             }
         }
@@ -1075,7 +1094,7 @@ impl App {
     }
 
     /// What a group nook's item menu asked for.
-    fn run_item_command(&mut self, paths: &[String], command: ItemCommand) {
+    fn run_item_command(&mut self, id: &str, paths: &[String], command: ItemCommand) {
         let single = match paths {
             [one] => Some(one.as_str()),
             _ => None,
@@ -1094,7 +1113,7 @@ impl App {
                     self.notify(SHARED_STAY_PUT.0, SHARED_STAY_PUT.1);
                 }
             }
-            (ItemCommand::Delete, _) => self.recycle_items(paths),
+            (ItemCommand::Delete, _) => self.recycle_items(id, paths),
             // Rename arrives with Task 6.
             (ItemCommand::Rename, _) => {}
             (ItemCommand::RunAs, None)
@@ -1224,6 +1243,9 @@ impl App {
     /// `DeleteNook`, once the user said yes: its items go back on the desktop (shared ones
     /// only if Windows lets them show again, else nothing changes) and the nook goes.
     fn delete_nook(&mut self, id: &str) {
+        if self.closed {
+            return;
+        }
         let Some(nook) = self.engine.layout().find(id).cloned() else {
             return;
         };
@@ -1238,18 +1260,26 @@ impl App {
     /// `Recycle`: Nookery's own items are shown first, so they're visible in the bin and come
     /// back visible if restored; then the shell helper sends them to the Recycle Bin, with
     /// Windows' confirmation (see `recycled` for the answer).
-    fn recycle_items(&mut self, paths: &[String]) {
+    fn recycle_items(&mut self, id: &str, paths: &[String]) {
         if paths.is_empty() || self.closed {
             return;
         }
         self.engine.show_before_leaving(paths);
         let ticket = self.shell.recycle(paths);
-        self.waiting.insert(ticket, Waiting::Recycle);
+        self.waiting.insert(
+            ticket,
+            Waiting::Recycle {
+                id: id.to_owned(),
+                paths: paths.to_vec(),
+            },
+        );
     }
 
-    /// The Recycle Bin's answer. Whatever the user kept (they said no, or something failed)
-    /// is hidden again, and a folder view shows what's left; the watcher sees what went.
-    fn recycled(&mut self, result: Result<bool, u32>) {
+    /// The Recycle Bin's answer (or the helper's death). Until now the items stayed shown,
+    /// whatever else refreshed meanwhile, so they reach the bin visible. Whatever the user
+    /// kept (they said no, or something failed) is hidden again, and a folder view shows
+    /// what's left; the watcher sees what went.
+    fn recycled(&mut self, id: &str, paths: &[String], result: Result<bool, u32>) {
         match result {
             Ok(true) => {}
             Ok(false) | Err(CANCELLED) => {
@@ -1258,8 +1288,17 @@ impl App {
             // The client has logged the failure's code (with no path).
             Err(code) => self.notify("Couldn't delete that", &tray::error_text(code)),
         }
+        self.engine.finish_leaving(paths);
         self.engine.refresh(false);
         self.after_engine();
+        let folder = self
+            .engine
+            .layout()
+            .find(id)
+            .is_some_and(|n| n.kind == NookKind::Folder);
+        if folder {
+            self.sync_windows();
+        }
     }
 
     fn run_tray_command(&mut self, command: TrayCommand) {
@@ -1409,7 +1448,7 @@ impl NookHost for App {
                 if let Some(command) = chosen
                     && !self.closed
                 {
-                    self.run_item_command(paths, command);
+                    self.run_item_command(id, paths, command);
                 }
             }
             NookKind::Folder => {
@@ -1459,8 +1498,8 @@ impl NookHost for App {
     }
 
     /// The Delete key.
-    fn recycle(&mut self, _id: &str, paths: &[String]) {
-        self.recycle_items(paths);
+    fn recycle(&mut self, id: &str, paths: &[String]) {
+        self.recycle_items(id, paths);
     }
 
     fn icon(&self, path: &str, px: u32) -> Option<Arc<IconPixels>> {
@@ -1732,10 +1771,10 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
                 .layout()
                 .nooks
                 .first()
-                .and_then(|n| n.items.first().cloned());
+                .and_then(|n| Some((n.id.clone(), n.items.first()?.clone())));
             match (target, COMMANDS.get(wparam)) {
-                (Some(path), Some(&command)) => {
-                    a.run_item_command(&[path], command);
+                (Some((id, path)), Some(&command)) => {
+                    a.run_item_command(&id, &[path], command);
                     0
                 }
                 _ => -2,
@@ -1750,6 +1789,12 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             Err(_) => -2,
         },
+        #[cfg(debug_assertions)]
+        test_messages::REFRESH => {
+            a.engine.refresh(false);
+            a.after_engine();
+            0
+        }
         #[cfg(debug_assertions)]
         test_messages::DELETE_NOOK => {
             if let Some(id) = first {

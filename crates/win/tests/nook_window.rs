@@ -834,8 +834,42 @@ fn frames_are_paced_by_the_compositor_without_a_gpu_driver() {
     // most 500 Hz).
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_millis(5 * 34 + 50), "{elapsed:?}");
-    assert!(elapsed >= Duration::from_millis(5 * 2), "{elapsed:?}");
+    match no_vsync() {
+        Some(why) if std::env::var("NOOKERY_REQUIRE_VSYNC").is_ok_and(|v| v == "1") => {
+            panic!("NOOKERY_REQUIRE_VSYNC=1, but {why}")
+        }
+        Some(why) => eprintln!("Not checking that frames wait for the display: {why}."),
+        None => assert!(elapsed >= Duration::from_millis(5 * 2), "{elapsed:?}"),
+    }
     assert!(gpu_drivers().is_empty(), "{:?}", gpu_drivers());
+}
+
+/// Why the display isn't refreshing now, if it isn't: the session is locked (or on another
+/// desktop), or DWM's frame count and vertical blank stand still for 100 ms.
+fn no_vsync() -> Option<String> {
+    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_READOBJECTS, OpenInputDesktop,
+    };
+    let desk = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if desk.is_null() {
+        return Some("the session is locked or on another desktop".into());
+    }
+    unsafe { CloseDesktop(desk) };
+    let timing = || {
+        let mut t: DWM_TIMING_INFO = unsafe { std::mem::zeroed() };
+        t.cbSize = size_of::<DWM_TIMING_INFO>() as u32;
+        let ok = unsafe { DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut t) } >= 0;
+        ok.then_some((t.cFrame, t.qpcVBlank))
+    };
+    let before = timing();
+    std::thread::sleep(Duration::from_millis(100));
+    let after = timing();
+    match (before, after) {
+        (Some(b), Some(a)) if a.0 != b.0 && a.1 != b.1 => None,
+        (Some(_), Some(_)) => Some("DWM's frames and vertical blank stood still for 100 ms".into()),
+        _ => Some("DWM gave no composition timing".into()),
+    }
 }
 
 fn gpu_drivers() -> Vec<String> {
@@ -1432,6 +1466,7 @@ fn delete_notice() -> Notice {
         buttons: vec!["Delete nook".into(), "Cancel".into()],
         default: 0,
         cancel: Some(1),
+        accent: Some(0),
     }
 }
 

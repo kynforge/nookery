@@ -10,7 +10,7 @@
 //! Windows 10 has no compositor clock; there `DwmFlush` waits for the next composition.
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_FAILED};
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -28,7 +28,7 @@ pub enum FrameClock {
     Compositor,
     /// `DwmFlush`, where there is no compositor clock.
     DwmFlush,
-    /// A 16 ms sleep, if both of those fail.
+    /// A 16 ms sleep, if both of those fail (or return at once).
     Sleep,
 }
 
@@ -64,18 +64,28 @@ pub fn frame_clock() -> FrameClock {
     }
 }
 
-/// Waits for the display's next frame.
+/// Waits for the display's next frame. A clock that answers at once (a display that's off,
+/// a locked session) doesn't pace anything, so then it sleeps 16 ms instead, and an
+/// animation still takes its time rather than spinning.
 pub fn wait_for_frame() {
+    let start = Instant::now();
+    let waited = || start.elapsed() >= MIN_REAL_WAIT;
     if let Some(wait) = compositor_clock()
         && unsafe { wait(0, std::ptr::null(), CLOCK_TIMEOUT_MS) } != WAIT_FAILED
+        && waited()
     {
         return;
     }
-    if unsafe { DwmFlush() } >= 0 {
+    if unsafe { DwmFlush() } >= 0 && waited() {
         return;
     }
-    std::thread::sleep(Duration::from_millis(16));
+    std::thread::sleep(FALLBACK_FRAME);
 }
+
+/// A frame wait shorter than this didn't wait for the display.
+const MIN_REAL_WAIT: Duration = Duration::from_millis(1);
+/// The frame when nothing paces them.
+const FALLBACK_FRAME: Duration = Duration::from_millis(16);
 
 /// The UI thread's message loop: runs until `WM_QUIT` and returns its exit code. While a
 /// nook animates, frames are paced by [`wait_for_frame`]; otherwise it waits for messages
