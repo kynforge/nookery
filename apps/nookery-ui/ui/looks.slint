@@ -3,6 +3,7 @@
 // appearance table), never from constants here, so the previews and the desktop agree.
 
 import { Palette } from "std-widgets.slint";
+import { CaptionText } from "theme.slint";
 
 // A look's preview, as a small nook.
 export struct LookCard {
@@ -140,7 +141,10 @@ export component LookRow inherits FocusScope {
     in property <[LookCard]> cards;
     in property <int> current;
     in property <string> label;
+    // Clicked: asked for at once.
     callback chose(int);
+    // An arrow key: asked for as the slider's steps are, so holding a key down doesn't flood.
+    callback stepped(int);
     focus-on-click: false;
     accessible-role: radio-group;
     accessible-label: root.label;
@@ -150,13 +154,13 @@ export component LookRow inherits FocusScope {
     key-pressed(event) => {
         if event.text == Key.RightArrow || event.text == Key.DownArrow {
             if root.current < root.cards.length - 1 {
-                root.choose(root.current + 1);
+                root.stepped(root.current + 1);
             }
             return accept;
         }
         if event.text == Key.LeftArrow || event.text == Key.UpArrow {
             if root.current > 0 {
-                root.choose(root.current - 1);
+                root.stepped(root.current - 1);
             }
             return accept;
         }
@@ -193,6 +197,7 @@ component SwatchButton inherits Rectangle {
     in property <ColourSwatch> swatch;
     in property <bool> selected;
     in property <bool> focused;
+    out property <bool> hovered: touch.has-hover;
     callback clicked();
     width: 32px;
     height: 32px;
@@ -238,7 +243,7 @@ component SwatchButton inherits Rectangle {
         width: parent.width + 4px;
         height: parent.height + 4px;
     }
-    TouchArea {
+    touch := TouchArea {
         clicked => {
             root.clicked();
         }
@@ -246,25 +251,39 @@ component SwatchButton inherits Rectangle {
 }
 
 // The colours, as one stop for Tab: None and the tints on one row, the gradients on the
-// next. The arrow keys move the choice through all of them.
+// next. The arrow keys move the choice through all of them. The name of the colour under
+// the pointer, or else the chosen one, shows underneath.
 export component ColourRow inherits FocusScope {
     in property <[ColourSwatch]> tints;
     in property <[ColourSwatch]> gradients;
     in property <int> current;
+    // Clicked: asked for at once.
     callback chose(int);
+    // An arrow key: asked for as the slider's steps are.
+    callback stepped(int);
+    property <string> hovered-name;
+    property <string> current-name: root.current < root.tints.length ? root.tints[root.current].name : root.gradients[root.current - root.tints.length].name;
     focus-on-click: false;
     accessible-role: radio-group;
     accessible-label: "Colour";
+    accessible-value: root.current-name;
+    function hover(name: string, on: bool) {
+        if on {
+            root.hovered-name = name;
+        } else if root.hovered-name == name {
+            root.hovered-name = "";
+        }
+    }
     key-pressed(event) => {
         if event.text == Key.RightArrow || event.text == Key.DownArrow {
             if root.current < root.tints.length + root.gradients.length - 1 {
-                root.chose(root.current + 1);
+                root.stepped(root.current + 1);
             }
             return accept;
         }
         if event.text == Key.LeftArrow || event.text == Key.UpArrow {
             if root.current > 0 {
-                root.chose(root.current - 1);
+                root.stepped(root.current - 1);
             }
             return accept;
         }
@@ -282,6 +301,9 @@ export component ColourRow inherits FocusScope {
                 swatch: s;
                 selected: s.index == root.current;
                 focused: root.has-focus && self.selected;
+                changed hovered => {
+                    root.hover(s.name, self.hovered);
+                }
                 clicked => {
                     root.chose(s.index);
                 }
@@ -294,10 +316,17 @@ export component ColourRow inherits FocusScope {
                 swatch: s;
                 selected: s.index == root.current;
                 focused: root.has-focus && self.selected;
+                changed hovered => {
+                    root.hover(s.name, self.hovered);
+                }
                 clicked => {
                     root.chose(s.index);
                 }
             }
+        }
+        CaptionText {
+            text: root.hovered-name != "" ? root.hovered-name : root.current-name;
+            accessible-role: none;
         }
     }
 }

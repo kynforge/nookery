@@ -15,10 +15,11 @@ use nookery_ipc::{
 };
 use nookery_ipc::{NookChange, NookColour, NookSummary, SettingChange};
 use nookery_ui::link::{Session, gives_focus};
+use nookery_ui::present;
 use nookery_ui::ui::{SettingsModel, SettingsWindow};
 use nookery_ui::windows::{Kind, Windows};
 use nookery_ui::{Args, exit};
-use slint::platform::{Key, WindowEvent};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Model};
 use std::cell::{Cell, RefCell};
 use std::io::BufReader;
@@ -139,6 +140,32 @@ fn main() {
         ),
         ("nook_page_of_a_folder_view", nook_page_of_a_folder_view),
         ("nook_page_title_and_buttons", nook_page_title_and_buttons),
+        ("nook_page_combo_boxes", nook_page_combo_boxes),
+        ("nook_page_page_up_and_down", nook_page_page_up_and_down),
+        (
+            "nook_page_a_status_mid_drag_leaves_the_thumb",
+            nook_page_a_status_mid_drag_leaves_the_thumb,
+        ),
+        (
+            "nook_page_losing_focus_mid_drag_ends_it",
+            nook_page_losing_focus_mid_drag_ends_it,
+        ),
+        (
+            "nook_page_arrows_in_the_colour_and_look_rows_coalesce",
+            nook_page_arrows_in_the_colour_and_look_rows_coalesce,
+        ),
+        (
+            "nook_page_a_typed_title_is_kept_on_page_change_and_close",
+            nook_page_a_typed_title_is_kept_on_page_change_and_close,
+        ),
+        (
+            "nook_page_closing_sends_what_the_slider_holds",
+            nook_page_closing_sends_what_the_slider_holds,
+        ),
+        (
+            "nook_page_of_a_nook_that_goes_shows_general",
+            nook_page_of_a_nook_that_goes_shows_general,
+        ),
         (
             "settings_start_with_windows_shows_only_when_known",
             settings_start_with_windows_shows_only_when_known,
@@ -1025,8 +1052,8 @@ fn nook_page_looks_and_colours_send_set_nook() {
     click(&w, "Neon look");
     assert_eq!(find(&w, "Neon look").accessible_checked(), Some(true));
     assert_eq!(find(&w, "None").accessible_checked(), Some(true));
-    click(&w, "Aurora");
-    assert_eq!(find(&w, "Aurora").accessible_checked(), Some(true));
+    click(&w, "Aurora gradient");
+    assert_eq!(find(&w, "Aurora gradient").accessible_checked(), Some(true));
     click(&w, "Blue");
     assert_eq!(
         *sent.borrow(),
@@ -1042,8 +1069,15 @@ fn nook_page_looks_and_colours_send_set_nook() {
             ),
         ]
     );
-    // A Status that refuses it puts the page back.
+    // Until the main process answers, a Status that doesn't have the change yet leaves it.
     windows.show_status(two_nooks());
+    assert_eq!(find(&w, "Neon look").accessible_checked(), Some(true));
+    // Answered with nothing changed (refused): the page goes back.
+    for _ in 0..3 {
+        windows.answered();
+    }
+    assert_eq!(find(&w, "Fluent look").accessible_checked(), Some(true));
+    assert_eq!(find(&w, "None").accessible_checked(), Some(true));
     let mut confirmed = two_nooks();
     confirmed.nooks[0].look = Look::Glass;
     windows.show_status(confirmed);
@@ -1155,13 +1189,15 @@ fn nook_page_title_and_buttons() {
         *sent.borrow(),
         [set_nook("aa01", NookChange::Title("Office".into()))]
     );
-    // An empty title puts the old one back.
+    // An empty title puts the last one back; the same title isn't asked for again.
     find(&w, "Title").set_accessible_value("   ");
     press(&w, Key::Return);
     assert_eq!(
         find(&w, "Title").accessible_value().as_deref(),
-        Some("Work")
+        Some("Office")
     );
+    find(&w, "Title").set_accessible_value("Office ");
+    press(&w, Key::Return);
     assert_eq!(sent.borrow().len(), 1);
 
     click(&w, "Roll up");
@@ -1216,5 +1252,254 @@ fn settings_list_buttons_send_their_commands() {
     assert!(model.get_summary().starts_with("2 nooks holding 3 items."));
     click(&w, "Settings for Work");
     assert_eq!(model.get_page(), "aa01");
+    windows.close_all();
+}
+
+fn value_of(w: &SettingsWindow, label: &str) -> String {
+    find(w, label)
+        .accessible_value()
+        .map(|v| v.to_string())
+        .unwrap_or_default()
+}
+
+fn nook_page_combo_boxes() {
+    let (windows, _session, w, sent) = nook_page_with(two_nooks(), "aa01");
+    let model = w.global::<SettingsModel>();
+    assert_eq!(value_of(&w, "Icon size"), "Medium");
+    model.invoke_set_nook_icon_size("aa01".into(), 2);
+    model.invoke_set_nook_sort("aa01".into(), 1);
+    model.invoke_set_nook_collects("aa01".into(), 1);
+    let (collects, collects_name) = present::collects()[1].clone();
+    assert_eq!(
+        *sent.borrow(),
+        [
+            set_nook("aa01", NookChange::IconSize(present::ICON_SIZES[2].0)),
+            set_nook("aa01", NookChange::Sort(present::sorts(true)[1].0)),
+            set_nook("aa01", NookChange::Collects(collects)),
+        ]
+    );
+    // Shown at once.
+    assert_eq!(value_of(&w, "Icon size"), present::ICON_SIZES[2].1);
+    assert_eq!(value_of(&w, "Sort by"), present::sorts(true)[1].1);
+    assert_eq!(value_of(&w, "Keep tidy"), collects_name);
+    // A Status from elsewhere moves them.
+    let mut status = two_nooks();
+    status.nooks[0].icon_size = present::ICON_SIZES[0].0;
+    windows.show_status(status);
+    assert_eq!(value_of(&w, "Icon size"), present::ICON_SIZES[0].1);
+    windows.close_all();
+}
+
+/// The slider's centre (where its thumb is at 45) and its width.
+fn slider_centre(w: &SettingsWindow) -> (slint::LogicalPosition, f32) {
+    let slider = find(w, "Transparency");
+    let (p, size) = (slider.absolute_position(), slider.size());
+    (
+        slint::LogicalPosition::new(p.x + size.width / 2.0, p.y + size.height / 2.0),
+        size.width,
+    )
+}
+
+fn pointer(w: &SettingsWindow, event: &str, at: slint::LogicalPosition) {
+    let button = PointerEventButton::Left;
+    w.window().dispatch_event(match event {
+        "down" => WindowEvent::PointerPressed {
+            position: at,
+            button,
+        },
+        "up" => WindowEvent::PointerReleased {
+            position: at,
+            button,
+        },
+        _ => WindowEvent::PointerMoved { position: at },
+    });
+}
+
+fn at_45() -> Status {
+    let mut status = two_nooks();
+    status.nooks[0].transparency = 45;
+    status
+}
+
+fn with_transparency(t: u8) -> Status {
+    let mut status = two_nooks();
+    status.nooks[0].transparency = t;
+    status
+}
+
+/// A new Status, and the change handlers it sets off (they run as the event loop turns).
+fn show(windows: &Windows, status: Status) {
+    windows.show_status(status);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+}
+
+fn nook_page_page_up_and_down() {
+    let (windows, _session, w, sent) = nook_page_with(at_45(), "aa01");
+    // A click on the thumb gives the slider the keyboard.
+    let (centre, _) = slider_centre(&w);
+    pointer(&w, "down", centre);
+    pointer(&w, "up", centre);
+    let before = transparencies(&sent).len();
+    press(&w, Key::PageUp);
+    assert_eq!(value_of(&w, "Transparency"), "65% see-through");
+    press(&w, Key::PageDown);
+    press(&w, Key::PageDown);
+    assert_eq!(value_of(&w, "Transparency"), "25% see-through");
+    press(&w, Key::PageDown);
+    press(&w, Key::PageDown);
+    assert_eq!(value_of(&w, "Transparency"), "0% see-through", "held at 0");
+    assert_eq!(transparencies(&sent)[before..], [65, 45, 25, 5, 0]);
+    windows.close_all();
+}
+
+fn nook_page_a_status_mid_drag_leaves_the_thumb() {
+    let (windows, _session, w, sent) = nook_page_with(at_45(), "aa01");
+    let (centre, width) = slider_centre(&w);
+    let right = slint::LogicalPosition::new(centre.x + width / 4.0, centre.y);
+    pointer(&w, "down", centre);
+    pointer(&w, "move", right);
+    let dragged = value_of(&w, "Transparency");
+    assert_ne!(dragged, "45% see-through", "it was dragged");
+    // A Status from elsewhere mid-drag, before anything is sent: the thumb stays under the
+    // pointer.
+    show(&windows, with_transparency(0));
+    assert_eq!(value_of(&w, "Transparency"), dragged);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    let first = *transparencies(&sent).last().expect("sent while dragged");
+    show(&windows, at_45());
+    assert_eq!(value_of(&w, "Transparency"), dragged);
+    pointer(&w, "up", right);
+    let last = *transparencies(&sent).last().unwrap();
+    assert_eq!(value_of(&w, "Transparency"), format!("{last}% see-through"));
+
+    // After it's let go, a Status for an earlier step doesn't move it back...
+    show(&windows, with_transparency(first.saturating_sub(5)));
+    assert_eq!(value_of(&w, "Transparency"), format!("{last}% see-through"));
+    // ...nor once it says the same and every command is answered.
+    show(&windows, with_transparency(last));
+    for _ in 0..transparencies(&sent).len() {
+        windows.answered();
+    }
+    assert_eq!(value_of(&w, "Transparency"), format!("{last}% see-through"));
+    // Then a Status from elsewhere moves it.
+    show(&windows, with_transparency(10));
+    assert_eq!(value_of(&w, "Transparency"), "10% see-through");
+    windows.close_all();
+}
+
+fn nook_page_losing_focus_mid_drag_ends_it() {
+    let (windows, _session, w, sent) = nook_page_with(at_45(), "aa01");
+    let (centre, width) = slider_centre(&w);
+    pointer(&w, "down", centre);
+    pointer(
+        &w,
+        "move",
+        slint::LogicalPosition::new(centre.x + width / 4.0, centre.y),
+    );
+    let dragged = value_of(&w, "Transparency");
+    // Another window comes forward: the drag ends where it is, and is sent.
+    w.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(false));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+    assert_eq!(
+        format!("{}% see-through", transparencies(&sent).last().unwrap()),
+        dragged
+    );
+    // Answered: a Status moves the slider again.
+    for _ in 0..transparencies(&sent).len() {
+        windows.answered();
+    }
+    show(&windows, with_transparency(20));
+    assert_eq!(value_of(&w, "Transparency"), "20% see-through");
+    windows.close_all();
+}
+
+fn nook_page_arrows_in_the_colour_and_look_rows_coalesce() {
+    let (windows, _session, w, sent) = nook_page_with(two_nooks(), "aa01");
+    let model = w.global::<SettingsModel>();
+    // Five quick steps through the colours: each shows at once, one is sent.
+    for i in 1..=5 {
+        model.invoke_step_nook_colour("aa01".into(), i);
+    }
+    assert_eq!(find(&w, "Violet").accessible_checked(), Some(true));
+    assert_eq!(
+        find(&w, "Colour").accessible_value().as_deref(),
+        Some("Violet")
+    );
+    assert!(sent.borrow().is_empty());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    model.invoke_step_nook_look("aa01".into(), 1);
+    model.invoke_step_nook_look("aa01".into(), 2);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert_eq!(
+        *sent.borrow(),
+        [
+            set_nook(
+                "aa01",
+                NookChange::Colour(NookColour::Solid(NookTint::Violet))
+            ),
+            set_nook("aa01", NookChange::Look(Look::ALL[2])),
+        ]
+    );
+    // A click goes at once; the same colour isn't asked for twice.
+    click(&w, "Violet");
+    click(&w, "Aurora gradient");
+    assert_eq!(sent.borrow().len(), 3);
+    assert_eq!(
+        find(&w, "Colour").accessible_value().as_deref(),
+        Some("Aurora gradient")
+    );
+    // Quiet: the timers have stopped.
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    assert_eq!(sent.borrow().len(), 3);
+    windows.close_all();
+}
+
+fn nook_page_a_typed_title_is_kept_on_page_change_and_close() {
+    let (windows, _session, w, sent) = nook_page_with(two_nooks(), "aa01");
+    let model = w.global::<SettingsModel>();
+    // Typed (cut at 256 characters), then another page: it's saved.
+    let long = "x".repeat(300);
+    assert_eq!(
+        model.invoke_title_edited("aa01".into(), long.as_str().into()),
+        "x".repeat(256).as_str()
+    );
+    model.set_page("bb02".into());
+    // Change handlers run as the event loop turns.
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+    assert_eq!(
+        *sent.borrow(),
+        [set_nook("aa01", NookChange::Title("x".repeat(256)))]
+    );
+    // Typed on the next page, then the window closes: saved too.
+    model.invoke_title_edited("bb02".into(), "Play ".into());
+    close(&windows, Kind::Settings);
+    assert_eq!(
+        sent.borrow()[1..],
+        [set_nook("bb02", NookChange::Title("Play".into()))]
+    );
+    windows.close_all();
+}
+
+fn nook_page_closing_sends_what_the_slider_holds() {
+    let (windows, _session, w, sent) = nook_page_with(two_nooks(), "aa01");
+    let model = w.global::<SettingsModel>();
+    model.invoke_nook_transparency_moved("aa01".into(), 30);
+    assert!(transparencies(&sent).is_empty(), "not yet");
+    close(&windows, Kind::Settings);
+    assert_eq!(transparencies(&sent), [30]);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+    assert_eq!(transparencies(&sent), [30]);
+    windows.close_all();
+}
+
+fn nook_page_of_a_nook_that_goes_shows_general() {
+    let (windows, _session, w, _sent) = nook_page_with(two_nooks(), "bb02");
+    let model = w.global::<SettingsModel>();
+    assert_eq!(model.get_page(), "bb02");
+    let mut status = two_nooks();
+    status.nooks.pop();
+    windows.show_status(status);
+    assert_eq!(model.get_page(), "general");
     windows.close_all();
 }

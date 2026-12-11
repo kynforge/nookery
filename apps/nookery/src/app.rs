@@ -59,7 +59,8 @@ use nookery_core::items::{self, ItemInfo, ItemMetrics};
 use nookery_core::journal::HiddenJournal;
 use nookery_core::json_file;
 use nookery_core::model::{
-    Display, IconSize, Layout, Nook, NookKind, Placement, Rect, Settings, SortOrder,
+    Display, Gradient, IconSize, Layout, Look, Nook, NookKind, NookTint, Placement, Rect, Settings,
+    SortOrder,
 };
 use nookery_core::paths::{PathKey, PathSet, fold};
 use nookery_core::placements;
@@ -589,6 +590,43 @@ enum Asking {
 struct Shown {
     window: NookWindow,
     nook: Nook,
+    /// What the window shows, so a change of looks repaints it without listing its items.
+    items: Vec<ViewItem>,
+}
+
+/// How a nook looks: what Settings' sliders and swatches change many times a second. A change
+/// of looks touches no item, so it takes [`App::set_looks`]' fast path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Looks {
+    look: Look,
+    tint: NookTint,
+    gradient: Option<Gradient>,
+    transparency: u8,
+}
+
+impl Looks {
+    fn of(n: &Nook) -> Self {
+        Looks {
+            look: n.look,
+            tint: n.tint,
+            gradient: n.gradient,
+            transparency: n.transparency,
+        }
+    }
+
+    fn colour(self) -> NookColour {
+        match self.gradient {
+            Some(g) => NookColour::Gradient(g),
+            None => NookColour::Solid(self.tint),
+        }
+    }
+
+    fn put(self, n: &mut Nook) {
+        n.look = self.look;
+        n.tint = self.tint;
+        n.gradient = self.gradient;
+        n.transparency = self.transparency;
+    }
 }
 
 /// Icons from the shell helper, kept by path, size and the item's last change.
@@ -660,6 +698,14 @@ pub struct App {
     last_loose: Option<usize>,
     /// A change waits for [`STATUS_TIMER`] to be told to the listeners.
     status_waiting: bool,
+    /// Only looks changed since the listeners last heard: the last status, with the looks
+    /// put in, is told rather than a fresh one (which lists the folders).
+    status_looks_only: bool,
+    /// The status the listeners last heard.
+    last_status: Option<Status>,
+    /// Looks set ahead of the layout, by nook id: the engine hears of them once, when the
+    /// save timer fires or before anything else changes, rather than on every slider step.
+    looks_ahead: HashMap<String, Looks>,
     /// The UI process (Settings, Welcome, Tidy), while one runs.
     ui: UiHost,
     /// The status listener that sends the UI each new status.
@@ -793,6 +839,9 @@ impl App {
                 next_listener: 0,
                 last_loose: None,
                 status_waiting: false,
+                status_looks_only: false,
+                last_status: None,
+                looks_ahead: HashMap::new(),
                 ui: UiHost::new(hwnd, WM_UI, sandbox),
                 ui_listener: None,
                 closed: false,
@@ -859,9 +908,57 @@ impl App {
         }
     }
 
+    /// Looks set ahead go in with the change, so the engine never undoes them.
     fn change(&mut self, f: impl FnOnce(&Layout) -> Layout, ask_for_admin: bool) {
-        self.engine.change(f, ask_for_admin);
+        let looks = std::mem::take(&mut self.looks_ahead);
+        if looks.is_empty() {
+            self.engine.change(f, ask_for_admin);
+        } else {
+            self.engine
+                .change(|l| f(&with_looks(l, &looks)), ask_for_admin);
+        }
         self.after_engine();
+    }
+
+    /// Settings' fast path for a nook's looks (its look, colour and transparency), which a
+    /// slider changes many times a second: only that nook's window repaints, from the items
+    /// it already shows, and the listeners hear the last status with the looks put in. The
+    /// engine (which checks every item's Hidden flag) hears of them once, with the next save.
+    fn set_looks(&mut self, id: &str, f: impl FnOnce(&mut Nook)) {
+        let Some(mut nook) = self.engine.layout().find(id).cloned() else {
+            return;
+        };
+        if let Some(looks) = self.looks_ahead.get(id) {
+            looks.put(&mut nook);
+        }
+        let before = Looks::of(&nook);
+        f(&mut nook);
+        let looks = Looks::of(&nook);
+        if looks != before {
+            self.looks_ahead.insert(id.to_owned(), looks);
+            if let Some(shown) = self.windows.get_mut(id) {
+                looks.put(&mut shown.nook);
+                shown.window.update(&shown.nook, shown.items.clone());
+            }
+            // Restarting the timer restarts its wait, as the engine's saves do.
+            unsafe { SetTimer(self.hwnd, SAVE_TIMER, SAVE_MS, None) };
+        }
+        self.looks_status_changed();
+    }
+
+    /// Hands the looks set ahead to the engine, which saves them.
+    fn commit_looks(&mut self) {
+        if !self.looks_ahead.is_empty() {
+            self.change(Layout::clone, false);
+        }
+    }
+
+    /// The looks a nook shows now: set ahead, or the layout's.
+    fn looks_now(&self, nook: &Nook) -> Looks {
+        self.looks_ahead
+            .get(&nook.id)
+            .copied()
+            .unwrap_or_else(|| Looks::of(nook))
     }
 
     fn set(&mut self, id: &str, f: impl FnOnce(&mut Nook)) {
@@ -1007,6 +1104,7 @@ impl App {
                 UiEvent::Hello(protocol) => match nookery_ipc::check_hello(protocol) {
                     Ok(()) => {
                         let status = self.status();
+                        let greeted = status.clone();
                         if let Some(sender) = self.ui.greet(status) {
                             if let Some(old) = self.ui_listener.take() {
                                 self.remove_status_listener(old);
@@ -1015,6 +1113,8 @@ impl App {
                                 Some(self.on_status_changed(Box::new(move |status: &Status| {
                                     sender.send_latest(nookery_ipc::ToUi::Status(status.clone()))
                                 })));
+                            // What it was greeted with, so a change of looks is told cheaply.
+                            self.last_status = Some(greeted);
                         }
                     }
                     Err(_) => {
@@ -1206,7 +1306,12 @@ impl App {
         let displays = current_displays();
         let force = std::mem::take(&mut self.force_place);
         let still = self.engine.still_showing().clone();
-        let nooks = self.engine.layout().nooks.clone();
+        let mut nooks = self.engine.layout().nooks.clone();
+        for n in &mut nooks {
+            if let Some(looks) = self.looks_ahead.get(&n.id) {
+                looks.put(n);
+            }
+        }
         self.icons.borrow_mut().tried.clear();
         // A window destroyed under the app (its owner went with an Explorer restart) is made
         // again below.
@@ -1225,7 +1330,7 @@ impl App {
                     let host: Rc<RefCell<dyn NookHost>> = host;
                     // A new window shows no notice.
                     self.asking.remove(&nook.id);
-                    match NookWindow::create(nook, items, rect, self.dark, host) {
+                    match NookWindow::create(nook, items.clone(), rect, self.dark, host) {
                         Ok(mut window) => {
                             // Only folder views' menus are Explorer's, worth warming up.
                             window.set_warm_hover(nook.kind == NookKind::Folder);
@@ -1237,6 +1342,7 @@ impl App {
                                 Shown {
                                     window,
                                     nook: nook.clone(),
+                                    items,
                                 },
                             );
                         }
@@ -1248,7 +1354,8 @@ impl App {
                 }
                 Some(shown) => {
                     let old = std::mem::replace(&mut shown.nook, nook.clone());
-                    shown.window.update(nook, items);
+                    shown.window.update(nook, items.clone());
+                    shown.items = items;
                     // "Delete this nook?" names its title and counts its items: kept true.
                     if self.asking.get(&nook.id) == Some(&Asking::DeleteNook)
                         && menus::delete_nook_notice(&old) != menus::delete_nook_notice(nook)
@@ -2167,16 +2274,26 @@ impl App {
                 }
                 self.rename_nook_to(id, &title);
             }
-            NookChange::Look(look) => self.set(id, |n| n.look = look),
-            NookChange::Colour(NookColour::Solid(tint)) => {
-                self.run_nook_command(id, NookCommand::Tint(tint))
-            }
+            NookChange::Look(look) => self.set_looks(id, |n| n.look = look),
+            NookChange::Colour(NookColour::Solid(tint)) => self.set_looks(id, |n| {
+                n.tint = tint;
+                n.gradient = None;
+            }),
             NookChange::Colour(NookColour::Gradient(g)) => {
-                self.run_nook_command(id, NookCommand::Gradient(g))
+                self.set_looks(id, |n| n.gradient = Some(g))
             }
             // Clamped and rounded to a step the nook draws.
-            NookChange::Transparency(t) => self.set(id, |n| n.set_transparency(f64::from(t))),
+            NookChange::Transparency(t) => self.set_looks(id, |n| n.set_transparency(f64::from(t))),
             NookChange::IconSize(size) => self.set(id, |n| n.icon_size = size),
+            NookChange::Sort(SortOrder::Manual)
+                if self
+                    .engine
+                    .layout()
+                    .find(id)
+                    .is_some_and(|n| n.kind == NookKind::Folder) =>
+            {
+                return Outcome::Refused("a folder view is always sorted".to_owned());
+            }
             NookChange::Sort(sort) => self.set(id, |n| n.sort = sort),
             NookChange::Collects(collects) => {
                 let group = self
@@ -2233,7 +2350,8 @@ impl App {
             nooks: layout
                 .nooks
                 .iter()
-                .map(|n| NookSummary {
+                .map(|n| (n, self.looks_now(n)))
+                .map(|(n, looks)| NookSummary {
                     id: n.id.clone(),
                     title: n.title.clone(),
                     kind: n.kind,
@@ -2246,12 +2364,9 @@ impl App {
                     folder: n.folder_path.clone(),
                     collects: n.collects,
                     rolled_up: n.rolled_up,
-                    look: n.look,
-                    colour: match n.gradient {
-                        Some(g) => NookColour::Gradient(g),
-                        None => NookColour::Solid(n.tint),
-                    },
-                    transparency: n.transparency,
+                    look: looks.look,
+                    colour: looks.colour(),
+                    transparency: looks.transparency,
                     icon_size: n.icon_size,
                     sort: n.sort,
                 })
@@ -2292,18 +2407,24 @@ impl App {
         self.next_listener += 1;
         let id = ListenerId(self.next_listener);
         self.status_listeners.push((id, f));
+        // A new listener hasn't heard the last status: the next one is made afresh.
+        self.last_status = None;
         id
     }
 
     /// Stops calling the listener `on_status_changed` gave `id`.
     pub fn remove_status_listener(&mut self, id: ListenerId) {
         self.status_listeners.retain(|(i, _)| *i != id);
+        if self.status_listeners.is_empty() {
+            self.last_status = None;
+        }
     }
 
     /// Tells the listeners, if there are any (a status reads the desktop folders).
     /// Something the status shows changed: the listeners hear of it [`STATUS_MS`] later, with
     /// whatever else changed meanwhile.
     fn status_changed(&mut self) {
+        self.status_looks_only = false;
         if self.status_listeners.is_empty() || self.closed || self.status_waiting {
             return;
         }
@@ -2320,10 +2441,39 @@ impl App {
         if self.status_listeners.is_empty() || self.closed {
             return;
         }
-        let status = self.status();
+        let looks_only = std::mem::take(&mut self.status_looks_only);
+        let status = match self.last_status.take() {
+            Some(mut last) if looks_only => {
+                for summary in &mut last.nooks {
+                    if let Some(looks) = self.looks_ahead.get(&summary.id) {
+                        summary.look = looks.look;
+                        summary.colour = looks.colour();
+                        summary.transparency = looks.transparency;
+                    }
+                }
+                last
+            }
+            _ => self.status(),
+        };
         self.last_loose = Some(status.loose);
         for (_, f) in &mut self.status_listeners {
             f(&status);
+        }
+        self.last_status = Some(status);
+    }
+
+    /// Only a nook's looks changed: the listeners hear the last status with them put in,
+    /// [`STATUS_MS`] later, unless something else changes meanwhile.
+    fn looks_status_changed(&mut self) {
+        if self.status_listeners.is_empty() || self.closed {
+            return;
+        }
+        if self.last_status.is_none() {
+            self.status_changed();
+        } else if !self.status_waiting {
+            self.status_waiting = true;
+            self.status_looks_only = true;
+            unsafe { SetTimer(self.hwnd, STATUS_TIMER, STATUS_MS, None) };
         }
     }
 
@@ -2484,6 +2634,7 @@ impl App {
     // ---- saving and closing ---------------------------------------------------------------------
 
     fn save_now(&mut self) {
+        self.commit_looks();
         unsafe { KillTimer(self.hwnd, SAVE_TIMER) };
         self.pending_save.borrow_mut().take();
         save_layout_to(&self.layout_path, self.engine.layout());
@@ -2600,6 +2751,8 @@ impl NookHost for App {
 
     /// Owned by the nook, and modal: the window knows the menu is open until this returns.
     fn nook_menu(&mut self, id: &str, at_px: POINT) {
+        // Its Colour and Look submenus tick what the nook shows.
+        self.commit_looks();
         let Some(owner) = self.windows.get(id).map(|s| s.window.hwnd()) else {
             return;
         };
@@ -3411,6 +3564,17 @@ fn menu_kind(path: &str) -> String {
     p.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default()
+}
+
+/// The layout with the looks set ahead put in.
+fn with_looks(layout: &Layout, looks: &HashMap<String, Looks>) -> Layout {
+    let mut layout = layout.clone();
+    for n in &mut layout.nooks {
+        if let Some(l) = looks.get(&n.id) {
+            l.put(n);
+        }
+    }
+    layout
 }
 
 fn save_layout_to(path: &Path, layout: &Layout) {

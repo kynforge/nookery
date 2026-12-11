@@ -122,8 +122,10 @@ mod stub {
 #[cfg(debug_assertions)]
 mod tests {
     use nookery_core::json_file;
-    use nookery_core::model::{Layout, Look, Nook, NookKind, Placement, Rect, SortOrder};
-    use nookery_ipc::{Command, NookChange, SettingChange, ToMain};
+    use nookery_core::model::{
+        Gradient, IconSize, Layout, Look, Nook, NookKind, Placement, Rect, SortOrder,
+    };
+    use nookery_ipc::{Command, NookChange, NookColour, SettingChange, ToMain};
     use nookery_win::hider;
     use serde_json::Value;
     use std::fs::{self, OpenOptions};
@@ -173,6 +175,10 @@ mod tests {
             (
                 "a_refused_command_still_gets_a_status_before_its_outcome",
                 a_refused_command_still_gets_a_status_before_its_outcome,
+            ),
+            (
+                "looks_are_told_at_once_and_go_in_with_the_next_change",
+                looks_are_told_at_once_and_go_in_with_the_next_change,
             ),
             (
                 "the_ship_plans_commands_are_refused_and_start_with_windows_is_hidden",
@@ -755,6 +761,54 @@ mod tests {
         sb.release_all(app);
     }
 
+    /// Looks take the fast path (told from the last status, saved later), and a change
+    /// that follows keeps them.
+    fn looks_are_told_at_once_and_go_in_with_the_next_change() {
+        let sb = Sandbox::new();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        let app = sb.start(&[]);
+        let pid = app.open_settings(&sb);
+
+        let changes = [
+            NookChange::Colour(NookColour::Gradient(Gradient::Aurora)),
+            NookChange::Look(Look::Neon),
+            NookChange::Transparency(40),
+            NookChange::IconSize(IconSize::Large),
+        ];
+        for (seq, change) in (1..).zip(changes) {
+            send(
+                &sb,
+                pid,
+                seq,
+                Command::SetNook {
+                    id: "group".into(),
+                    change,
+                },
+            );
+            assert_eq!(outcome(&sb, pid, seq), "Done", "{seq}");
+            let status = received(&sb, pid)
+                .into_iter()
+                .rfind(|m| m["type"] == "Status")
+                .unwrap();
+            let nook = &status["Nooks"][0];
+            assert_eq!(nook["Colour"]["Gradient"], "Aurora", "{seq}");
+            if seq >= 2 {
+                assert_eq!(nook["Look"], "Neon", "{seq}");
+            }
+            if seq >= 3 {
+                assert_eq!(nook["Transparency"], 40, "{seq}");
+            }
+        }
+
+        let layout = sb.layout_when(|l| l.nooks[0].icon_size == IconSize::Large);
+        let n = &layout.nooks[0];
+        assert_eq!(
+            (n.gradient, n.look, n.transparency),
+            (Some(Gradient::Aurora), Look::Neon, 40)
+        );
+        sb.release_all(app);
+    }
+
     fn unknown_ids_empty_titles_and_big_numbers_are_refused_or_clamped() {
         let sb = Sandbox::new();
         sb.nooks(&[sb.file("a.txt")], "group");
@@ -803,6 +857,15 @@ mod tests {
             pid,
             r#"send {"type":"Command","Seq":6,"Command":"MakeCoffee"}"#,
         );
+        send(
+            &sb,
+            pid,
+            7,
+            Command::SetNook {
+                id: "folder".into(),
+                change: NookChange::Sort(SortOrder::Manual),
+            },
+        );
 
         assert!(outcome(&sb, pid, 1)["Refused"].is_string());
         assert!(outcome(&sb, pid, 2)["Refused"].is_string());
@@ -810,6 +873,10 @@ mod tests {
         assert!(outcome(&sb, pid, 4)["Refused"].is_string());
         assert!(outcome(&sb, pid, 5)["Refused"].is_string());
         assert!(outcome(&sb, pid, 6)["Refused"].is_string());
+        assert!(
+            outcome(&sb, pid, 7)["Refused"].is_string(),
+            "a folder view is sorted"
+        );
         let layout = sb.layout_when(|l| l.nooks[0].transparency != 0);
         assert_eq!(layout.nooks[0].transparency, 90);
         assert_eq!(layout.nooks[0].title, "group");

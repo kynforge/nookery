@@ -58,8 +58,13 @@ export component NookPage inherits ScrollView {
 
     // The title typed, saved: the text to show back (the old title for an empty one).
     callback save-title(string) -> string;
+    // Typed in the title box: the text it may hold (cut at the longest title kept).
+    callback title-edited(string) -> string;
+    // Clicked, asked for at once; or stepped with an arrow key, coalesced like the slider.
     callback chose-look(int);
     callback chose-colour(int);
+    callback stepped-look(int);
+    callback stepped-colour(int);
     // The slider moved (sent at most ~30 times a second) or was let go (sent at once).
     callback transparency-moved(int);
     callback transparency-released(int);
@@ -115,6 +120,12 @@ export component NookPage inherits ScrollView {
                 accessible-label: "Title";
                 text: root.nook.title;
                 font-size: 18px;
+                edited(text) => {
+                    let allowed = root.title-edited(text);
+                    if allowed != text {
+                        self.text = allowed;
+                    }
+                }
                 accepted => {
                     root.save();
                 }
@@ -140,6 +151,9 @@ export component NookPage inherits ScrollView {
                 chose(look) => {
                     root.chose-look(look);
                 }
+                stepped(look) => {
+                    root.stepped-look(look);
+                }
             }
             CaptionText {
                 text: "The blur can't be shown here: the nook on your desktop shows the real thing.";
@@ -156,6 +170,9 @@ export component NookPage inherits ScrollView {
                 current: root.nook.colour;
                 chose(colour) => {
                     root.chose-colour(colour);
+                }
+                stepped(colour) => {
+                    root.stepped-colour(colour);
                 }
             }
         }
@@ -194,6 +211,14 @@ export component NookPage inherits ScrollView {
                             changed(value) => {
                                 root.dragging = true;
                                 root.transparency-moved(Math.round(value / 5) * 5);
+                            }
+                            // Focus gone mid-drag (another window came forward, say): the
+                            // drag ends where it is, and a Status moves the slider again.
+                            changed has-focus => {
+                                if !self.has-focus && root.dragging {
+                                    root.dragging = false;
+                                    root.transparency-released(root.shown-transparency);
+                                }
                             }
                             released(value) => {
                                 root.dragging = false;

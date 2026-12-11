@@ -185,3 +185,57 @@ fn a_nooks_page() {
     );
     assert_eq!(present::transparency_words(45), "45% see-through");
 }
+
+#[test]
+fn swatch_names_say_which_are_gradients() {
+    assert_eq!(
+        present::swatch_name(NookColour::Solid(NookTint::Blue)),
+        "Blue"
+    );
+    assert_eq!(
+        present::swatch_name(NookColour::Gradient(Gradient::Aurora)),
+        "Aurora gradient"
+    );
+}
+
+#[test]
+fn titles_are_kept_as_the_main_process_keeps_them() {
+    assert_eq!(present::clean_title("  Office\tdesk \n"), "Office desk");
+    assert_eq!(present::clean_title(&"é".repeat(300)).chars().count(), 256);
+    assert_eq!(present::limit_title("short"), None);
+    assert_eq!(
+        present::limit_title(&"ü".repeat(257)).map(|t| t.chars().count()),
+        Some(256)
+    );
+}
+
+#[test]
+fn looks_asked_ahead_are_held_until_a_status_says_the_same() {
+    let page = |t: u8| {
+        let mut p = present::nook_page(&nook("a", NookColour::Solid(NookTint::None)));
+        p.transparency = t;
+        p
+    };
+    let mut ahead = std::collections::HashMap::from([(
+        "a".to_owned(),
+        present::Ahead {
+            transparency: Some(60),
+            look: Some(Look::Neon),
+            ..present::Ahead::default()
+        },
+    )]);
+    // An earlier step's Status: held.
+    let mut pages = vec![page(30)];
+    present::hold_ahead(&mut ahead, &mut pages);
+    assert_eq!((pages[0].transparency, pages[0].look), (60, Look::Neon));
+    // The same transparency: no longer held; the look still is.
+    let mut pages = vec![page(60)];
+    present::hold_ahead(&mut ahead, &mut pages);
+    assert_eq!(ahead["a"].transparency, None);
+    let mut pages = vec![page(10)];
+    present::hold_ahead(&mut ahead, &mut pages);
+    assert_eq!((pages[0].transparency, pages[0].look), (10, Look::Neon));
+    // The nook is gone: nothing is held for it.
+    present::hold_ahead(&mut ahead, &mut []);
+    assert!(ahead.is_empty());
+}

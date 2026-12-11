@@ -154,6 +154,15 @@ pub fn colour_name(c: NookColour) -> &'static str {
     }
 }
 
+/// A swatch's name, which a screen reader reads and the page shows under the swatches: a
+/// gradient says it is one.
+pub fn swatch_name(c: NookColour) -> String {
+    match c {
+        NookColour::Gradient(g) => format!("{} gradient", gradient_name(g)),
+        solid => colour_name(solid).to_owned(),
+    }
+}
+
 pub fn colour_index(c: NookColour) -> i32 {
     colours().iter().position(|x| *x == c).unwrap_or(0) as i32
 }
@@ -400,7 +409,7 @@ pub fn colour_swatches() -> Vec<ui::ColourSwatch> {
             let (from, to) = swatch_stops(sw);
             ui::ColourSwatch {
                 index: i as i32,
-                name: colour_name(c).into(),
+                name: swatch_name(c).into(),
                 from: color(from),
                 to: color(to),
                 plain: sw == Swatch::Plain,
@@ -491,3 +500,66 @@ pub fn page_exists(page: &str, rows: &[Row]) -> bool {
 /// The pages that aren't a nook's.
 pub const GENERAL: &str = "general";
 pub const ABOUT: &str = "about";
+
+/// The longest title the main process keeps.
+pub const MAX_TITLE: usize = 256;
+
+/// A title as the main process keeps it (its `clean_title`): one line, trimmed, at most
+/// [`MAX_TITLE`] characters. Asking for anything else would only be changed there.
+pub fn clean_title(title: &str) -> String {
+    let one_line: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    one_line
+        .trim()
+        .chars()
+        .take(MAX_TITLE)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+/// What a title box may hold while it's typed in: at most [`MAX_TITLE`] characters. `None`
+/// if `text` is within it.
+pub fn limit_title(text: &str) -> Option<String> {
+    (text.chars().count() > MAX_TITLE).then(|| text.chars().take(MAX_TITLE).collect())
+}
+
+/// A nook's looks as the page last asked for them, shown until a `Status` says the same, so
+/// a `Status` that answers an earlier step (a slider's, say) doesn't move the control back.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Ahead {
+    pub look: Option<Look>,
+    pub colour: Option<NookColour>,
+    pub transparency: Option<u8>,
+}
+
+impl Ahead {
+    fn is_empty(&self) -> bool {
+        *self == Ahead::default()
+    }
+}
+
+/// Puts what's asked ahead into `pages`; what a page already shows is no longer held, and
+/// nor is anything for a nook that is gone.
+pub fn hold_ahead(ahead: &mut std::collections::HashMap<String, Ahead>, pages: &mut [NookPage]) {
+    fn hold<T: PartialEq + Copy>(asked: &mut Option<T>, shown: &mut T) {
+        if let Some(v) = *asked {
+            if *shown == v {
+                *asked = None;
+            } else {
+                *shown = v;
+            }
+        }
+    }
+    ahead.retain(|id, a| {
+        let Some(page) = pages.iter_mut().find(|p| p.id == *id) else {
+            return false;
+        };
+        hold(&mut a.look, &mut page.look);
+        hold(&mut a.colour, &mut page.colour);
+        hold(&mut a.transparency, &mut page.transparency);
+        !a.is_empty()
+    });
+}

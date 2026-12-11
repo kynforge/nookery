@@ -80,7 +80,12 @@ export global SettingsModel {
     in property <[string]> collects-names;
     // A nook's changes, by its id. `save-title` answers with the title to show.
     callback save-title(string, string) -> string;
+    callback title-edited(string, string) -> string;
+    // A title typed and not saved yet (the page changed, or the window closed): saved now.
+    callback commit-title-draft();
     callback set-nook-look(string, int);
+    callback step-nook-look(string, int);
+    callback step-nook-colour(string, int);
     callback set-nook-colour(string, int);
     callback nook-transparency-moved(string, int);
     callback nook-transparency-released(string, int);
@@ -447,6 +452,11 @@ component GeneralPage inherits ScrollView {
                     SettingsModel.default-look = look;
                     SettingsModel.set-default-look(look);
                 }
+                // A setting, saved once per key: nothing redraws as it changes.
+                stepped(look) => {
+                    SettingsModel.default-look = look;
+                    SettingsModel.set-default-look(look);
+                }
             }
             HorizontalLayout {
                 alignment: start;
@@ -630,6 +640,10 @@ export component SettingsWindow inherits NookeryWindow {
     // here, so Esc still works.
     property <string> confirm: SettingsModel.confirm;
     property <string> renaming: SettingsModel.renaming;
+    property <string> page: SettingsModel.page;
+    changed page => {
+        SettingsModel.commit-title-draft();
+    }
     changed confirm => {
         if self.confirm == "" {
             keys.focus();
@@ -726,6 +740,15 @@ export component SettingsWindow inherits NookeryWindow {
                         collects-names: SettingsModel.collects-names;
                         save-title(text) => {
                             SettingsModel.save-title(d.id, text)
+                        }
+                        title-edited(text) => {
+                            SettingsModel.title-edited(d.id, text)
+                        }
+                        stepped-look(i) => {
+                            SettingsModel.step-nook-look(d.id, i);
+                        }
+                        stepped-colour(i) => {
+                            SettingsModel.step-nook-colour(d.id, i);
                         }
                         chose-look(i) => {
                             SettingsModel.set-nook-look(d.id, i);

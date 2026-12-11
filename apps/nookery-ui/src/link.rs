@@ -95,7 +95,8 @@ impl Session {
                     self.open(kind);
                 }
             }
-            ToUi::Outcome { .. } | ToUi::Unknown => {}
+            ToUi::Outcome { .. } => self.windows.answered(),
+            ToUi::Unknown => {}
         }
     }
 
