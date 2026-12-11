@@ -5,7 +5,7 @@
 // everything it asks for goes back through that global's callbacks (windows.rs), which send
 // commands to the main process. Confirmations are drawn in the window, not as second windows.
 
-import { Palette, Button, Switch, LineEdit, ScrollView, AboutSlint } from "std-widgets.slint";
+import { Palette, Button, Switch, LineEdit, ScrollView, ListView, AboutSlint } from "std-widgets.slint";
 import { Theme, Shell, NookeryWindow, Card, SectionTitle, SecondaryText, CaptionText, ToggleRow } from "theme.slint";
 import { LookCard, LookRow, FocusRing, ColourSwatch } from "looks.slint";
 import { NookDetail, NookPage } from "nook_page.slint";
@@ -28,8 +28,18 @@ export struct NookRow {
     delete-body: string,
 }
 
+// One package Nookery is built from, from THIRD-PARTY-NOTICES.txt: its name, version and
+// licence, and the file's section that holds the licence's text.
+export struct LicenceRow {
+    name: string,
+    version: string,
+    licence: string,
+    section: int,
+}
+
 export global SettingsModel {
-    // The page shown: "general", "about", or a nook's id.
+    // The page shown: "general", "about", "licences" (About's third-party licences), or a
+    // nook's id.
     in-out property <string> page: "general";
     in property <[NookRow]> nooks;
     in property <string> summary;
@@ -44,6 +54,11 @@ export global SettingsModel {
     in property <[LookCard]> looks-dark;
     in property <[LookCard]> looks-light;
     in property <string> about;
+    // The third-party licences page: its packages, the row whose text shows (-1 for none),
+    // and a section's text.
+    in property <[LicenceRow]> licences;
+    in-out property <int> licence-open: -1;
+    pure callback licence-text(int) -> string;
     // The nook being renamed inline, by id ("" for none), and the title typed so far (kept
     // here, so a row rebuilt by a new Status keeps it).
     in-out property <string> renaming;
@@ -532,8 +547,15 @@ component AboutPage inherits ScrollView {
                     }
                 }
             }
-            CaptionText {
-                text: "The licences of the parts Nookery is built from will be listed here.";
+            HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: "Third-party licences";
+                    clicked => {
+                        SettingsModel.licence-open = -1;
+                        SettingsModel.page = "licences";
+                    }
+                }
             }
         }
         Card {
@@ -542,6 +564,118 @@ component AboutPage inherits ScrollView {
             }
             AboutSlint {
                 height: 110px;
+            }
+        }
+    }
+}
+
+// A package on the licences page: its name, version and licence; activated, its licence's
+// text shows under it (and hides again).
+component LicenceItem inherits VerticalLayout {
+    in property <LicenceRow> item;
+    in property <bool> open;
+    callback toggled();
+    Rectangle {
+        height: 34px;
+        border-radius: 4px;
+        background: touch.has-hover ? Palette.control-background.transparentize(0.5) : transparent;
+        accessible-role: button;
+        accessible-label: root.item.name + " " + root.item.version + ", " + root.item.licence;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        accessible-action-default => {
+            root.toggled();
+        }
+        accessible-action-expand => {
+            root.toggled();
+        }
+        keys := FocusScope {
+            focus-on-click: false;
+            key-pressed(event) => {
+                if event.text == " " || event.text == Key.Return {
+                    root.toggled();
+                    return accept;
+                }
+                reject
+            }
+        }
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 12px;
+            Text {
+                text: root.open ? "▾" : "▸";
+                width: 10px;
+                vertical-alignment: center;
+                color: Palette.foreground.transparentize(0.3);
+            }
+            Text {
+                text: root.item.name + " " + root.item.version;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
+                color: Palette.foreground;
+            }
+            Text {
+                text: root.item.licence;
+                vertical-alignment: center;
+                overflow: elide;
+                font-size: Theme.caption-size;
+                color: Palette.foreground.transparentize(0.3);
+            }
+        }
+        if keys.has-focus: FocusRing { }
+        touch := TouchArea {
+            clicked => {
+                root.toggled();
+            }
+        }
+    }
+    if root.open: HorizontalLayout {
+        padding-left: 30px;
+        padding-right: 8px;
+        padding-bottom: 12px;
+        Text {
+            text: SettingsModel.licence-text(root.item.section);
+            wrap: word-wrap;
+            font-size: Theme.caption-size;
+            color: Palette.foreground.transparentize(0.15);
+            accessible-role: text;
+        }
+    }
+}
+
+// About's third-party licences: every package, by name; one shows its licence's text at a
+// time. A list view, so only the rows on screen are made.
+component LicencesPage inherits VerticalLayout {
+    padding: 24px;
+    padding-right: 12px;
+    spacing: 10px;
+    HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "Back to About";
+            clicked => {
+                SettingsModel.page = "about";
+            }
+        }
+    }
+    Text {
+        text: "Third-party licences";
+        font-size: 22px;
+        font-weight: 600;
+        color: Palette.foreground;
+    }
+    SecondaryText {
+        text: "Nookery is built from these open-source packages. Choose one to read its licence. All of them are also in THIRD-PARTY-NOTICES.txt in Nookery's folder.";
+    }
+    ListView {
+        vertical-stretch: 1;
+        for row[i] in SettingsModel.licences: LicenceItem {
+            item: row;
+            open: SettingsModel.licence-open == i;
+            toggled => {
+                SettingsModel.licence-open = self.open ? -1 : i;
             }
         }
     }
@@ -719,7 +853,7 @@ export component SettingsWindow inherits NookeryWindow {
                         }
                         NavItem {
                             text: "About";
-                            selected: SettingsModel.page == "about";
+                            selected: SettingsModel.page == "about" || SettingsModel.page == "licences";
                             clicked => {
                                 SettingsModel.page = "about";
                             }
@@ -734,6 +868,7 @@ export component SettingsWindow inherits NookeryWindow {
                     looks: root.looks;
                 }
                 if SettingsModel.page == "about": AboutPage { }
+                if SettingsModel.page == "licences": LicencesPage { }
                 for d in SettingsModel.nook-pages: Rectangle {
                     if d.id == SettingsModel.page: NookPage {
                         nook: d;

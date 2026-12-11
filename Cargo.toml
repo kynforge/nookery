@@ -7,6 +7,7 @@ members = [
     "apps/nookery",
     "apps/nookery-ui",
     "tools/icons",
+    "tools/notices",
 ]
 exclude = ["spike"]
 

@@ -11,3 +11,4 @@ jobs:
       - uses: actions/checkout@v5
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
+      - run: cargo run -p nookery-notices --locked -- --check

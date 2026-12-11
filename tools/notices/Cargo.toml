@@ -1,0 +1,17 @@
+[package]
+name = "nookery-notices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Never shipped: writes THIRD-PARTY-NOTICES.txt from cargo metadata and the local registry."
+
+[[bin]]
+name = "notices"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1.0.157"
+
+[dev-dependencies]
+tempfile = "3.27.0"

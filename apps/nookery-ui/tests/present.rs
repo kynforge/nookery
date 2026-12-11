@@ -333,3 +333,60 @@ fn only_guard_mode_offers_its_own_about() {
         "Version 0.2.0. Free. Everything stays on this PC."
     );
 }
+
+#[test]
+fn the_notices_file_reads_back_as_every_package_and_its_text() {
+    let rule = "==============================================================================";
+    let line = "------------------------------------------------------------------------------";
+    let file = [
+        "Third-party notices for Nookery",
+        "",
+        "intro",
+        "",
+        rule,
+        "Licence: MIT",
+        "Packages: zeta 1.0.0, alpha 0.2.1",
+        line,
+        "",
+        "MIT text",
+        "",
+        rule,
+        "Licence: LicenseRef-Slint-Royalty-free-2.0",
+        "Packages: slint 1.19.1",
+        line,
+        "",
+        "Slint text",
+        "line two",
+        "",
+    ]
+    .join("\r\n");
+    let (packages, texts) = present::notices(&file);
+    let names: Vec<(&str, &str, usize)> = packages
+        .iter()
+        .map(|p| (p.name.as_str(), p.version.as_str(), p.section))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("alpha", "0.2.1", 0),
+            ("slint", "1.19.1", 1),
+            ("zeta", "1.0.0", 0)
+        ]
+    );
+    assert_eq!(texts, ["MIT text", "Slint text\nline two"]);
+    assert_eq!(packages[1].licence, "LicenseRef-Slint-Royalty-free-2.0");
+
+    // The built-in file: every package, Slint's licence and the Windows crates among them.
+    let (packages, texts) = present::notices(present::NOTICES);
+    assert!(packages.len() > 100);
+    assert!(
+        packages
+            .iter()
+            .all(|p| p.section < texts.len() && !p.version.is_empty())
+    );
+    assert!(packages.iter().any(|p| p.name == "slint"));
+    assert!(packages.iter().any(|p| p.name == "windows-sys"));
+    let setup = present::setup_licence_text();
+    assert!(setup.contains("MIT licence") && setup.contains("THIRD-PARTY-NOTICES.txt"));
+    assert!(setup.contains("slint 1.19.1 (LicenseRef-Slint-Royalty-free-2.0)"));
+}

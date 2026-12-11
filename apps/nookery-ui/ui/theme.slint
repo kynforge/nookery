@@ -88,7 +88,8 @@ export global Shell {
     in-out property <length> natural-height;
 }
 
-// What every window has: the title (with "Sandbox" in a sandbox), the font, the background.
+// What every window has: the title (with "Sandbox" in a sandbox), the icon, the font, the
+// background.
 export component NookeryWindow inherits Window {
     in property <string> window-title;
     in property <length> natural-width: 640px;
@@ -112,6 +113,8 @@ export component NookeryWindow inherits Window {
         Shell.natural-height = root.natural-height;
     }
     title: Shell.sandbox ? root.window-title + " (Sandbox)" : root.window-title;
+    // The app icon (assets/icon, written by tools/icons), for the title bar and taskbar.
+    icon: @image-url("../../../assets/icon/nookery-b.png");
     default-font-family: Theme.font-family;
     default-font-size: Theme.body-size;
     background: Palette.background;

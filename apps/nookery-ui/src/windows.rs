@@ -520,6 +520,24 @@ impl Windows {
         m.on_open_data_folder(move || s(Command::OpenDataFolder));
         m.on_open_log_folder(move || send(Command::OpenLogFolder));
 
+        // About's third-party licences: the rows once, each section's text when its row opens.
+        let (packages, texts) = present::notices(present::NOTICES);
+        m.set_licences(
+            Rc::new(VecModel::from(
+                packages
+                    .iter()
+                    .map(present::licence_row)
+                    .collect::<Vec<_>>(),
+            ))
+            .into(),
+        );
+        m.on_licence_text(move |section| {
+            usize::try_from(section)
+                .ok()
+                .and_then(|i| texts.get(i))
+                .map_or_else(Default::default, |t| t.as_str().into())
+        });
+
         self.fill_settings(w);
         self.show_pending_page(w, &self.rows());
     }
@@ -820,6 +838,7 @@ impl Windows {
             .is_none_or(|slot| match hwnd(slot.window()) {
                 Some(hwnd) => {
                     use_dark_title_bar(hwnd, slot.dark());
+                    use_big_icon(hwnd);
                     true
                 }
                 None => false,
@@ -1213,6 +1232,32 @@ fn use_dark_title_bar(hwnd: windows_sys::Win32::Foundation::HWND, dark: bool) {
             size_of::<i32>() as u32,
         )
     };
+}
+
+/// The large icon (Alt+Tab, the taskbar at high DPI) from the exe's own app icon: Slint's
+/// `Window.icon` (the PNG, in theme.slint) sets only the small one.
+fn use_big_icon(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON, SM_CYICON,
+        SendMessageW, WM_SETICON,
+    };
+    /// IDI_NOOKERY in nookery-ui.rc.
+    const APP_ICON: usize = 1;
+    // SAFETY: this exe's module; a resource id as MAKEINTRESOURCE; a shared icon, never freed.
+    unsafe {
+        let icon = LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            APP_ICON as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_SHARED,
+        );
+        if !icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+        }
+    }
 }
 
 /// Restores a minimised window and asks for the foreground (which the main process allowed

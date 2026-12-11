@@ -238,6 +238,14 @@ fn main() {
             exe_alone_starts_nookery_and_exits,
         ),
         (
+            "settings_third_party_licences_list_every_package_and_open_to_their_text",
+            settings_third_party_licences_list_every_package_and_open_to_their_text,
+        ),
+        (
+            "exe_windows_have_the_app_icon",
+            exe_windows_have_the_app_icon,
+        ),
+        (
             "exe_says_it_is_nookery_and_its_version",
             exe_says_it_is_nookery_and_its_version,
         ),
@@ -735,6 +743,62 @@ fn version_info(exe: &Path, names: &[&str]) -> ([u16; 4], Vec<String>) {
     (numbers, strings)
 }
 
+/// The UI's windows carry the app icon (Slint's `Window.icon`), for the title bar and the
+/// taskbar, not Windows' default.
+fn exe_windows_have_the_app_icon() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, SendMessageW, WM_GETICON,
+    };
+    let mut child = start(&["--window", "welcome", "--parent", "1", "--sandbox"]);
+    let _out = read_hello(&mut child);
+    let mut input = child.stdin.take().unwrap();
+    write_frame(&mut input, &hello()).unwrap();
+    struct Search {
+        pid: u32,
+        icons: Vec<(isize, isize)>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: `data` is the `&mut Search` below, alive for the enumeration.
+        let search = unsafe { &mut *(data as *mut Search) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == search.pid {
+            let big = unsafe { SendMessageW(hwnd, WM_GETICON, ICON_BIG as usize, 0) };
+            let small = unsafe { SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) };
+            search.icons.push((big, small));
+        }
+        1
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut search = Search {
+        pid: child.id(),
+        icons: Vec::new(),
+    };
+    while Instant::now() < until {
+        search.icons.clear();
+        unsafe { EnumWindows(Some(each), &mut search as *mut Search as LPARAM) };
+        if search
+            .icons
+            .iter()
+            .any(|&(big, small)| big != 0 && small != 0)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    write_frame(&mut input, &ToUi::Close).unwrap();
+    assert_eq!(wait_exit(&mut child, Duration::from_secs(5)), exit::OK);
+    assert!(
+        search
+            .icons
+            .iter()
+            .any(|&(big, small)| big != 0 && small != 0),
+        "a window with its icons: {:?}",
+        search.icons
+    );
+}
+
 fn exe_says_it_is_nookery_and_its_version() {
     let (numbers, strings) = version_info(
         ui_exe(),
@@ -901,6 +965,50 @@ fn press(w: &SettingsWindow, key: Key) {
     w.window()
         .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
     w.window().dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+/// About's "Third-party licences": a row for every package in THIRD-PARTY-NOTICES.txt, in
+/// name order; one opens to its licence's text, and closes again.
+fn settings_third_party_licences_list_every_package_and_open_to_their_text() {
+    let (windows, w, _) = settings_with(two_nooks());
+    let model = w.global::<SettingsModel>();
+    click(&w, "About");
+    click(&w, "Third-party licences");
+    assert_eq!(model.get_page(), "licences");
+    // Every package the file names, counted from its "Packages:" lines.
+    let named: usize = present::NOTICES
+        .lines()
+        .filter_map(|l| l.trim_end().strip_prefix("Packages: "))
+        .map(|l| l.split(", ").count())
+        .sum();
+    let rows = model.get_licences();
+    assert!(named > 100, "{named}");
+    assert_eq!(rows.row_count(), named);
+    let first = rows.row_data(0).unwrap();
+    let label = format!("{} {}, {}", first.name, first.version, first.licence);
+    assert!(rows.iter().all(|r| r.name.as_str() >= first.name.as_str()));
+    // Closed: no text. Opened: its section's text shows under it.
+    let text = model.invoke_licence_text(first.section);
+    assert!(text.len() > 100, "{text}");
+    assert!(!exists(&w, &text));
+    let row = find(&w, &label);
+    assert_eq!(row.accessible_expanded(), Some(false));
+    click(&w, &label);
+    assert_eq!(model.get_licence_open(), 0);
+    assert!(exists(&w, &text));
+    assert_eq!(find(&w, &label).accessible_expanded(), Some(true));
+    click(&w, &label);
+    assert_eq!(model.get_licence_open(), -1);
+    assert!(!exists(&w, &text));
+    // Slint's own licence is among them, and About keeps "Made with Slint".
+    assert!(
+        rows.iter()
+            .any(|r| r.name == "slint" && r.licence == "LicenseRef-Slint-Royalty-free-2.0")
+    );
+    click(&w, "Back to About");
+    assert_eq!(model.get_page(), "about");
+    assert!(exists(&w, "Made with Slint"));
+    windows.close_all();
 }
 
 fn settings_delete_asks_then_sends_delete_nook_now() {

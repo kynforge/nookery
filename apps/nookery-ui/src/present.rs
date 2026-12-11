@@ -494,7 +494,7 @@ pub fn sync_rows(model: &VecModel<ui::NookRow>, rows: &[Row]) {
 
 /// Whether `page` (a page name or a nook's id) still exists among `rows`.
 pub fn page_exists(page: &str, rows: &[Row]) -> bool {
-    page == GENERAL || page == ABOUT || rows.iter().any(|r| r.id == page)
+    page == GENERAL || page == ABOUT || page == LICENCES || rows.iter().any(|r| r.id == page)
 }
 
 /// The pages that aren't a nook's.
@@ -700,4 +700,92 @@ pub fn tidy_row((title, count, tint): &(String, usize, Argb)) -> ui::TidyRow {
         count: i32::try_from(*count).unwrap_or(i32::MAX),
         swatch: color(*tint),
     }
+}
+
+// ---- third-party licences ----------------------------------------------------------------------
+
+/// `THIRD-PARTY-NOTICES.txt` (written by `tools/notices`), built in.
+pub const NOTICES: &str = include_str!("../../../THIRD-PARTY-NOTICES.txt");
+
+/// Settings' third-party licences page (About's "Third-party licences").
+pub const LICENCES: &str = "licences";
+
+/// One package in the notices: its name, version and licence, and the section with its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub name: String,
+    pub version: String,
+    pub licence: String,
+    pub section: usize,
+}
+
+/// The notices file read back: every package, in name order, and each section's text. Each
+/// section starts with a line of `=`, then `Licence: …`, `Packages: name version, …`, a line
+/// of `-`, and the text.
+pub fn notices(file: &str) -> (Vec<Notice>, Vec<String>) {
+    let file = file.replace("\r\n", "\n");
+    let is_rule = |line: &str, c: char| line.len() >= 70 && line.chars().all(|x| x == c);
+    let mut packages = Vec::new();
+    let mut texts = Vec::new();
+    let mut lines = file.lines().peekable();
+    while let Some(line) = lines.next() {
+        if !is_rule(line, '=') {
+            continue;
+        }
+        let licence = lines.next().and_then(|l| l.strip_prefix("Licence: "));
+        let names = lines.next().and_then(|l| l.strip_prefix("Packages: "));
+        let (Some(licence), Some(names)) = (licence, names) else {
+            continue;
+        };
+        if !lines.next().is_some_and(|l| is_rule(l, '-')) {
+            continue;
+        }
+        let mut text = Vec::new();
+        while let Some(next) = lines.peek() {
+            if is_rule(next, '=') {
+                break;
+            }
+            text.push(lines.next().unwrap_or_default());
+        }
+        let section = texts.len();
+        texts.push(text.join("\n").trim_matches('\n').to_owned());
+        for package in names.split(", ") {
+            let (name, version) = package.rsplit_once(' ').unwrap_or((package, ""));
+            packages.push(Notice {
+                name: name.to_owned(),
+                version: version.to_owned(),
+                licence: licence.to_owned(),
+                section,
+            });
+        }
+    }
+    packages.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+    (packages, texts)
+}
+
+/// A package's row, for the `.slint` model.
+pub fn licence_row(n: &Notice) -> ui::LicenceRow {
+    ui::LicenceRow {
+        name: n.name.as_str().into(),
+        version: n.version.as_str().into(),
+        licence: n.licence.as_str().into(),
+        section: i32::try_from(n.section).unwrap_or(i32::MAX),
+    }
+}
+
+/// Setup's "Licence and notices" view: Nookery's own licence, then each package and its
+/// licence by name. The texts themselves are in `THIRD-PARTY-NOTICES.txt` in the install
+/// folder (one long text is slow in the software renderer).
+pub fn setup_licence_text() -> String {
+    let (packages, _) = notices(NOTICES);
+    let mut out = String::from(
+        "Nookery is free software under the MIT licence.\n\n\
+         It is built from these open-source packages, each under its own licence. Their full \
+         licence texts are in THIRD-PARTY-NOTICES.txt in Nookery's folder, and in Settings › \
+         About.\n\n",
+    );
+    for p in &packages {
+        out += &format!("{} {} ({})\n", p.name, p.version, p.licence);
+    }
+    out
 }

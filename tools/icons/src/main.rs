@@ -2,6 +2,7 @@
 //!
 //! - `nookery-<d>.ico` for the candidate that ships, [`SHIPPED`], at [`APP_SIZES`]. Sizes up
 //!   to [`SMALL_UP_TO`] come from `nookery-<d>-small.svg` when there is one.
+//!   Also `nookery-<d>.png`, its 256 px image, for the UI's windows.
 //! - `tray-<d>-dark.ico` (white, for a dark taskbar) and `tray-<d>-light.ico` (`#1C1C1C`, for a
 //!   light one) at [`TRAY_SIZES`]: 16 px from the pixel-fitted `tray-<d>-px16.svg`, the rest
 //!   from `tray-<d>.svg`.
@@ -148,7 +149,11 @@ pub fn write_icons(dir: &Path) -> Result<(), String> {
     let write = |name: String, bytes: Vec<u8>| {
         std::fs::write(dir.join(&name), bytes).map_err(|e| format!("{name}: {e}"))
     };
-    write(format!("nookery-{d}.ico"), as_ico(&app_icon(dir, d)?))?;
+    let app = app_icon(dir, d)?;
+    write(format!("nookery-{d}.ico"), as_ico(&app))?;
+    // The UI's windows' icon (Slint's `Window.icon`): the 256 px image.
+    let largest = &app.last().expect("the sizes").1;
+    write(format!("nookery-{d}.png"), png(largest))?;
     write(
         format!("tray-{d}-dark.ico"),
         as_ico(&tray_icon(dir, d, false)?),

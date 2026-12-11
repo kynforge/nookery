@@ -2768,6 +2768,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nookery-notices"
+version = "1.0.0-rc.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "nookery-ui"
 version = "1.0.0-rc.1"
 dependencies = [
