@@ -27,6 +27,11 @@ pub fn is_sandbox() -> bool {
     sandbox().is_some()
 }
 
+/// The sandbox folder, as text, in a sandbox run.
+pub fn sandbox_root() -> Option<String> {
+    sandbox().and_then(|p| p.into_os_string().into_string().ok())
+}
+
 /// Not `%LOCALAPPDATA%\Nookery`: Velopack installs the app there, and uninstalling deletes
 /// that folder, which would take the record of what's still hidden with it.
 const DATA_FOLDER: &str = "Nookery Data";

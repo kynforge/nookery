@@ -493,9 +493,9 @@ pub(super) mod test {
         let sandbox = std::env::var("NOOKERY_SANDBOX")
             .ok()
             .filter(|s| !s.is_empty())
-            .and_then(|s| final_path(&s));
+            .and_then(|s| crate::path::final_path(&s));
         let fine = sandbox.is_some_and(|sandbox| {
-            let resolved = |p: &str| final_path(p);
+            let resolved = crate::path::final_path;
             items.iter().all(|p| {
                 resolved(p).is_some_and(|p| {
                     is_same_or_inside(&p, &sandbox) && !is_same_or_inside(&sandbox, &p)
@@ -510,51 +510,6 @@ pub(super) mod test {
             menu::test::log("refused outside the sandbox");
             Err(ERROR_ACCESS_DENIED)
         }
-    }
-
-    /// `path` as the file system finally resolves it, through every junction and link, in
-    /// its plain `C:\...` or `\\server\share\...` form.
-    fn final_path(path: &str) -> Option<String> {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
-        };
-        if path.contains('\0') {
-            return None;
-        }
-        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: `wide` lives for the call; no access asked, only the handle; closed below.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut buffer = vec![0u16; 32_768];
-        // SAFETY: the handle is open; the buffer is as long as said. 0: normalized, DOS name.
-        let len = unsafe {
-            let len =
-                GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0);
-            CloseHandle(handle);
-            len as usize
-        };
-        if len == 0 || len >= buffer.len() {
-            return None;
-        }
-        let full = String::from_utf16(&buffer[..len]).ok()?;
-        Some(match full.strip_prefix(r"\\?\UNC\") {
-            Some(share) => format!(r"\\{share}"),
-            None => full.strip_prefix(r"\\?\").unwrap_or(&full).to_owned(),
-        })
     }
 
     pub fn picked() -> Option<String> {

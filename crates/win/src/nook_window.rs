@@ -38,6 +38,16 @@
 //! cancels; moving, rolling, hiding, scrolling, a DPI change, a notice or another editor
 //! closes it and saves. A save reaches the host as [`NookHost::rename_item`] or
 //! [`NookHost::rename_nook`], with the window free.
+//!
+//! Drag and drop (0.1.4's `OnListMouseMove`, `OnDragEnter/Over/Leave`, `OnDrop`): each window
+//! is an OLE drop target ([`dragdrop::register`]), revoked when it goes. A drag over it asks
+//! [`NookHost::drop_effect`]; a rolled-up nook opens while something is dragged over it. A
+//! drop answers `DROPEFFECT_NONE` and reaches [`NookHost::dropped`] from a posted message,
+//! after OLE's `Drop` has returned. While a notice shows, every drop is refused. Pressing an
+//! item and moving past the system's drag distance drags the selection (or just that item)
+//! out with [`dragdrop::drag_out`], which runs with neither the window nor the host borrowed,
+//! between [`NookHost::prepare_drag_out`] and [`NookHost::finish_drag_out`]; it closes the
+//! rename editor first.
 
 mod editor;
 mod frames;
@@ -49,7 +59,9 @@ pub use frames::{FrameClock, frame_clock, run_message_loop, wait_for_frame};
 
 use crate::desktop_layer::{self, GLASS_TINT};
 use crate::displays::{from_px, monitor_dpi, system_scale, to_px};
+use crate::dragdrop::{self, DropData, DropHandler, Registration};
 use crate::render::{IconPixels, Icons, Renderer, Surface};
+use nookery_core::drops::DropEffect;
 use nookery_core::model::{Nook, Rect};
 use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
 use nookery_core::snapping::{self, Edges};
@@ -77,25 +89,27 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GetAncestor, GetCursorPos,
-    GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTNOWHERE,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassExW, SPI_GETWHEELSCROLLLINES, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WINDOWPOS,
-    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZING,
-    WM_SYSKEYDOWN, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WMSZ_BOTTOM,
-    WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    GetSystemMetrics, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTNOWHERE, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG,
+    SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA,
+    UpdateLayeredWindow, WINDOWPOS, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP,
+    WM_RBUTTONUP, WM_SETFOCUS, WM_SIZING, WM_SYSKEYDOWN, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
+    WindowFromPoint,
 };
 use windows_sys::core::w;
 
 /// The app's side of a nook window. Called on the UI thread. `commit`, `toggle_rolled_up`,
 /// `open`, `hide_shared_now`, `nook_menu`, `item_menu`, `hover_item`, `notice_answered`,
-/// `recycle`, `rename_item` and `rename_nook` run with the window free, so they may call back into it; `others`, `work_area` and `icon` run while it is busy
-/// and must not.
+/// `recycle`, `rename_item`, `rename_nook`, `dropped`, `prepare_drag_out` and
+/// `finish_drag_out` run with the window free, so they may call back into it; `others`,
+/// `work_area`, `icon`, `drop_effect` and `sandboxed` run while it is busy and must not.
 pub trait NookHost {
     /// The other visible nooks, in layout units.
     fn others(&self, id: &str) -> Vec<Rect>;
@@ -132,6 +146,25 @@ pub trait NookHost {
     fn icon(&self, path: &str, px: u32) -> Option<Arc<IconPixels>>;
     /// Something went wrong that the window got over (a failed draw, say), for the log.
     fn report(&self, _message: &str) {}
+    /// What dropping `data` on the nook would do (0.1.4's `NookManager.DropEffect`); `ctrl`
+    /// asks for a copy. None by default.
+    fn drop_effect(&self, _id: &str, _data: &DropData, _ctrl: bool) -> DropEffect {
+        DropEffect::None
+    }
+    /// `data` was dropped on the nook, at `index` in its items (where the pointer was, for a
+    /// nook in the user's own order). Runs after OLE's `Drop` has returned.
+    fn dropped(&mut self, _id: &str, _data: DropData, _index: Option<usize>, _ctrl: bool) {}
+    /// A drag of `paths` out of the nook is about to start (0.1.4's `PrepareDragOut`): true
+    /// when it may carry real files (`CF_HDROP`) to other apps.
+    fn prepare_drag_out(&mut self, _paths: &[String]) -> bool {
+        false
+    }
+    /// The drag out of the nook is over (`FinishDragOut`).
+    fn finish_drag_out(&mut self, _paths: &[String]) {}
+    /// A sandbox run: a drag out that is released over the real desktop cancels itself.
+    fn sandboxed(&self) -> bool {
+        false
+    }
 }
 
 /// The peek timer's id, for `WM_TIMER`.
@@ -153,9 +186,15 @@ const WM_NOOK_FLUSH: u32 = WM_USER + 1;
 const WM_NOOK_REDRAW: u32 = WM_USER + 2;
 /// Applies a `WM_DPICHANGED` that arrived while the window was busy.
 const WM_NOOK_DPI: u32 = WM_USER + 3;
+/// A drop waits in the state for this, so the app hears of it after OLE's `Drop` returned.
+/// (`WM_USER + 4` is the editor's.)
+const WM_NOOK_DROP: u32 = WM_USER + 5;
 
 /// A mouse message's wParam flag: Shift was down.
 const MK_SHIFT: WPARAM = 0x0004;
+const MK_LBUTTON_DOWN: WPARAM = 0x0001;
+/// `MK_CONTROL` in OLE's key state.
+const MK_CONTROL_KEY: u32 = 0x0008;
 
 const CLASS: windows_sys::core::PCWSTR = w!("Nookery.Nook");
 /// WPF's `ScrollViewer` scrolls a line of 16 DIPs, `WheelScrollLines` lines a notch.
@@ -279,6 +318,8 @@ pub struct Probe {
     pub notice: bool,
     /// The rename editor, if one is open.
     pub editor: Option<EditorProbe>,
+    /// Something is being dragged over the nook.
+    pub drag_over: bool,
 }
 
 /// The rename editor, for tests (development builds only).
@@ -302,6 +343,8 @@ pub struct EditorProbe {
 pub struct NookWindow {
     state: Rc<RefCell<State>>,
     hwnd: HWND,
+    /// The window as a drop target; `None` if OLE wasn't initialised on this thread.
+    drops: Option<Registration>,
 }
 
 impl NookWindow {
@@ -444,6 +487,9 @@ impl NookWindow {
             drag_from: open,
             pointer_from: (0.0, 0.0),
             pressed: None,
+            press_at: None,
+            drag: None,
+            drops: VecDeque::new(),
             focused: false,
             keyboard: false,
             peek_timer: false,
@@ -470,7 +516,21 @@ impl NookWindow {
         state.borrow_mut().me = Rc::downgrade(&state);
         WINDOWS.with(|w| w.borrow_mut().insert(hwnd as isize, Rc::downgrade(&state)));
         state.borrow_mut().paint();
-        Ok(NookWindow { state, hwnd })
+        let drops = match dragdrop::register(
+            hwnd,
+            Rc::new(Drops {
+                state: Rc::downgrade(&state),
+            }),
+        ) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                state
+                    .borrow()
+                    .report(&format!("a nook couldn't take drops: {e}"));
+                None
+            }
+        };
+        Ok(NookWindow { state, hwnd, drops })
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -614,7 +674,16 @@ impl NookWindow {
                 title: e.target == Target::Title,
                 visible: unsafe { IsWindowVisible(e.popup) } != 0,
             }),
+            drag_over: s.drag.is_some(),
         }
+    }
+
+    /// The window's drop target, so tests can drive its `IDropTarget` methods directly with a
+    /// data object of their own (development builds only).
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn drop_target_for_tests(&self) -> Option<windows::Win32::System::Ole::IDropTarget> {
+        self.drops.as_ref().map(Registration::target)
     }
 
     /// Opens the rename editor over item `path`'s label, scrolled into view and holding the
@@ -718,6 +787,8 @@ impl NookWindow {
 
 impl Drop for NookWindow {
     fn drop(&mut self) {
+        // Revoked while the window is still there.
+        self.drops = None;
         // A window destroyed elsewhere is gone already, and its handle may be reused.
         let alive = alive(self.hwnd);
         forget(self.hwnd);
@@ -779,6 +850,17 @@ enum Effect {
         label: String,
     },
     RenameNook(String),
+    Dropped {
+        data: DropData,
+        index: Option<usize>,
+        ctrl: bool,
+    },
+    DragOut {
+        paths: Vec<String>,
+        image: Option<Arc<IconPixels>>,
+    },
+    /// A drag out ended while the host was busy: tell it once it's free.
+    FinishDragOut(Vec<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -852,6 +934,12 @@ struct State {
     pointer_from: (f64, f64),
     /// What the left button went down on.
     pressed: Option<Hit>,
+    /// Where (client pixels) it went down on an item, to tell a drag from a click.
+    press_at: Option<(i32, i32)>,
+    /// What is being dragged over the nook, from `DragEnter` until it leaves or drops.
+    drag: Option<DropData>,
+    /// Drops waiting for `WM_NOOK_DROP`: (data, index, ctrl).
+    drops: VecDeque<(DropData, Option<usize>, bool)>,
     focused: bool,
     /// The keyboard was used since the last click: show the focus ring.
     keyboard: bool,
@@ -1534,6 +1622,99 @@ impl State {
         }
     }
 
+    // ---- drag and drop ---------------------------------------------------------------------------
+
+    /// `DragEnter`: a rolled-up nook opens (0.1.4), and the effect is the host's.
+    fn drag_entered(&mut self, data: &DropData, keys: u32) -> u32 {
+        self.drag = Some(data.clone());
+        self.set_tip_target(None);
+        self.set_hover_target(None);
+        if self.peek.drag_enter(Instant::now()) {
+            let to = self.open_height_dips();
+            self.animate_to(to);
+        }
+        self.arm_peek();
+        self.drag_effect(keys)
+    }
+
+    /// The effect of dropping what's dragged over the nook now: none while a notice shows or
+    /// the host is busy.
+    fn drag_effect(&self, keys: u32) -> u32 {
+        if self.view.notice().is_some() {
+            return 0;
+        }
+        let (Some(data), Some(host)) = (&self.drag, self.host.upgrade()) else {
+            return 0;
+        };
+        let Ok(h) = host.try_borrow() else {
+            return 0;
+        };
+        match h.drop_effect(&self.id, data, keys & MK_CONTROL_KEY != 0) {
+            DropEffect::None => 0,
+            DropEffect::Copy => 1,
+            DropEffect::Move => 2,
+        }
+    }
+
+    /// `DragLeave`: a peek closes after the usual delay.
+    fn drag_left(&mut self) {
+        self.drag = None;
+        self.peek.drag_leave(Instant::now());
+        self.arm_peek();
+    }
+
+    /// `Drop`: noted with the drop index, for the host once `Drop` has returned. Refused while
+    /// a notice shows.
+    fn drag_dropped(&mut self, data: DropData, pt: POINT, keys: u32) {
+        self.drag_left();
+        if self.view.notice().is_some() || data.paths.is_empty() {
+            return;
+        }
+        let (x, y) = self.screen_to_dips(pt.x, pt.y);
+        let index = self.view.drop_index(x, y);
+        self.drops
+            .push_back((data, index, keys & MK_CONTROL_KEY != 0));
+        unsafe { PostMessageW(self.hwnd, WM_NOOK_DROP, 0, 0) };
+    }
+
+    /// The pointer moved with the left button down: past the system's drag distance from a
+    /// press on an item, the drag out starts (0.1.4's `OnListMouseMove`). It takes the
+    /// selection if the pressed item is in it, else just that item.
+    fn maybe_drag_out(&mut self, x: i32, y: i32) -> Option<Effect> {
+        let (Some(Hit::Item(i)), Some((from_x, from_y))) = (self.pressed, self.press_at) else {
+            return None;
+        };
+        let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+        if (x - from_x).abs() < cx && (y - from_y).abs() < cy {
+            return None;
+        }
+        if self.view.notice().is_some() {
+            return None;
+        }
+        let pressed = self.view.items().get(i)?.info.path.clone();
+        let paths = if self.view.is_selected(i) {
+            self.view.selected_paths()
+        } else {
+            vec![pressed.clone()]
+        };
+        self.pressed = None;
+        self.press_at = None;
+        self.view.drag_started();
+        self.finish_editor(true);
+        self.set_tip_target(None);
+        self.set_hover_target(None);
+        // OLE's drag loop takes the mouse from here.
+        unsafe { ReleaseCapture() };
+        let image = self
+            .pixels
+            .iter()
+            .filter(|((p, _), _)| *p == pressed)
+            .max_by_key(|((_, px), _)| *px)
+            .map(|(_, icon)| icon.clone());
+        self.paint();
+        Some(Effect::DragOut { paths, image })
+    }
+
     // ---- the pointer ---------------------------------------------------------------------------
 
     fn track(&mut self, nonclient: bool) {
@@ -1638,6 +1819,11 @@ impl State {
                 None
             }
             WM_MOUSEMOVE => {
+                if wparam & MK_LBUTTON_DOWN != 0
+                    && let Some(drag) = self.maybe_drag_out(x_of(lparam), y_of(lparam))
+                {
+                    return Handled::effect(0, drag);
+                }
                 let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
                 self.track(false);
                 self.pointer_moved(x, y);
@@ -1659,6 +1845,7 @@ impl State {
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
+                self.press_at = None;
                 let pressed = self.pressed.take();
                 unsafe { ReleaseCapture() };
                 self.view.release();
@@ -1675,6 +1862,7 @@ impl State {
             }
             WM_CAPTURECHANGED => {
                 // The press is over without a release here (another window took the mouse).
+                self.press_at = None;
                 if self.pressed.take().is_some() {
                     self.view.drag_started();
                 }
@@ -1858,6 +2046,14 @@ impl State {
             // The waiting effects run in `catch_up` once the host is free; while it stays
             // busy no further flush is posted.
             WM_NOOK_FLUSH => Handled::with(0),
+            WM_NOOK_DROP => Some(Handled {
+                result: Some(0),
+                effects: self
+                    .drops
+                    .drain(..)
+                    .map(|(data, index, ctrl)| Effect::Dropped { data, index, ctrl })
+                    .collect(),
+            }),
             WM_NOOK_EDIT => {
                 if self
                     .editor
@@ -1886,6 +2082,10 @@ impl State {
         self.keyboard = false;
         let hit = self.view.hit(x, y);
         self.pressed = Some(hit);
+        self.press_at = matches!(hit, Hit::Item(_)).then(|| {
+            let s = self.s();
+            ((x * s).round() as i32, (y * s).round() as i32)
+        });
         // The button-up comes here even if the pointer leaves the nook first.
         unsafe { SetCapture(self.hwnd) };
         let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
@@ -1987,6 +2187,44 @@ impl State {
     }
 }
 
+// ---- drops -------------------------------------------------------------------------------------
+
+/// The window's side of OLE's calls (see `dragdrop`). Each borrows the window's state only
+/// for the call; a window busy at that moment (inside one of its own handlers) refuses.
+struct Drops {
+    state: Weak<RefCell<State>>,
+}
+
+impl Drops {
+    fn with<R>(&self, otherwise: R, f: impl FnOnce(&mut State) -> R) -> R {
+        let Some(state) = self.state.upgrade() else {
+            return otherwise;
+        };
+        let Ok(mut s) = state.try_borrow_mut() else {
+            return otherwise;
+        };
+        per_monitor_v2(|| f(&mut s))
+    }
+}
+
+impl DropHandler for Drops {
+    fn enter(&self, data: &DropData, _pt: POINT, keys: u32) -> u32 {
+        self.with(0, |s| s.drag_entered(data, keys))
+    }
+
+    fn over(&self, _pt: POINT, keys: u32) -> u32 {
+        self.with(0, |s| s.drag_effect(keys))
+    }
+
+    fn leave(&self) {
+        self.with((), State::drag_left)
+    }
+
+    fn drop(&self, data: DropData, pt: POINT, keys: u32) {
+        self.with((), |s| s.drag_dropped(data, pt, keys))
+    }
+}
+
 // ---- the window procedure ------------------------------------------------------------------------
 
 fn lookup(hwnd: HWND) -> Option<Rc<RefCell<State>>> {
@@ -2001,6 +2239,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     if msg == WM_WINDOWPOSCHANGING && !floating() {
         // SAFETY: WM_WINDOWPOSCHANGING's lParam is a WINDOWPOS.
         desktop_layer::keep_at_bottom(unsafe { &mut *(lparam as *mut WINDOWPOS) });
+    }
+    if msg == WM_DESTROY {
+        // Revoked here too for a window destroyed by something other than its owner (the
+        // registration's own revoke then fails harmlessly).
+        let _ = unsafe {
+            windows::Win32::System::Ole::RevokeDragDrop(windows::Win32::Foundation::HWND(hwnd))
+        };
     }
     if msg == WM_NCDESTROY {
         // Destroyed, by `Drop` or by anything else: the window is gone.
@@ -2179,6 +2424,30 @@ fn run_effects(state: &Rc<RefCell<State>>, effects: Vec<Effect>) {
             Effect::Recycle(paths) => h.recycle(&id, &paths),
             Effect::RenameItem { path, label } => h.rename_item(&id, &path, &label),
             Effect::RenameNook(title) => h.rename_nook(&id, &title),
+            Effect::Dropped { data, index, ctrl } => h.dropped(&id, data, index, ctrl),
+            Effect::FinishDragOut(paths) => h.finish_drag_out(&paths),
+            Effect::DragOut { paths, image } => {
+                let with_files = h.prepare_drag_out(&paths);
+                let sandboxed = h.sandboxed();
+                drop(h);
+                // Neither the window nor the host is borrowed: DoDragDrop pumps messages.
+                dragdrop::drag_out(
+                    &paths,
+                    with_files,
+                    image.as_deref(),
+                    Box::new(move |p| {
+                        dragdrop::release_cancelled(sandboxed, unsafe { WindowFromPoint(p) })
+                    }),
+                );
+                match host.try_borrow_mut() {
+                    Ok(mut h) => h.finish_drag_out(&paths),
+                    Err(_) => queue.push_front(Effect::FinishDragOut(paths)),
+                }
+                // The drag's loop took the pointer's messages.
+                if let Ok(mut s) = state.try_borrow_mut() {
+                    per_monitor_v2(|| s.maybe_left());
+                }
+            }
             Effect::Menu(at) => {
                 h.nook_menu(&id, at);
                 drop(h);

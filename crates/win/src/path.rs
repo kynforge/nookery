@@ -36,6 +36,63 @@ pub fn rename(from: &str, to: &str) -> std::io::Result<()> {
     }
 }
 
+/// `path` as the file system finally resolves it, through every junction and link, in its
+/// plain `C:\...` or `\\server\share\...` form. `None` for a path that can't be opened.
+pub fn final_path(path: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
+    };
+    let wide = checked(path).ok()?;
+    // SAFETY: `wide` lives for the call; no access asked, only the handle; closed below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: the handle is open; the buffer is as long as said. 0: normalized, DOS name.
+    let len = unsafe {
+        let len = GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0);
+        CloseHandle(handle);
+        len as usize
+    };
+    if len == 0 || len >= buffer.len() {
+        return None;
+    }
+    let full = String::from_utf16(&buffer[..len]).ok()?;
+    Some(match full.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => full.strip_prefix(r"\\?\").unwrap_or(&full).to_owned(),
+    })
+}
+
+/// True when every one of `items` is strictly inside `root` and every one of `folders` is
+/// `root` or inside it, once each (and `root`) is resolved through junctions and links with
+/// [`final_path`]. Anything that can't be resolved counts as outside. A sandbox's last check
+/// before a drop moves anything.
+pub fn all_inside(items: &[String], folders: &[&str], root: &str) -> bool {
+    use nookery_core::drops::is_same_or_inside;
+    let Some(root) = final_path(root) else {
+        return false;
+    };
+    items.iter().all(|p| {
+        final_path(p).is_some_and(|p| is_same_or_inside(&p, &root) && !is_same_or_inside(&root, &p))
+    }) && folders
+        .iter()
+        .all(|f| final_path(f).is_some_and(|f| is_same_or_inside(&f, &root)))
+}
+
 /// `wide(path)`, or `ERROR_INVALID_NAME` for a path holding a NUL, which Windows would read
 /// as a shorter path: a different item.
 pub(crate) fn checked(path: &str) -> Result<Vec<u16>, u32> {

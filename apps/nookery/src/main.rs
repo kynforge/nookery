@@ -110,7 +110,17 @@ fn normal_start() -> i32 {
             return 1;
         }
     };
-    app::run(instance, signals)
+    // OLE on the UI thread, for the nooks' drag and drop. Without it they just take no drops.
+    let ole = nookery_win::dragdrop::ole();
+    if let Err(e) = &ole {
+        log::report(
+            "Couldn't start OLE: the nooks won't take drops.",
+            e.raw_os_error().map(|c| c as u32),
+        );
+    }
+    let code = app::run(instance, signals);
+    drop(ole);
+    code
 }
 
 /// Says why Nookery won't start. Release builds only: a development build is run by tests.

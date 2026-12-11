@@ -31,6 +31,7 @@
 use crate::menus::{self, ItemCommand, NookCommand, TrayCommand};
 use crate::tray::{self, Tray};
 use crate::{log, places};
+use nookery_core::drops::{self, DropContext, DropEffect, DropPlan};
 use nookery_core::items::{self, ItemInfo, ItemMetrics};
 use nookery_core::journal::HiddenJournal;
 use nookery_core::json_file;
@@ -41,6 +42,7 @@ use nookery_core::view::{Notice, ViewItem};
 use nookery_win::collate::natural_names;
 use nookery_win::desktop_layer;
 use nookery_win::displays;
+use nookery_win::dragdrop::DropData;
 use nookery_win::elevated::{self, Outcome};
 use nookery_win::engine::{DesktopEngine, EngineDeps, EngineEvent};
 use nookery_win::hider;
@@ -173,7 +175,12 @@ mod test_messages {
     /// Development builds: renames the first nook to `TEST_LABELS[wParam]`, as its title
     /// editor's Enter does.
     pub const RENAME_NOOK: u32 = WM_APP + 39;
-    pub const LAST: u32 = RENAME_NOOK;
+    /// Development builds: drops the paths listed in the sandbox's `data\test-drop.txt` (one
+    /// a line) on a nook, as a drop target's `Drop` would. `wParam`: the nook's place in the
+    /// layout (bits 0-7), Ctrl (bit 8), Nookery's own format (bit 9), and the drop index
+    /// plus one (bits 16 and up; 0 for none).
+    pub const DROP: u32 = WM_APP + 40;
+    pub const LAST: u32 = DROP;
 
     /// The labels `RENAME_ITEM` and `RENAME_NOOK` give: a good one, a bad one, one a test
     /// makes sure is taken, and a title with spaces around it.
@@ -449,6 +456,18 @@ enum Waiting {
     Recycle {
         id: String,
         paths: Vec<String>,
+    },
+    /// A drop on the group nook `id` that brings items from elsewhere onto the user Desktop
+    /// first: once they arrive, they and `claim` (items already on the desktop) join the nook
+    /// at `index`.
+    DropOnGroup {
+        id: String,
+        claim: Vec<String>,
+        index: Option<usize>,
+    },
+    /// A drop on a folder view: `sources` were shown first and stay shown until the answer.
+    DropOnFolder {
+        sources: Vec<String>,
     },
 }
 
@@ -1095,6 +1114,14 @@ impl App {
                 // A reply of another kind for a recycle (it can't happen): the items mustn't
                 // stay shown for good.
                 (Waiting::Recycle { id, paths }, _) => self.recycled(&id, &paths, Ok(false)),
+                (Waiting::DropOnGroup { id, claim, index }, reply) => {
+                    let arrived = self.transferred(reply);
+                    self.claim_dropped(&id, claim, arrived, index);
+                }
+                (Waiting::DropOnFolder { sources }, reply) => {
+                    self.transferred(reply);
+                    self.dropped_in_folder(&sources);
+                }
                 _ => {}
             }
         }
@@ -1453,6 +1480,148 @@ impl App {
         }
     }
 
+    // ---- drag and drop ----------------------------------------------------------------------
+
+    /// The rules a drop follows here: the desktop folders and, in a sandbox, its root. `None`
+    /// in a sandbox whose root can't be read, so nothing is dropped at all.
+    fn with_drop_context<R>(&self, f: impl FnOnce(&DropContext) -> R) -> Option<R> {
+        let root = if self.sandbox {
+            Some(places::sandbox_root()?)
+        } else {
+            None
+        };
+        let folders = self.engine.folders();
+        let on_desktop = |p: &str| folders.is_on_desktop(p);
+        let shared = |p: &str| folders.is_shared(p);
+        Some(f(&DropContext {
+            user_desktop: &folders.user,
+            on_desktop: &on_desktop,
+            shared: &shared,
+            sandbox_root: root.as_deref(),
+        }))
+    }
+
+    /// `DropEffect`: what a drag over nook `id` would do. None while the nook asks something.
+    fn drop_effect_on(&self, id: &str, data: &DropData, ctrl: bool) -> DropEffect {
+        if self.closed || self.asking.contains_key(id) {
+            return DropEffect::None;
+        }
+        let Some(nook) = self.engine.layout().find(id) else {
+            return DropEffect::None;
+        };
+        self.with_drop_context(|cx| drops::drop_effect(nook, &data.paths, data.internal, ctrl, cx))
+            .unwrap_or(DropEffect::None)
+    }
+
+    /// `Drop`, run after OLE's `Drop` returned. A group nook claims what's on the desktop and
+    /// has the shell helper bring anything else onto the user Desktop first (claimed when it
+    /// arrives); a folder view shows Nookery's own items first, then has them moved or copied
+    /// into its folder. In a sandbox, every path and the target are resolved through
+    /// junctions and links before anything moves, and refused if they lead out of it.
+    fn drop_items(&mut self, id: &str, data: &DropData, index: Option<usize>, ctrl: bool) {
+        if self.closed || self.asking.contains_key(id) {
+            return;
+        }
+        let Some(nook) = self.engine.layout().find(id).cloned() else {
+            return;
+        };
+        let plan = self
+            .with_drop_context(|cx| drops::plan_drop(&nook, &data.paths, index, ctrl, cx))
+            .unwrap_or(DropPlan::Nothing);
+        if self.sandbox && plan != DropPlan::Nothing {
+            let target = match &plan {
+                DropPlan::Folder { folder, .. } => folder.clone(),
+                _ => self.engine.folders().user.clone(),
+            };
+            let inside = places::sandbox_root()
+                .is_some_and(|root| nookery_win::path::all_inside(&data.paths, &[&target], &root));
+            if !inside {
+                log::line("A drop was refused: it reached outside the sandbox.");
+                return;
+            }
+        }
+        match plan {
+            DropPlan::Nothing => log::line("A drop was refused."),
+            DropPlan::Group {
+                claim,
+                transfer,
+                copy,
+                index,
+            } => {
+                if transfer.is_empty() {
+                    self.claim_dropped(id, claim, Vec::new(), index);
+                    return;
+                }
+                let user = self.engine.folders().user.clone();
+                let ticket = self.shell.transfer(&transfer, &user, copy);
+                self.waiting.insert(
+                    ticket,
+                    Waiting::DropOnGroup {
+                        id: id.to_owned(),
+                        claim,
+                        index,
+                    },
+                );
+            }
+            DropPlan::Folder {
+                sources,
+                folder,
+                copy,
+            } => {
+                if !self.engine.ensure_releasable(&sources) {
+                    self.after_engine();
+                    self.notify(SHARED_STAY_PUT.0, SHARED_STAY_PUT.1);
+                    return;
+                }
+                // Or they'd arrive in the folder still hidden.
+                self.engine.show_before_leaving(&sources);
+                let ticket = self.shell.transfer(&sources, &folder, copy);
+                self.waiting
+                    .insert(ticket, Waiting::DropOnFolder { sources });
+            }
+        }
+    }
+
+    /// What a transfer brought, from its answer; a failure is told (a cancel isn't).
+    fn transferred(&mut self, reply: Reply) -> Vec<String> {
+        match reply {
+            Reply::Transferred(Ok(arrived)) => arrived,
+            Reply::Transferred(Err(CANCELLED)) => Vec::new(),
+            // The client has logged the failure's code (with no path).
+            Reply::Transferred(Err(code)) => {
+                self.notify("Couldn't move that", &tray::error_text(code));
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// One change for a drop on a group nook, as 0.1.4 made it: what was on the desktop and
+    /// what arrived join nook `id` at `index`, and are hidden (asking for admin if a shared
+    /// item needs it).
+    fn claim_dropped(
+        &mut self,
+        id: &str,
+        mut claim: Vec<String>,
+        arrived: Vec<String>,
+        index: Option<usize>,
+    ) {
+        claim.extend(arrived);
+        if claim.is_empty() || self.closed {
+            return;
+        }
+        self.change(|l| l.add_items(id, &claim, index), true);
+    }
+
+    /// A drop into a folder view is over: copies leave the originals in their nooks, which
+    /// are hidden again, and the folder views show what arrived.
+    fn dropped_in_folder(&mut self, sources: &[String]) {
+        self.engine.finish_leaving(sources);
+        self.engine.refresh(false);
+        self.after_engine();
+        self.sync_windows();
+    }
+
     fn run_tray_command(&mut self, command: TrayCommand) {
         match command {
             TrayCommand::NewNook => self.create_nook(),
@@ -1666,6 +1835,37 @@ impl NookHost for App {
 
     fn rename_nook(&mut self, id: &str, title: &str) {
         self.rename_nook_to(id, title);
+    }
+
+    fn drop_effect(&self, id: &str, data: &DropData, ctrl: bool) -> DropEffect {
+        self.drop_effect_on(id, data, ctrl)
+    }
+
+    fn dropped(&mut self, id: &str, data: DropData, index: Option<usize>, ctrl: bool) {
+        self.drop_items(id, &data, index, ctrl);
+    }
+
+    /// `PrepareDragOut`.
+    fn prepare_drag_out(&mut self, paths: &[String]) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.engine.prepare_drag_out(paths)
+    }
+
+    /// `FinishDragOut`: dropped on the bare desktop, the items go back on it. Never in a
+    /// sandbox, whose drags can't land on the real desktop.
+    fn finish_drag_out(&mut self, paths: &[String]) {
+        if self.closed {
+            return;
+        }
+        let on_desktop = !self.sandbox && desktop_layer::pointer_over_desktop();
+        self.engine.finish_drag_out(paths, on_desktop);
+        self.after_engine();
+    }
+
+    fn sandboxed(&self) -> bool {
+        self.sandbox
     }
 
     fn icon(&self, path: &str, px: u32) -> Option<Arc<IconPixels>> {
@@ -2010,6 +2210,34 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
             }
             _ => -2,
         },
+        #[cfg(debug_assertions)]
+        test_messages::DROP => {
+            let Some(id) = a
+                .engine
+                .layout()
+                .nooks
+                .get(wparam & 0xFF)
+                .map(|n| n.id.clone())
+            else {
+                return -2;
+            };
+            let Ok(text) =
+                places::data_dir().and_then(|d| std::fs::read_to_string(d.join("test-drop.txt")))
+            else {
+                return -2;
+            };
+            let data = DropData {
+                paths: text
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                internal: wparam & 0x200 != 0,
+            };
+            let index = (wparam >> 16).checked_sub(1);
+            NookHost::dropped(&mut *a, &id, data, index, wparam & 0x100 != 0);
+            0
+        }
         #[cfg(debug_assertions)]
         test_messages::DELETE_NOOK => {
             if let Some(id) = first {

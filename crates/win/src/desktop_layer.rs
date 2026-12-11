@@ -8,7 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -16,9 +16,10 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetClassNameW,
-    GetWindowLongPtrW, HWND_BOTTOM, RegisterWindowMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetCursorPos, GetForegroundWindow, GetParent, GetWindowLongPtrW, HWND_BOTTOM,
+    RegisterWindowMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WindowFromPoint,
 };
 use windows_sys::core::{BOOL, w};
 
@@ -78,6 +79,40 @@ pub fn set_icons_visible(visible: bool) -> bool {
     }
     unsafe { ShowWindow(list, if visible { SW_SHOW } else { SW_HIDE }) };
     true
+}
+
+/// True for the desktop's icon list: a `SysListView32` whose parent is `SHELLDLL_DefView`.
+pub fn is_icon_list(hwnd: HWND) -> bool {
+    !hwnd.is_null()
+        && class_of(hwnd) == "SysListView32"
+        && class_of(unsafe { GetParent(hwnd) }) == "SHELLDLL_DefView"
+}
+
+/// True for the desktop itself: its icon list, or, while quick-hide has hidden that list, the
+/// windows behind it (`SHELLDLL_DefView`, Progman, or a `WorkerW`). False for any app window,
+/// the taskbar or a nook.
+pub fn is_desktop_surface(hwnd: HWND) -> bool {
+    !hwnd.is_null()
+        && (is_icon_list(hwnd)
+            || matches!(
+                class_of(hwnd).as_str(),
+                "SHELLDLL_DefView" | "Progman" | "WorkerW"
+            ))
+}
+
+/// True when the desktop (rather than an app) has the focus.
+pub fn desktop_has_focus() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    !fg.is_null() && matches!(class_of(fg).as_str(), "Progman" | "WorkerW")
+}
+
+/// True when the pointer is over the desktop's icons or background (not a window or a nook).
+pub fn pointer_over_desktop() -> bool {
+    let mut p = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut p) } == 0 {
+        return false;
+    }
+    is_icon_list(unsafe { WindowFromPoint(p) })
 }
 
 fn class_of(hwnd: HWND) -> String {

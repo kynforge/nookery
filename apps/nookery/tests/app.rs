@@ -1128,3 +1128,389 @@ fn renaming_a_nook_saves_the_layout_and_new_nook_and_rename_open_editors() {
     assert_eq!(saved.nooks[0].items, files, "nothing was renamed");
     release_all(&sb, &mut app, &files);
 }
+
+// ---- drag and drop ------------------------------------------------------------------------------
+//
+// Drops reach the app through a test message that reads its paths from the sandbox's
+// `data\test-drop.txt` and does what a nook's drop target does once OLE's `Drop` has returned.
+// Every file is a sandbox file, except the one the refusal test makes in a temporary folder of
+// its own outside the sandbox, which must stay where it is. `NOOKERY_TEST_NO_UI` keeps
+// Explorer's progress dialogs away, and lets the helper move only sandbox paths.
+
+const TEST_DROP: u32 = WM_APP + 40;
+
+/// Drops `paths` on the `nook`th nook of the layout.
+fn drop_paths(
+    sb: &TempDir,
+    hwnd: HWND,
+    nook: usize,
+    paths: &[String],
+    ctrl: bool,
+    internal: bool,
+    index: Option<usize>,
+) {
+    fs::write(data(sb, "test-drop.txt"), paths.join("\n")).unwrap();
+    let wparam = nook
+        | usize::from(ctrl) << 8
+        | usize::from(internal) << 9
+        | index.map_or(0, |i| i + 1) << 16;
+    assert_eq!(ask_with(hwnd, TEST_DROP, wparam), 0);
+}
+
+/// Two group nooks: "group" holding a, b and c, and "b", in the user's own order, holding d
+/// and e. Returns (the first's files, the second's).
+fn two_groups(sb: &TempDir) -> (Vec<String>, Vec<String>) {
+    let first: Vec<String> = ["a.txt", "b.txt", "c.txt"]
+        .iter()
+        .map(|n| file(sb, "user", n))
+        .collect();
+    let second: Vec<String> = ["d.txt", "e.txt"]
+        .iter()
+        .map(|n| file(sb, "user", n))
+        .collect();
+    let group = Nook {
+        items: first.clone(),
+        ..nook("group", r(40.0, 40.0, 300.0, 200.0))
+    };
+    let b = Nook {
+        items: second.clone(),
+        sort: SortOrder::Manual,
+        ..nook("b", r(360.0, 40.0, 300.0, 200.0))
+    };
+    json_file::save(
+        &data(sb, "layout.json"),
+        &Layout {
+            nooks: vec![group, b],
+            ..Layout::default()
+        },
+    )
+    .unwrap();
+    (first, second)
+}
+
+fn items_of(sb: &TempDir, nook: usize) -> Vec<String> {
+    layout(sb).map_or_else(Vec::new, |l| {
+        l.nooks.get(nook).map_or_else(Vec::new, |n| n.items.clone())
+    })
+}
+
+fn same_items(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| PathKey::from(x.as_str()) == PathKey::from(y.as_str()))
+}
+
+fn exists(p: &str) -> bool {
+    std::path::Path::new(p).exists()
+}
+
+#[test]
+fn a_desktop_file_dropped_on_another_nook_is_claimed_hidden_and_leaves_the_first() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let (first, second) = two_groups(&sb);
+    let loose = file(&sb, "user", "loose.txt");
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_NO_UI", "1")]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || first
+        .iter()
+        .chain(&second)
+        .all(|f| hider::is_hidden(f))));
+    assert!(!hider::is_hidden(&loose));
+
+    // From nook "group" (Nookery's own format), and one loose on the desktop (Explorer's).
+    drop_paths(&sb, hwnd, 1, &[first[0].clone()], false, true, None);
+    drop_paths(
+        &sb,
+        hwnd,
+        1,
+        std::slice::from_ref(&loose),
+        false,
+        false,
+        None,
+    );
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            same_items(&items_of(&sb, 0), &first[1..])
+                && same_items(
+                    &items_of(&sb, 1),
+                    &[
+                        second[0].clone(),
+                        second[1].clone(),
+                        first[0].clone(),
+                        loose.clone(),
+                    ],
+                )
+        }),
+        "claimed by nook b and gone from the first: {:?}",
+        layout(&sb)
+    );
+    assert!(
+        eventually(Duration::from_secs(5), || hider::is_hidden(&loose)
+            && hider::is_hidden(&first[0])
+            && journaled(&sb, &[loose.clone(), first[0].clone()])),
+        "hidden and journaled"
+    );
+    // Nothing moved on disk.
+    assert!(exists(&loose) && exists(&first[0]));
+    assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
+    let mut all = first.clone();
+    all.extend(second);
+    all.push(loose);
+    release_all(&sb, &mut app, &all);
+}
+
+#[test]
+fn a_drop_on_a_manual_order_nook_lands_at_the_drop_index() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let (first, second) = two_groups(&sb);
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_NO_UI", "1")]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || first
+        .iter()
+        .chain(&second)
+        .all(|f| hider::is_hidden(f))));
+
+    // Between d and e.
+    drop_paths(&sb, hwnd, 1, &[first[2].clone()], false, true, Some(1));
+
+    assert!(
+        eventually(Duration::from_secs(5), || same_items(
+            &items_of(&sb, 1),
+            &[second[0].clone(), first[2].clone(), second[1].clone()]
+        )),
+        "at the drop index: {:?}",
+        layout(&sb)
+    );
+    assert!(same_items(&items_of(&sb, 0), &first[..2]));
+    let mut all = first.clone();
+    all.extend(second);
+    release_all(&sb, &mut app, &all);
+}
+
+#[test]
+fn a_file_from_elsewhere_is_moved_onto_the_desktop_claimed_and_hidden_and_with_ctrl_copied() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let (first, second) = two_groups(&sb);
+    fs::create_dir(sb.path().join("elsewhere")).unwrap();
+    let moved = file(&sb, "elsewhere", "moved.txt");
+    let copied = file(&sb, "elsewhere", "copied.txt");
+    let user = |name: &str| {
+        sb.path()
+            .join("user")
+            .join(name)
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_NO_UI", "1")]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || first
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+
+    drop_paths(
+        &sb,
+        hwnd,
+        0,
+        std::slice::from_ref(&moved),
+        false,
+        false,
+        Some(0),
+    );
+    assert!(
+        eventually(Duration::from_secs(15), || !exists(&moved)
+            && exists(&user("moved.txt"))
+            && hider::is_hidden(&user("moved.txt"))
+            && same_items(&items_of(&sb, 0)[..1], &[user("moved.txt")])),
+        "moved onto the desktop, claimed at the drop index and hidden: {:?} {}",
+        layout(&sb),
+        log_text(&sb)
+    );
+
+    // With Ctrl: a copy, and the original stays where it was, as it was.
+    drop_paths(
+        &sb,
+        hwnd,
+        0,
+        std::slice::from_ref(&copied),
+        true,
+        false,
+        None,
+    );
+    assert!(
+        eventually(Duration::from_secs(15), || exists(&user("copied.txt"))
+            && hider::is_hidden(&user("copied.txt"))
+            && items_of(&sb, 0).iter().any(
+                |p| PathKey::from(p.as_str()) == PathKey::from(user("copied.txt").as_str())
+            )),
+        "copied onto the desktop, claimed and hidden: {:?}",
+        layout(&sb)
+    );
+    assert!(exists(&copied) && !hider::is_hidden(&copied));
+    assert!(journaled(&sb, &[user("moved.txt"), user("copied.txt")]));
+    assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
+    let mut all = first.clone();
+    all.extend(second);
+    all.push(user("moved.txt"));
+    all.push(user("copied.txt"));
+    release_all(&sb, &mut app, &all);
+}
+
+#[test]
+fn a_hidden_item_dropped_on_a_folder_view_is_shown_first_and_arrives_visible() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let in_folder = |name: &str| {
+        sb.path()
+            .join("folder")
+            .join(name)
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_NO_UI", "1")]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))
+        && journaled(&sb, &files)));
+
+    // Moved: it arrives visible, and leaves the group nook.
+    drop_paths(&sb, hwnd, 1, &[files[0].clone()], false, true, None);
+    assert!(
+        eventually(Duration::from_secs(15), || !exists(&files[0])
+            && exists(&in_folder("a.txt"))),
+        "moved into the folder: {}",
+        log_text(&sb)
+    );
+    assert!(!hider::is_hidden(&in_folder("a.txt")), "arrived visible");
+    assert!(
+        eventually(Duration::from_secs(15), || same_items(
+            &items_of(&sb, 0),
+            &files[1..]
+        )),
+        "gone from the group nook: {:?}",
+        layout(&sb)
+    );
+
+    // Copied (Ctrl): the copy arrives visible, the original stays hidden in its nook.
+    drop_paths(&sb, hwnd, 1, &[files[1].clone()], true, true, None);
+    assert!(
+        eventually(Duration::from_secs(15), || exists(&in_folder("b.txt"))),
+        "copied into the folder"
+    );
+    assert!(
+        !hider::is_hidden(&in_folder("b.txt")),
+        "the copy is visible"
+    );
+    assert!(
+        eventually(Duration::from_secs(5), || hider::is_hidden(&files[1])),
+        "the original is hidden again"
+    );
+    assert!(same_items(&items_of(&sb, 0), &files[1..]));
+    assert!(notifications(&sb).is_empty(), "{}", notifications(&sb));
+    release_all(&sb, &mut app, &files[1..]);
+}
+
+#[test]
+fn a_drop_holding_a_path_outside_the_sandbox_is_refused_and_nothing_moves() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = sandbox();
+    let files = two_nooks(&sb);
+    let loose = file(&sb, "user", "loose.txt");
+    // A temporary folder of the test's own, outside the sandbox.
+    let outside = tempfile::Builder::new()
+        .prefix("nookery-outside-")
+        .tempdir()
+        .unwrap();
+    let away = outside.path().join("away.txt");
+    fs::write(&away, "x").unwrap();
+    let away = away.to_str().unwrap().to_owned();
+    // A junction inside the sandbox that leads outside it: plainly inside on paper.
+    fs::create_dir(sb.path().join("elsewhere")).unwrap();
+    let link = sb.path().join("elsewhere").join("link");
+    let junction = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(outside.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let through_link = link.join("away.txt").to_str().unwrap().to_owned();
+
+    let mut app = start_recording(&sb, &[("NOOKERY_TEST_NO_UI", "1")]);
+    let hwnd = app_window(&app);
+    assert!(eventually(Duration::from_secs(5), || files
+        .iter()
+        .all(|f| hider::is_hidden(f))));
+    let before = layout(&sb).unwrap();
+
+    // On the group nook, alone and with a sandbox file; on the folder view; with Ctrl.
+    drop_paths(
+        &sb,
+        hwnd,
+        0,
+        std::slice::from_ref(&away),
+        false,
+        false,
+        None,
+    );
+    drop_paths(
+        &sb,
+        hwnd,
+        0,
+        &[loose.clone(), away.clone()],
+        false,
+        false,
+        None,
+    );
+    drop_paths(&sb, hwnd, 1, std::slice::from_ref(&away), true, false, None);
+    if junction {
+        drop_paths(
+            &sb,
+            hwnd,
+            0,
+            std::slice::from_ref(&through_link),
+            false,
+            false,
+            None,
+        );
+        drop_paths(
+            &sb,
+            hwnd,
+            1,
+            std::slice::from_ref(&through_link),
+            false,
+            false,
+            None,
+        );
+    }
+
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(exists(&away), "the outside file stayed");
+    for folder in ["user", "folder"] {
+        assert!(!sb.path().join(folder).join("away.txt").exists());
+    }
+    assert!(!hider::is_hidden(&away) && !hider::is_hidden(&loose));
+    let after = layout(&sb).unwrap();
+    assert_eq!(after.nooks[0].items, before.nooks[0].items);
+    if junction {
+        assert!(
+            log_text(&sb).contains("reached outside the sandbox"),
+            "the junction was caught by the app itself: {}",
+            log_text(&sb)
+        );
+        let _ = fs::remove_dir(&link); // the junction only, never what it leads to
+    }
+    assert!(!helper_logs(&sb).contains("transfer started"));
+    let mut all = files.clone();
+    all.push(loose);
+    release_all(&sb, &mut app, &all);
+}
