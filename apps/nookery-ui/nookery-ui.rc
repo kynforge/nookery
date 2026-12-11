@@ -1,0 +1,13 @@
+// nookery-ui.exe's resources: its icon and its details. Compiled by build.rs with
+// embed-resource (the Windows SDK's rc.exe). The manifest is embedded by the linker, not here.
+
+#pragma code_page(65001)
+
+// The app icon, id 1 (IDI_NOOKERY): the setup file is this exe, so it shows the app's icon.
+// assets/icon/nookery.ico is a placeholder until Task 3 (the app icon) puts the real one there.
+#define IDI_NOOKERY 1
+IDI_NOOKERY ICON "../../assets/icon/nookery.ico"
+
+#define NOOKERY_FILE_DESCRIPTION "Nookery windows and setup"
+#define NOOKERY_ORIGINAL_FILENAME "nookery-ui.exe"
+#include "../../assets/versioninfo.rc"

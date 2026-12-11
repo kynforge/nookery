@@ -1,6 +1,6 @@
 [package]
 name = "nookery"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
@@ -35,10 +35,18 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+# Compiles nookery.rc (version details and the icon) with the Windows SDK's rc.exe.
+embed-resource = "3.0.12"
+
 [dev-dependencies]
 serde_json = "1.0.157"
 tempfile = "3.27.0"
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
 
 # The stub UI: the test binary is also the UI process the app starts (`NOOKERY_UI_EXE`), so it
 # has its own `main` and writes nothing to stdout but frames.

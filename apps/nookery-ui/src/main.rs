@@ -7,6 +7,7 @@ use nookery_ui::link::{HELLO_WAIT, Link, Session};
 use nookery_ui::windows::Windows;
 use nookery_ui::{Args, exit};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 thread_local! {
@@ -17,8 +18,51 @@ thread_local! {
 /// How long the last messages (a log line) get to be written at exit.
 const FLUSH_WAIT: Duration = Duration::from_millis(500);
 
+/// Set once the connection to the main process has started (its `Hello` queued), so a panic
+/// can tell it where.
+static LINKED: AtomicBool = AtomicBool::new(false);
+
 fn main() {
+    install_panic_hook();
     std::process::exit(run());
+}
+
+/// A panic tells the main process where it happened, as `<file> line <n>` (the file's name
+/// only, never the message, which could hold a path), then the process exits with
+/// [`exit::PANICKED`]. Exiting here, rather than unwinding, also covers a panic inside one of
+/// winit's window procedures, which can't unwind. The main process survives a UI that's gone.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if LINKED.load(Ordering::SeqCst) {
+            let at = info.location().map_or_else(
+                || "an unknown place".to_owned(),
+                |l| {
+                    let file = std::path::Path::new(l.file())
+                        .file_name()
+                        .map_or_else(|| "a file".into(), |n| n.to_string_lossy());
+                    format!("{file} line {}", l.line())
+                },
+            );
+            let line = ToMain::Log {
+                message: format!("The UI panicked at {at}."),
+                code: None,
+            };
+            // Written straight to the pipe: one frame is one write under stdout's lock, so it
+            // doesn't interleave with the connection's writer. On its own thread, so a main
+            // process that stopped reading can't hold the exit up past FLUSH_WAIT.
+            let (done, written) = std::sync::mpsc::channel();
+            let writer = std::thread::Builder::new().spawn(move || {
+                let _ = nookery_ipc::write_frame(&mut std::io::stdout().lock(), &line);
+                let _ = done.send(());
+            });
+            if writer.is_ok() {
+                let _ = written.recv_timeout(FLUSH_WAIT);
+            }
+        }
+        previous(info);
+        std::process::exit(exit::PANICKED);
+    }));
 }
 
 fn run() -> i32 {
@@ -35,12 +79,21 @@ fn run() -> i32 {
     set_app_id();
 
     let selected = select_renderer();
+    // Development builds only, for tests: panic at the main process's `Hello`.
+    #[cfg(debug_assertions)]
+    let panic_at_hello = std::env::var_os("NOOKERY_UI_PANIC").is_some();
     let Ok(link) = Link::start(
         parent,
         std::io::stdin(),
         std::io::stdout(),
-        |message| {
+        move |message| {
+            #[cfg(debug_assertions)]
+            let panics = panic_at_hello && matches!(message, nookery_ipc::ToUi::Hello { .. });
             let _ = slint::invoke_from_event_loop(move || {
+                #[cfg(debug_assertions)]
+                if panics {
+                    panic!("NOOKERY_UI_PANIC, with a secret: C:\\secret\\file.txt");
+                }
                 SESSION.with(|s| {
                     if let Some(s) = s.get() {
                         s.on_message(message);
@@ -70,6 +123,7 @@ fn run() -> i32 {
         );
         return exit::NO_LINK;
     };
+    LINKED.store(true, Ordering::SeqCst);
     if selected.is_err() {
         link.log("The settings window couldn't start its renderer.", None);
         link.close(FLUSH_WAIT);

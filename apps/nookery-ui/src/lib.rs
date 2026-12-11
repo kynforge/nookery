@@ -39,6 +39,8 @@ pub mod exit {
     pub const NO_HELLO: i32 = 7;
     /// The connection's threads couldn't start.
     pub const NO_LINK: i32 = 8;
+    /// It panicked: the main process was told where (never the message), if linked.
+    pub const PANICKED: i32 = 9;
 }
 
 /// What the command line asks for.

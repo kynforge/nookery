@@ -39,6 +39,70 @@ pub fn report(message: &str, code: Option<u32>) {
     line(&with_code(message, code));
 }
 
+/// Where a panic happened, as `<file> line <n>`: the source file's name only, since a
+/// dependency's location is a full path under the user's folder.
+pub fn panic_place(info: &std::panic::PanicHookInfo<'_>) -> String {
+    info.location().map_or_else(
+        || "an unknown place".to_owned(),
+        |l| {
+            let file = std::path::Path::new(l.file())
+                .file_name()
+                .map_or_else(|| "a file".into(), |n| n.to_string_lossy());
+            format!("{file} line {}", l.line())
+        },
+    )
+}
+
+/// Windows' build number and update revision, such as `26100.4061`, from the registry's
+/// `CurrentVersion` key (read only). `unknown` if it can't be read.
+pub fn windows_build() -> String {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let mut build = [0u16; 32];
+    let mut size = std::mem::size_of_val(&build) as u32;
+    // SAFETY: NUL-terminated names; `build` is `size` bytes.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            wide("CurrentBuildNumber").as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            build.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if read != 0 {
+        return "unknown".to_owned();
+    }
+    let build = String::from_utf16_lossy(&build[..(size as usize / 2).saturating_sub(1)]);
+    if build.is_empty() || !build.chars().all(|c| c.is_ascii_digit()) {
+        return "unknown".to_owned();
+    }
+    let mut ubr = 0u32;
+    let mut size = 4u32;
+    // SAFETY: as above, with a DWORD.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            wide("UBR").as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut ubr as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if read == 0 {
+        format!("{build}.{ubr}")
+    } else {
+        build
+    }
+}
+
 /// `YYYY-MM-DD HH:MM:SS.mmmZ`, in UTC.
 fn timestamp() -> String {
     let since = SystemTime::now()

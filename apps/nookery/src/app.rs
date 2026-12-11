@@ -391,16 +391,12 @@ fn closing_requested() -> bool {
         || INBOX.with(|i| i.end_session.get())
 }
 
-/// A panic logs where it happened (never its message, which could hold a path), shows the
-/// desktop's icons if this run hid them, and writes a waiting layout.
+/// A panic logs where it happened (the file's name and line, never the message, which could
+/// hold a path), shows the desktop's icons if this run hid them, and writes a waiting layout.
 fn install_panic_hook(sandbox: bool) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let at = info.location().map_or_else(
-            || "an unknown place".to_owned(),
-            |l| format!("{}:{}", l.file(), l.line()),
-        );
-        log::line(&format!("Nookery panicked at {at}."));
+        log::line(&format!("Nookery panicked at {}.", log::panic_place(info)));
         if !sandbox && ICONS_HIDDEN.swap(false, Ordering::SeqCst) {
             desktop_layer::set_icons_visible(true);
         }
@@ -441,9 +437,9 @@ pub fn run(instance: Instance, signals: Arc<Signals>, background: bool) -> i32 {
         log::line("Running in a sandbox (NOOKERY_SANDBOX).");
     }
     log::line(&format!(
-        "Nookery {} starting (pid {}).",
+        "Nookery {} started (Windows {}).",
         env!("CARGO_PKG_VERSION"),
-        std::process::id()
+        log::windows_build()
     ));
     install_panic_hook(sandbox);
     let _ = SIGNALS.set(signals.clone());
@@ -2730,7 +2726,7 @@ impl App {
             return;
         }
         self.closed = true;
-        log::line(&format!("Nookery exiting ({reason})."));
+        log::line(&format!("Nookery stopped ({reason})."));
         // The UI's windows close first: it holds nothing of its own to save.
         self.forget_ui_listener();
         self.ui.close();

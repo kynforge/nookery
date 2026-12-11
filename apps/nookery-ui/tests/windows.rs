@@ -237,6 +237,14 @@ fn main() {
             "exe_alone_starts_nookery_and_exits",
             exe_alone_starts_nookery_and_exits,
         ),
+        (
+            "exe_says_it_is_nookery_and_its_version",
+            exe_says_it_is_nookery_and_its_version,
+        ),
+        (
+            "exe_a_panic_logs_only_where_and_exits_9",
+            exe_a_panic_logs_only_where_and_exits_9,
+        ),
     ];
     let filter: Vec<String> = std::env::args()
         .skip(1)
@@ -677,6 +685,138 @@ fn exe_alone_starts_nookery_and_exits() {
     }
     // Give the stub a moment to exit before the folder goes.
     std::thread::sleep(Duration::from_millis(200));
+}
+
+/// `exe`'s version resource: its fixed file version, and the named strings of its one
+/// language block.
+fn version_info(exe: &Path, names: &[&str]) -> ([u16; 4], Vec<String>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let path = wide(exe.as_os_str());
+    // SAFETY: a NUL-terminated path; the buffer is the size Windows asked for.
+    let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut()) };
+    assert_ne!(size, 0, "the exe has a version resource");
+    let mut block = vec![0u8; size as usize];
+    assert_ne!(
+        unsafe { GetFileVersionInfoW(path.as_ptr(), 0, size, block.as_mut_ptr().cast()) },
+        0
+    );
+    let query = |sub: &str| -> (*const u8, u32) {
+        let sub = wide(std::ffi::OsStr::new(sub));
+        let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+        // SAFETY: `block` holds the version resource; the result points into it.
+        let ok = unsafe { VerQueryValueW(block.as_ptr().cast(), sub.as_ptr(), &mut ptr, &mut len) };
+        assert_ne!(ok, 0, "the version resource has {sub:?}");
+        (ptr.cast(), len)
+    };
+    let (fixed, _) = query("\\");
+    // SAFETY: the root block is the VS_FIXEDFILEINFO.
+    let fixed = unsafe { &*(fixed as *const VS_FIXEDFILEINFO) };
+    let numbers = [
+        (fixed.dwFileVersionMS >> 16) as u16,
+        fixed.dwFileVersionMS as u16,
+        (fixed.dwFileVersionLS >> 16) as u16,
+        fixed.dwFileVersionLS as u16,
+    ];
+    let strings = names
+        .iter()
+        .map(|name| {
+            let (ptr, len) = query(&format!("\\StringFileInfo\\080904B0\\{name}"));
+            // SAFETY: `len` UTF-16 units, the last a NUL.
+            let units = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize) };
+            String::from_utf16_lossy(units)
+                .trim_end_matches('\0')
+                .to_owned()
+        })
+        .collect();
+    (numbers, strings)
+}
+
+fn exe_says_it_is_nookery_and_its_version() {
+    let (numbers, strings) = version_info(
+        ui_exe(),
+        &[
+            "ProductName",
+            "FileDescription",
+            "ProductVersion",
+            "OriginalFilename",
+            "CompanyName",
+        ],
+    );
+    let n = |v: &str| v.parse::<u16>().unwrap();
+    assert_eq!(
+        numbers,
+        [
+            n(env!("CARGO_PKG_VERSION_MAJOR")),
+            n(env!("CARGO_PKG_VERSION_MINOR")),
+            n(env!("CARGO_PKG_VERSION_PATCH")),
+            0
+        ]
+    );
+    assert_eq!(
+        strings,
+        [
+            "Nookery",
+            "Nookery windows and setup",
+            env!("CARGO_PKG_VERSION"),
+            "nookery-ui.exe",
+            "Kynforge",
+        ]
+    );
+    let path: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        ui_exe().as_os_str().encode_wide().chain([0]).collect()
+    };
+    // SAFETY: index -1 with no out arrays asks only for the count.
+    let icons = unsafe {
+        windows_sys::Win32::UI::Shell::ExtractIconExW(
+            path.as_ptr(),
+            -1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert_eq!(icons, 1);
+}
+
+/// A panic (`NOOKERY_UI_PANIC`, debug builds: at the main process's `Hello`) reaches the main
+/// process as a log line naming where, never the panic's message, and the process exits with
+/// `exit::PANICKED`. The line passes the main process's filter, which drops any line holding
+/// `\`, `/` or `:`.
+fn exe_a_panic_logs_only_where_and_exits_9() {
+    let mut child = std::process::Command::new(ui_exe())
+        .args(["--window", "settings", "--parent", "1", "--sandbox"])
+        .env("NOOKERY_UI_PANIC", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start nookery-ui.exe");
+    let mut out = read_hello(&mut child);
+    let mut input = child.stdin.take().unwrap();
+    write_frame(&mut input, &hello()).unwrap();
+    let mut logged = Vec::new();
+    while let Ok(Some(frame)) = read_frame::<ToMain>(&mut out) {
+        if let ToMain::Log { message, .. } = frame {
+            logged.push(message);
+        }
+    }
+    assert_eq!(
+        wait_exit(&mut child, Duration::from_secs(5)),
+        exit::PANICKED
+    );
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let line = &logged[0];
+    assert!(
+        line.starts_with("The UI panicked at main.rs line "),
+        "{line}"
+    );
+    assert!(!line.contains("secret"), "{line}");
+    assert!(!line.contains(['\\', '/', ':']), "{line}");
 }
 
 // ---- Settings ---------------------------------------------------------------------------------

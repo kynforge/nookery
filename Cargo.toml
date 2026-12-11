@@ -4,6 +4,8 @@ members = ["crates/core", "crates/win", "crates/ipc", "apps/nookery", "apps/nook
 exclude = ["spike"]
 
 [workspace.package]
+# One version for the whole workspace: semantic, with `-rc.N` for release candidates.
+version = "1.0.0-rc.1"
 edition = "2024"
 license = "MIT"
 
@@ -11,6 +13,14 @@ license = "MIT"
 lto = true
 codegen-units = 1
 strip = true
+# Line tables only, in a .pdb beside each exe (kept with the release files under symbols\,
+# never shipped), so a crash address can be read later. The exes stay the same size.
+debug = "line-tables-only"
+split-debuginfo = "packed"
+# Stays `unwind`: both processes' panic hooks run either way (the main process's logs and
+# shows Explorer's icons again; the UI's logs where and exits), and a panic caught inside a
+# dependency still unwinds as it expects.
+panic = "unwind"
 
 # nookery-ui's drawing and font crates, built for size: they don't run hot for a settings
 # window, and it saves over a megabyte (see the UI process plan's Task 5). nookery.exe uses

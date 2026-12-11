@@ -1,0 +1,46 @@
+// The exes' details (the VERSIONINFO resource), shared by nookery.rc and nookery-ui.rc, so
+// Task Manager, Properties and Installed apps say "Nookery". Before including it, an .rc
+// defines NOOKERY_FILE_DESCRIPTION and NOOKERY_ORIGINAL_FILENAME. The version numbers come from
+// nookery-version.h, which each build.rs writes into OUT_DIR from CARGO_PKG_VERSION.
+//
+// NOOKERY_COMPANY is the publisher's name: Matt's call, "Kynforge" until then. It must match
+// nookery_win::install::PUBLISHER (the Installed apps entry); tests/cli.rs checks they do.
+
+#pragma code_page(65001)
+
+#include <winver.h>
+#include "nookery-version.h"
+
+#define NOOKERY_COMPANY "Kynforge"
+#define NOOKERY_PRODUCT "Nookery"
+#define NOOKERY_COPYRIGHT "© 2026 Matt Kynaston. MIT licence."
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION NOOKERY_VERSION_NUMBERS
+PRODUCTVERSION NOOKERY_VERSION_NUMBERS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS NOOKERY_FILE_FLAGS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        // English (United Kingdom), Unicode.
+        BLOCK "080904B0"
+        BEGIN
+            VALUE "CompanyName", NOOKERY_COMPANY
+            VALUE "FileDescription", NOOKERY_FILE_DESCRIPTION
+            VALUE "FileVersion", NOOKERY_VERSION_STRING
+            VALUE "InternalName", NOOKERY_ORIGINAL_FILENAME
+            VALUE "LegalCopyright", NOOKERY_COPYRIGHT
+            VALUE "OriginalFilename", NOOKERY_ORIGINAL_FILENAME
+            VALUE "ProductName", NOOKERY_PRODUCT
+            VALUE "ProductVersion", NOOKERY_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0809, 1200
+    END
+END

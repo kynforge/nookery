@@ -359,3 +359,234 @@ fn the_built_exe_runs_per_monitor_v2() {
         "per-monitor-v2"
     );
 }
+
+// ---- the exe's details, and the log --------------------------------------------------------
+
+/// `exe`'s version resource: its fixed file version, and the named strings of its one
+/// language block.
+fn version_info(exe: &std::path::Path, names: &[&str]) -> ([u16; 4], Vec<String>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let path = wide(exe.as_os_str());
+    // SAFETY: a NUL-terminated path; the buffer is the size Windows asked for.
+    let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut()) };
+    assert_ne!(size, 0, "the exe has a version resource");
+    let mut block = vec![0u8; size as usize];
+    assert_ne!(
+        unsafe { GetFileVersionInfoW(path.as_ptr(), 0, size, block.as_mut_ptr().cast()) },
+        0
+    );
+    let query = |sub: &str| -> (*const u8, u32) {
+        let sub = wide(std::ffi::OsStr::new(sub));
+        let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+        // SAFETY: `block` holds the version resource; the result points into it.
+        let ok = unsafe { VerQueryValueW(block.as_ptr().cast(), sub.as_ptr(), &mut ptr, &mut len) };
+        assert_ne!(ok, 0, "the version resource has {sub:?}");
+        (ptr.cast(), len)
+    };
+    let (fixed, _) = query("\\");
+    // SAFETY: "\" is the VS_FIXEDFILEINFO.
+    let fixed = unsafe { &*(fixed as *const VS_FIXEDFILEINFO) };
+    let numbers = [
+        (fixed.dwFileVersionMS >> 16) as u16,
+        fixed.dwFileVersionMS as u16,
+        (fixed.dwFileVersionLS >> 16) as u16,
+        fixed.dwFileVersionLS as u16,
+    ];
+    let strings = names
+        .iter()
+        .map(|name| {
+            let (ptr, len) = query(&format!("\\StringFileInfo\\080904B0\\{name}"));
+            // SAFETY: `len` UTF-16 units, the last a NUL.
+            let units = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize) };
+            String::from_utf16_lossy(units)
+                .trim_end_matches('\0')
+                .to_owned()
+        })
+        .collect();
+    (numbers, strings)
+}
+
+/// The numbers a version's `major.minor.patch` make in a FILEVERSION, with 0 last.
+fn version_numbers() -> [u16; 4] {
+    let n = |v: &str| v.parse::<u16>().unwrap();
+    [
+        n(env!("CARGO_PKG_VERSION_MAJOR")),
+        n(env!("CARGO_PKG_VERSION_MINOR")),
+        n(env!("CARGO_PKG_VERSION_PATCH")),
+        0,
+    ]
+}
+
+fn icon_count(exe: &std::path::Path) -> u32 {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: index -1 with no out arrays asks only for the count.
+    unsafe {
+        windows_sys::Win32::UI::Shell::ExtractIconExW(
+            path.as_ptr(),
+            -1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    }
+}
+
+#[test]
+fn the_built_exe_says_it_is_nookery_and_its_version() {
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_nookery"));
+    let (numbers, strings) = version_info(
+        exe,
+        &[
+            "ProductName",
+            "FileDescription",
+            "ProductVersion",
+            "OriginalFilename",
+            "CompanyName",
+            "LegalCopyright",
+        ],
+    );
+    assert_eq!(numbers, version_numbers());
+    assert_eq!(
+        strings,
+        [
+            "Nookery",
+            "Nookery",
+            env!("CARGO_PKG_VERSION"),
+            "nookery.exe",
+            // The installer's Installed apps entry names the same publisher.
+            nookery_win::install::PUBLISHER,
+            "© 2026 Matt Kynaston. MIT licence.",
+        ]
+    );
+    assert_eq!(icon_count(exe), 1);
+}
+
+const MARKER: &str = "Zqxv7";
+
+/// A sandbox whose path, nook titles and file names all hold [`MARKER`]: a group of two files,
+/// a folder view, and an item that isn't there. Quick-hide off and welcomed, so the start asks
+/// for no UI.
+fn marked_sandbox() -> (TempDir, Vec<String>) {
+    let sb = tempfile::Builder::new()
+        .prefix(&format!("nookery-cli-{MARKER}-"))
+        .tempdir()
+        .unwrap();
+    let folder = format!("folder {MARKER}");
+    for d in ["user", "shared", folder.as_str(), "data"] {
+        fs::create_dir(sb.path().join(d)).unwrap();
+    }
+    fs::write(
+        data(&sb, "settings.json"),
+        r#"{"QuickHide": false, "HasWelcomed": true}"#,
+    )
+    .unwrap();
+    let files = vec![
+        file(&sb, "user", &format!("{MARKER} a.txt")),
+        file(&sb, "user", &format!("{MARKER} b.txt")),
+    ];
+    file(&sb, &folder, &format!("{MARKER} inside.txt"));
+    let missing = sb.path().join("user").join(format!("{MARKER} gone.txt"));
+    let mut items = files.clone();
+    items.push(missing.to_str().unwrap().to_owned());
+    let group = Nook {
+        title: format!("Group {MARKER}"),
+        items,
+        ..nook("group", &[])
+    };
+    let view = Nook {
+        title: format!("Folder {MARKER}"),
+        kind: nookery_core::model::NookKind::Folder,
+        folder_path: Some(sb.path().join(&folder).to_str().unwrap().to_owned()),
+        ..nook("folder", &[])
+    };
+    json_file::save(
+        &data(&sb, "layout.json"),
+        &Layout {
+            nooks: vec![group, view],
+            ..Layout::default()
+        },
+    )
+    .unwrap();
+    (sb, files)
+}
+
+/// Starts the app in `sb` (as Start with Windows will, with no UI process), waits for it to
+/// hide `files`, then ends it as an uninstall would, with `--release-all`. The log's text.
+fn start_hide_and_release(sb: &TempDir, files: &[String]) -> String {
+    let mut app = Command::new(env!("CARGO_BIN_EXE_nookery"))
+        .arg("--background")
+        .env("NOOKERY_SANDBOX", sb.path())
+        .env_remove("NOOKERY_OLD_NOOKS_ROOT")
+        .env_remove("NOOKERY_TOPMOST")
+        .env("NOOKERY_TEST_FOCUS", "lenient")
+        .env("NOOKERY_UI_EXE", sb.path().join("no-ui.exe"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start nookery.exe");
+    let until = std::time::Instant::now() + WAIT;
+    while !files.iter().all(|f| hider::is_hidden(f)) {
+        if std::time::Instant::now() > until {
+            let _ = app.kill();
+            panic!("the app didn't hide its nook's files");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let released = nookery(sb, &["--release-all"]).code();
+    let until = std::time::Instant::now() + WAIT;
+    while app.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > until {
+            let _ = app.kill();
+            panic!("the app didn't close for --release-all");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(released, Some(0));
+    assert!(files.iter().all(|f| !hider::is_hidden(f)));
+    fs::read_to_string(sb.path().join("data").join("logs").join("nookery.log")).unwrap()
+}
+
+#[test]
+fn a_start_and_a_stop_each_write_one_line() {
+    let (sb, files) = marked_sandbox();
+    let log = start_hide_and_release(&sb, &files);
+
+    let started = format!("Nookery {} started (Windows ", env!("CARGO_PKG_VERSION"));
+    let starts: Vec<&str> = log.lines().filter(|l| l.contains(&started)).collect();
+    assert_eq!(starts.len(), 1, "{log}");
+    let build = starts[0]
+        .split(&started)
+        .nth(1)
+        .and_then(|rest| rest.strip_suffix(")."))
+        .expect("the line ends with the build");
+    assert!(
+        !build.is_empty() && build.chars().all(|c| c.is_ascii_digit() || c == '.'),
+        "{build:?}"
+    );
+    let stops = log
+        .lines()
+        .filter(|l| l.contains("Nookery stopped ("))
+        .count();
+    assert_eq!(stops, 1, "{log}");
+}
+
+/// The log holds messages and codes, never paths, names or nook titles.
+#[test]
+fn the_log_holds_no_title_name_or_path() {
+    let (sb, files) = marked_sandbox();
+    let log = start_hide_and_release(&sb, &files);
+
+    assert!(!log.is_empty());
+    let lower = log.to_lowercase();
+    assert!(!lower.contains(&MARKER.to_lowercase()), "{log}");
+    let root = sb.path().to_str().unwrap().to_lowercase();
+    assert!(!lower.contains(&root), "{log}");
+    // Nor the user's own folder, in either form.
+    let home = std::env::var("USERPROFILE").unwrap().to_lowercase();
+    assert!(!lower.contains(&home), "{log}");
+}
