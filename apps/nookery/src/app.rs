@@ -3171,9 +3171,9 @@ impl NookHost for App {
     fn nook_menu(&mut self, id: &str, at_px: POINT) {
         // Its Colour and Look submenus tick what the nook shows.
         self.commit_looks();
-        let Some(owner) = self.windows.get(id).map(|s| s.window.hwnd()) else {
+        if !self.windows.contains_key(id) {
             return;
-        };
+        }
         let Some(nook) = self.engine.layout().find(id) else {
             return;
         };
@@ -3186,7 +3186,8 @@ impl NookHost for App {
         {
             unsafe { SetTimer(self.hwnd, TEST_MENU_CLOSE_TIMER, ms, None) };
         }
-        if let Some(command) = menus::show(&entries, owner, at_px)
+        // Owned by the app's plain hidden window, not the layered nook: see `menus::show`.
+        if let Some(command) = menus::show(&entries, self.hwnd, at_px)
             && !self.closed
         {
             self.run_nook_command(id, command);
@@ -3199,16 +3200,15 @@ impl NookHost for App {
     /// arrives later (`take_shell_replies`).
     fn item_menu(&mut self, id: &str, paths: &[String], at_px: POINT, extended: bool) {
         let kind = self.engine.layout().find(id).map(|n| n.kind);
-        let owner = self.windows.get(id).map(|s| s.window.hwnd());
-        let (Some(kind), Some(owner), false) = (kind, owner, paths.is_empty() || self.closed)
-        else {
+        let shown = self.windows.contains_key(id);
+        let (Some(kind), true, false) = (kind, shown, paths.is_empty() || self.closed) else {
             self.menu_over(id);
             return;
         };
         match kind {
             NookKind::Group => {
                 let is_dir = paths.len() == 1 && Path::new(&paths[0]).is_dir();
-                let chosen = menus::show(&menus::item_menu(paths, is_dir), owner, at_px);
+                let chosen = menus::show(&menus::item_menu(paths, is_dir), self.hwnd, at_px);
                 self.menu_over(id);
                 if let Some(command) = chosen
                     && !self.closed

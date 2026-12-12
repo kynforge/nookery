@@ -39,9 +39,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     EnumWindows, GetWindowThreadProcessId, InsertMenuW, IsWindowVisible, MF_BYPOSITION,
     MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, SW_SHOWNORMAL, SetForegroundWindow,
-    SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM,
-    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    SetMenuDefaultItem, TPM_NOANIMATION, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 /// Explorer's commands get ids from here up; Nookery's own lines are below.
@@ -427,7 +427,8 @@ pub(super) fn show(
         SetForegroundWindow(owner);
         let chosen = TrackPopupMenuEx(
             popup.0,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            // No fade-in: it could leave the menu blank until each item was hovered.
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION,
             at.0,
             at.1,
             owner,

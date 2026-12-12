@@ -13,8 +13,8 @@ use nookery_core::view::Notice;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, PostMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
+    MF_STRING, PostMessageW, SetForegroundWindow, SetMenuDefaultItem, TPM_NOANIMATION,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
 
 /// One line of a menu.
@@ -365,7 +365,9 @@ pub fn claim_category(layout: &Layout, id: &str, category: Category) -> Layout {
 }
 
 /// Shows `entries` at a screen point, owned by `owner`, and waits for a choice (the menu's
-/// own modal loop). None when it was dismissed.
+/// own modal loop). None when it was dismissed. `owner` must be a plain hidden window (the
+/// app's), never a layered nook, and the menu doesn't fade in: either left it blank white
+/// until each item was hovered.
 pub fn show<C: Copy>(entries: &[Entry<C>], owner: HWND, at: POINT) -> Option<C> {
     let mut commands = Vec::new();
     let menu = unsafe { CreatePopupMenu() };
@@ -380,7 +382,7 @@ pub fn show<C: Copy>(entries: &[Entry<C>], owner: HWND, at: POINT) -> Option<C> 
         SetForegroundWindow(owner);
         let id = TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_NOANIMATION,
             at.x,
             at.y,
             0,
