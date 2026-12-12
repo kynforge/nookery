@@ -690,7 +690,7 @@ fn the_same_version_is_already_installed_and_reinstall_repairs() {
         flow.window()
             .get_page()
             .body
-            .contains("1.0.0-rc.1 is already installed"),
+            .contains(&format!("{} is already installed", env!("CARGO_PKG_VERSION"))),
         "{}",
         flow.window().get_page().body
     );
@@ -745,7 +745,7 @@ fn an_older_version_updates_closing_and_restarting_nookery() {
     assert_eq!(flow.screen(), SetupScreen::Update);
     assert_eq!(
         flow.window().get_page().body,
-        "Update Nookery 0.9.0 to 1.0.0-rc.1."
+        format!("Update Nookery 0.9.0 to {}.", env!("CARGO_PKG_VERSION"))
     );
     // The copy started again holds the lock too, so the test can see it running.
     // SAFETY: one thread.
