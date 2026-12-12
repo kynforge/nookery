@@ -119,6 +119,10 @@ fn main() {
 
     let mut tests: Vec<(&str, fn())> = vec![
         (
+            "a_button_answers_the_first_pointer_click",
+            a_button_answers_the_first_pointer_click,
+        ),
+        (
             "setup_mode_comes_from_the_arguments_and_the_name",
             setup_mode_comes_from_the_arguments_and_the_name,
         ),
@@ -560,6 +564,57 @@ fn click(flow: &Flow, label: &str) {
     tick(10);
 }
 
+/// A real pointer click (press and release, with the move before it) at the middle of the
+/// control labelled `label`, as a mouse gives it: not its accessible action.
+fn pointer_click(window: &SetupWindow, label: &str) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(window, label).collect();
+    assert!(!found.is_empty(), "no {label:?}");
+    let at = found[0].absolute_position();
+    let size = found[0].size();
+    let position = slint::LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0);
+    let w = window.window();
+    w.dispatch_event(WindowEvent::PointerMoved { position });
+    w.dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    w.dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+    tick(10);
+}
+
+/// Each button answers one click: the installer's Licence, Back and Install, and the
+/// uninstaller's Keep Nookery.
+fn a_button_answers_the_first_pointer_click() {
+    let sb = Sandbox::new();
+    let flow = open(sb.setup("1.0.0-rc.1"));
+    pointer_click(flow.window(), "Licence and notices");
+    assert_eq!(flow.screen(), SetupScreen::Licence, "one click on the link");
+    pointer_click(flow.window(), "Back");
+    assert_eq!(flow.screen(), SetupScreen::Welcome, "one click on Back");
+    pointer_click(flow.window(), "Install");
+    assert_ne!(flow.screen(), SetupScreen::Welcome, "one click on Install");
+    wait_for(&flow, SetupScreen::Finished);
+    pointer_click(flow.window(), "Close");
+    assert!(flow.is_closed(), "one click on Close");
+
+    let flow = UninstallFlow::new(
+        Arc::new(Uninstall {
+            sandbox: Some(sb.path().to_owned()),
+            park: None,
+        }),
+        || {},
+    )
+    .unwrap();
+    flow.window().show().unwrap();
+    tick(10);
+    pointer_click(flow.window(), "Keep Nookery");
+    assert!(flow.is_closed(), "one click on Keep Nookery");
+}
+
 /// Ticks (and waits, for the work's thread) until the screen is `screen`.
 fn wait_for(flow: &Flow, screen: SetupScreen) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -687,10 +742,10 @@ fn the_same_version_is_already_installed_and_reinstall_repairs() {
     let flow = open(sb.setup("1.0.0-rc.1"));
     assert_eq!(flow.screen(), SetupScreen::AlreadyInstalled);
     assert!(
-        flow.window()
-            .get_page()
-            .body
-            .contains(&format!("{} is already installed", env!("CARGO_PKG_VERSION"))),
+        flow.window().get_page().body.contains(&format!(
+            "{} is already installed",
+            env!("CARGO_PKG_VERSION")
+        )),
         "{}",
         flow.window().get_page().body
     );

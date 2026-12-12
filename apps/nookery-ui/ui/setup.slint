@@ -660,6 +660,8 @@ component Link inherits Text {
     }
     // Reached with Tab, like the buttons.
     focus := FocusScope {
+        // A click is the TouchArea's: focusing on the press would eat the first click.
+        focus-on-click: false;
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
                 root.clicked();
@@ -720,6 +722,8 @@ component NeonButton inherits Rectangle {
         }
     }
     focus := FocusScope {
+        // A click is the TouchArea's: focusing on the press would eat the first click.
+        focus-on-click: false;
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
                 root.clicked();
@@ -1005,6 +1009,8 @@ component TitleBar inherits Rectangle {
                     }
                 }
                 focus := FocusScope {
+                    // A click is the TouchArea's: focusing on the press would eat the first click.
+                    focus-on-click: false;
                     key-pressed(event) => {
                         if event.text == " " || event.text == Key.Return {
                             root.close-clicked();
