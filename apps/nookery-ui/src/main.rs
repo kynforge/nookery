@@ -72,8 +72,10 @@ fn run() -> i32 {
         .ok()
         .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    if let Some(setup::Mode::Setup { silent }) = setup::mode(&raw, &exe_name) {
-        return run_setup(silent);
+    match setup::mode(&raw, &exe_name) {
+        Some(setup::Mode::Setup { silent }) => return run_setup(silent),
+        Some(setup::Mode::Uninstall { silent, from }) => return run_uninstall(silent, from),
+        None => {}
     }
 
     let Ok(args) = Args::parse(raw) else {
@@ -184,6 +186,25 @@ fn run_setup(silent: bool) -> i32 {
         return setup::exit::FAILED;
     }
     setup::screens::run(setup)
+}
+
+/// The uninstaller: from the install folder, its copy in `%TEMP%` is started; the copy
+/// (`--from`) does the work, with its window or `--silent`ly, then deletes its folder.
+fn run_uninstall(silent: bool, from: Option<std::path::PathBuf>) -> i32 {
+    use setup::uninstall;
+    let Some(from) = from else {
+        return uninstall::hop(silent);
+    };
+    let code = match uninstall::Uninstall::from_env(&from) {
+        Err(code) => code,
+        Ok(u) if silent => uninstall::run_silent(&u),
+        Ok(u) => match select_renderer() {
+            Ok(()) => setup::screens::run_uninstall(u),
+            Err(_) => uninstall::exit::FAILED,
+        },
+    };
+    uninstall::clean_up_temp_copy();
+    code
 }
 
 /// Slint's winit backend with its software renderer, chosen in code so `SLINT_BACKEND` can't

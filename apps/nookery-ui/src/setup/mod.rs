@@ -17,6 +17,7 @@
 //! (`--parent`): the two never run in one process.
 
 pub mod screens;
+pub mod uninstall;
 
 use nookery_core::release::{SetupAction, Version, setup_action};
 use nookery_win::install::{self, Installed, Payload, Places, Step};
@@ -50,15 +51,27 @@ pub mod exit {
 }
 
 /// A setup mode, picked from the command line before anything else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
-    Setup { silent: bool },
+    Setup {
+        silent: bool,
+    },
+    /// `--uninstall [--silent] [--from <folder>]`: `from` is given to the copy in `%TEMP%`
+    /// ([`uninstall::hop`]).
+    Uninstall {
+        silent: bool,
+        from: Option<PathBuf>,
+    },
 }
 
 /// The setup mode the command line (the arguments after the exe's name) and the exe's file
 /// name ask for, or None for the window modes. `--setup` with `--silent` or nothing else; or
-/// no arguments at all under any name but `nookery-ui.exe`.
+/// no arguments at all under any name but `nookery-ui.exe`; or `--uninstall`, with
+/// `--silent` and `--from <folder>` or neither, in any order.
 pub fn mode(args: &[String], exe_name: &str) -> Option<Mode> {
+    if args.iter().any(|a| a == "--uninstall") {
+        return uninstall_mode(args);
+    }
     match args {
         [] if !exe_name.eq_ignore_ascii_case("nookery-ui.exe") => {
             Some(Mode::Setup { silent: false })
@@ -69,6 +82,20 @@ pub fn mode(args: &[String], exe_name: &str) -> Option<Mode> {
         }
         _ => None,
     }
+}
+
+fn uninstall_mode(args: &[String]) -> Option<Mode> {
+    let (mut uninstall, mut silent, mut from) = (false, false, None);
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--uninstall" if !uninstall => uninstall = true,
+            "--silent" if !silent => silent = true,
+            "--from" if from.is_none() => from = Some(PathBuf::from(rest.next()?)),
+            _ => return None,
+        }
+    }
+    Some(Mode::Uninstall { silent, from })
 }
 
 /// Whether this build follows the development rules, as `nookery.exe` does: a debug build, or

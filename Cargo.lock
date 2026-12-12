@@ -2632,6 +2632,8 @@ dependencies = [
  "nookery-ipc",
  "nookery-win",
  "raw-window-handle",
+ "serde",
+ "serde_json",
  "slint",
  "slint-build",
  "tempfile",

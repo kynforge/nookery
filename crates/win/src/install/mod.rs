@@ -59,6 +59,29 @@ pub const NOOKERY_UI_EXE: &str = "nookery-ui.exe";
 pub const LICENCE_FILE: &str = "LICENSE.txt";
 pub const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.txt";
 
+/// Nookery's data folder's name, under `%LOCALAPPDATA%`: apart from the install folder, so an
+/// update or a reinstall never touches the record of what's still hidden. The name is from
+/// when Velopack installed the app in `%LOCALAPPDATA%\Nookery`; it's harmless, so it stays.
+pub const DATA_FOLDER: &str = "Nookery Data";
+
+/// The data folder: `%LOCALAPPDATA%\Nookery Data`, or under the development rules
+/// `<sandbox>\data` (and an error without a sandbox). With no `LOCALAPPDATA` there's no data
+/// folder: a stand-in would look like an empty journal, and a release would show nothing.
+pub fn data_dir(dev_rules: bool, sandbox: Option<&Path>) -> io::Result<PathBuf> {
+    if dev_rules {
+        return sandbox.map(|s| s.join("data")).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a development build's data folder is NOOKERY_SANDBOX's",
+            )
+        });
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(|local| PathBuf::from(local).join(DATA_FOLDER))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA isn't set"))
+}
+
 /// Where an install goes.
 pub struct Places {
     /// `%LOCALAPPDATA%\Programs`, or `<sandbox>\install\programs`.

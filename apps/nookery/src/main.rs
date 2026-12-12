@@ -53,7 +53,9 @@ fn main() -> ExitCode {
     }
 
     let code = match args.first().map(String::as_str) {
-        Some("--release-all") => release_all::run(),
+        Some("--release-all") => {
+            release_all::run(args.get(1).map(String::as_str) == Some("--report"))
+        }
         _ => normal_start(
             args.iter().any(|a| a.eq_ignore_ascii_case("--background")),
             update_failed(&args),

@@ -48,6 +48,8 @@ export enum SetupScreen {
     still-hidden,
     // The release failed: nothing is removed.
     release-failed,
+    // Everything is back, but removing Nookery failed and was undone.
+    remove-failed,
 }
 
 // What the stage does.
@@ -1250,6 +1252,16 @@ export component SetupWindow inherits NookeryWindow {
                 art: SetupArt.caution,
                 primary: "Try again",
                 secondary: "Finish uninstalling",
+            };
+        }
+        if s == SetupScreen.remove-failed {
+            return {
+                heading: "Nookery is still installed",
+                body: "Everything is back on your desktop, but Nookery couldn\u{2019}t remove its files. Close anything using them and uninstall again.",
+                code: "Error " + root.code,
+                art: SetupArt.error,
+                tidy: true,
+                primary: "Close",
             };
         }
         return {

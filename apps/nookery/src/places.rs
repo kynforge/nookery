@@ -32,21 +32,10 @@ pub fn sandbox_root() -> Option<String> {
     sandbox().and_then(|p| p.into_os_string().into_string().ok())
 }
 
-/// Apart from the app's own files (`%LOCALAPPDATA%\Programs\Nookery`), so an update or a
-/// reinstall never touches the record of what's still hidden. The name is from when Velopack
-/// installed the app in `%LOCALAPPDATA%\Nookery`; it's harmless, so it stays.
-const DATA_FOLDER: &str = "Nookery Data";
-
-/// `%LOCALAPPDATA%\Nookery Data`, or `<sandbox>\data`. With no `LOCALAPPDATA` there's no data
-/// folder: a stand-in would look like an empty journal, and a release would show nothing.
+/// `%LOCALAPPDATA%\Nookery Data` ([`nookery_win::install::DATA_FOLDER`], which the uninstaller
+/// shares), or `<sandbox>\data`. A development build without a sandbox has none.
 pub fn data_dir() -> io::Result<PathBuf> {
-    if let Some(root) = sandbox() {
-        return Ok(root.join("data"));
-    }
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|s| !s.is_empty())
-        .map(|local| PathBuf::from(local).join(DATA_FOLDER))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA isn't set"))
+    nookery_win::install::data_dir(dev_rules(), sandbox().as_deref())
 }
 
 /// The real desktop folders, or `<sandbox>\user` and `<sandbox>\shared`.

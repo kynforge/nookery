@@ -25,6 +25,9 @@ nookery-core = { path = "../../crates/core" }
 nookery-ipc = { path = "../../crates/ipc" }
 # The install itself (setup mode only).
 nookery-win = { path = "../../crates/win" }
+# The uninstaller reads `nookery.exe --release-all --report`'s lines.
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 # Software rendering only: femtovg and Skia aren't compiled in, so no GPU device can be made,
 # whatever SLINT_BACKEND says. The three Slint crates are pinned to one version.
 slint = { version = "=1.19.1", default-features = false, features = [

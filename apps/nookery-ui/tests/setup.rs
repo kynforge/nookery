@@ -4,6 +4,10 @@
 //!   install root (`<temp>\install\programs`, `start-menu`, `registry.json`). Install, Reinstall,
 //!   Update (a running sandbox Nookery is closed and started again), a newer version, run as
 //!   administrator, and a failure injected mid-install.
+//! - **The uninstaller**, headless, over a sandbox with the real `nookery.exe` installed and
+//!   items hidden in a nook: everything comes back before anything is removed; the settings box;
+//!   a declined admin prompt (Try again, or Finish uninstalling); a release that fails; a
+//!   running Nookery; Keep Nookery; and the exe's `--silent` exit codes and temp copy.
 //! - **The exe**, run for real with `NOOKERY_SANDBOX` and `NOOKERY_PAYLOAD`: `--setup --silent`
 //!   installs, and the installed `nookery-ui.exe` has no Mark of the Web though the setup file
 //!   had one; with no payload it says so and exits 3; a faked elevated token changes nothing.
@@ -37,10 +41,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use i_slint_backend_testing::{ElementHandle, ElementRoot};
+use nookery_core::journal::HiddenJournal;
+use nookery_core::json_file;
+use nookery_core::model::{Layout, Nook, Placement, Rect};
 use nookery_core::release::Version;
-use nookery_ui::setup::screens::{Flow, INSTALLING_AT_LEAST};
+use nookery_ui::setup::screens::{Flow, INSTALLING_AT_LEAST, UninstallFlow};
+use nookery_ui::setup::uninstall::Uninstall;
 use nookery_ui::setup::{self, OwnedPayload, Setup};
 use nookery_ui::ui::{SetupScreen, SetupWindow, Shell};
+use nookery_win::hider;
 use nookery_win::install::{self, Payload, motw, registry};
 use nookery_win::instance::{self, Instance};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -56,7 +65,7 @@ const FRAME_MS: u64 = 50;
 const NAME: &str = "final";
 
 /// Every screen, with its file name.
-const SCREENS: [(SetupScreen, &str); 17] = [
+const SCREENS: [(SetupScreen, &str); 18] = [
     (SetupScreen::Welcome, "01-welcome"),
     (SetupScreen::WelcomeOldNooks, "02-welcome-0.1.4"),
     (SetupScreen::Installing, "03-installing"),
@@ -74,6 +83,7 @@ const SCREENS: [(SetupScreen, &str); 17] = [
     (SetupScreen::Uninstalled, "15-uninstalled"),
     (SetupScreen::StillHidden, "16-still-hidden"),
     (SetupScreen::ReleaseFailed, "17-release-failed"),
+    (SetupScreen::RemoveFailed, "18-remove-failed"),
 ];
 
 /// The sheet's flow, left to right.
@@ -162,6 +172,36 @@ fn main() {
             (
                 "a_faked_elevated_silent_setup_changes_nothing",
                 a_faked_elevated_silent_setup_changes_nothing,
+            ),
+            (
+                "uninstall_puts_everything_back_then_removes_nookery_and_keeps_settings",
+                uninstall_puts_everything_back_then_removes_nookery_and_keeps_settings,
+            ),
+            (
+                "ticking_remove_settings_removes_the_data_folder_after_a_complete_release",
+                ticking_remove_settings_removes_the_data_folder_after_a_complete_release,
+            ),
+            (
+                "a_declined_prompt_stops_at_still_hidden_then_try_again_finishes",
+                a_declined_prompt_stops_at_still_hidden_then_try_again_finishes,
+            ),
+            (
+                "finish_uninstalling_leaves_the_shared_records_and_the_data_folder",
+                finish_uninstalling_leaves_the_shared_records_and_the_data_folder,
+            ),
+            (
+                "a_release_that_fails_removes_nothing",
+                a_release_that_fails_removes_nothing,
+            ),
+            (
+                "a_running_nookery_is_closed_first",
+                a_running_nookery_is_closed_first,
+            ),
+            ("keep_nookery_changes_nothing", keep_nookery_changes_nothing),
+            ("silent_uninstall_exit_codes", silent_uninstall_exit_codes),
+            (
+                "the_uninstaller_runs_from_a_temp_copy_that_cleans_up",
+                the_uninstaller_runs_from_a_temp_copy_that_cleans_up,
             ),
         ]);
     }
@@ -340,6 +380,7 @@ impl Sandbox {
             std::env::set_var("NOOKERY_SANDBOX", dir.path());
             std::env::set_var("NOOKERY_STUB_LOG", dir.path().join("stub.log"));
             std::env::remove_var("NOOKERY_STUB_HOLD");
+            std::env::remove_var("NOOKERY_TEST_ADMIN");
         }
         Sandbox { dir }
     }
@@ -866,6 +907,551 @@ fn a_faked_elevated_silent_setup_changes_nothing() {
     let out = silent(&sb, &file, true, true);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(!sb.path().join("install").exists());
+}
+
+// ---- the uninstaller -----------------------------------------------------------------------
+
+/// The real `nookery.exe` (built now if it isn't up to date), beside `nookery-ui.exe`: the
+/// uninstaller runs its `--release-all --report`.
+fn real_nookery() -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let profile = Path::new(env!("CARGO_BIN_EXE_nookery-ui"))
+                .parent()
+                .unwrap();
+            let status = Command::new(env!("CARGO"))
+                .args(["build", "-p", "nookery", "--offline", "--quiet"])
+                .env("CARGO_TARGET_DIR", profile.parent().unwrap())
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .status()
+                .expect("run cargo build");
+            assert!(status.success(), "nookery.exe didn't build");
+            profile.join("nookery.exe")
+        })
+        .clone()
+}
+
+/// What an uninstall test starts with: a sandbox Nookery installed (the real `nookery.exe`,
+/// and `nookery_ui` as `nookery-ui.exe`), Start with Windows on, and `users` items on the
+/// user's desktop and `shared` on the shared one, all hidden in one nook.
+struct Desk {
+    sb: Sandbox,
+    user: Vec<String>,
+    shared: Vec<String>,
+}
+
+impl Desk {
+    fn new(users: usize, shared: usize, nookery_ui: &[u8]) -> Desk {
+        let sb = Sandbox::new();
+        let places = sb.places();
+        let nookery = std::fs::read(real_nookery()).unwrap();
+        install::install(
+            &places,
+            &Payload {
+                nookery: &nookery,
+                nookery_ui,
+                licence: setup::LICENCE,
+                notices: setup::NOTICES,
+            },
+            &"1.0.0-rc.1".parse().unwrap(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let run = registry::Value::String(format!(
+            "\"{}\" --background",
+            sb.dir().join(install::NOOKERY_EXE).display()
+        ));
+        places
+            .registry
+            .set(install::RUN_KEY, install::RUN_VALUE, &run)
+            .unwrap();
+
+        let make = |folder: &str, n: usize| -> Vec<String> {
+            let dir = sb.path().join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            (0..n)
+                .map(|i| {
+                    let path = dir.join(format!("item {i}.txt"));
+                    std::fs::write(&path, "x").unwrap();
+                    path.to_str().unwrap().to_owned()
+                })
+                .collect()
+        };
+        let user = make("user", users);
+        let shared = make("shared", shared);
+        let all: Vec<String> = user.iter().chain(&shared).cloned().collect();
+        assert_eq!(hider::set_hidden(&all, true).done.len(), all.len());
+        let mut journal = HiddenJournal::empty();
+        for p in &all {
+            journal = journal.with(p, "n", None);
+        }
+        let layout = Layout {
+            nooks: vec![nook("n", &all)],
+            ..Layout::default()
+        };
+        let data = sb.path().join("data");
+        json_file::save(&data.join("layout.json"), &layout).unwrap();
+        json_file::save(&data.join("hidden.json"), &journal).unwrap();
+        Desk { sb, user, shared }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &String> {
+        self.user.iter().chain(&self.shared)
+    }
+
+    fn data(&self) -> PathBuf {
+        self.sb.path().join("data")
+    }
+
+    /// The shared items need the admin prompt, and it's declined (`true`); or Windows lets
+    /// them show without it (`false`).
+    fn decline_shared(&self, decline: bool) {
+        for s in &self.shared {
+            let args: &[&str] = if decline {
+                &["/deny", "*S-1-1-0:(WA)"]
+            } else {
+                &["/remove:d", "*S-1-1-0"]
+            };
+            let ok = Command::new("icacls")
+                .arg(s)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "icacls");
+        }
+        // SAFETY: the runner is one thread; the release's child reads it when it starts.
+        unsafe {
+            if decline {
+                std::env::set_var("NOOKERY_TEST_ADMIN", "decline");
+            } else {
+                std::env::remove_var("NOOKERY_TEST_ADMIN");
+            }
+        }
+    }
+
+    /// Every install place is gone: the folder, the shortcut, Start with Windows and the
+    /// Installed apps entry.
+    fn assert_removed(&self) {
+        let places = self.sb.places();
+        assert!(!places.dir().exists(), "the install folder");
+        assert!(!places.shortcut().exists(), "the Start shortcut");
+        assert_eq!(
+            places
+                .registry
+                .get(install::RUN_KEY, install::RUN_VALUE)
+                .unwrap(),
+            None,
+            "Start with Windows"
+        );
+        assert_eq!(
+            places
+                .registry
+                .get(install::UNINSTALL_KEY, "DisplayName")
+                .unwrap(),
+            None,
+            "the Installed apps entry"
+        );
+        assert_eq!(install::installed(&places), None);
+    }
+
+    /// Everything under the install root, with bytes and times.
+    fn install_snapshot(&self) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+        let mut all = BTreeMap::new();
+        walk(&self.sb.path().join("install"), &mut all);
+        all
+    }
+
+    fn journal_records(&self) -> usize {
+        json_file::load(
+            &self.data().join("hidden.json"),
+            HiddenJournal::empty,
+            &|_| {},
+        )
+        .unwrap()
+        .entries
+        .len()
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        if !self.shared.is_empty() {
+            self.decline_shared(false);
+        }
+    }
+}
+
+fn nook(id: &str, items: &[String]) -> Nook {
+    let rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 300.0,
+        height: 200.0,
+    };
+    Nook {
+        id: id.to_owned(),
+        title: id.to_owned(),
+        kind: Default::default(),
+        folder_path: None,
+        items: items.to_vec(),
+        placement: Placement {
+            display_id: "D".to_owned(),
+            display_bounds: rect,
+            rect,
+        },
+        rolled_up: false,
+        tint: Default::default(),
+        icon_size: Default::default(),
+        sort: Default::default(),
+        collects: None,
+        look: Default::default(),
+        gradient: None,
+        transparency: 0,
+    }
+}
+
+/// The uninstaller's window for the desk's sandbox, shown offscreen, at Confirm.
+fn open_uninstall(desk: &Desk) -> UninstallFlow {
+    let flow = UninstallFlow::new(
+        Arc::new(Uninstall {
+            sandbox: Some(desk.sb.path().to_owned()),
+        }),
+        || {},
+    )
+    .expect("the uninstaller's window");
+    flow.window().show().expect("shown offscreen");
+    tick(10);
+    assert_eq!(flow.screen(), SetupScreen::UninstallConfirm);
+    flow
+}
+
+fn press(flow: &UninstallFlow, label: &str) {
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(flow.window(), label).collect();
+    assert!(!found.is_empty(), "no {label:?} at {:?}", flow.screen());
+    found[0].invoke_accessible_default_action();
+    tick(10);
+}
+
+/// Ticks until the screen is `screen` (a release can take a while: it closes Nookery first).
+fn wait_until(flow: &UninstallFlow, screen: SetupScreen) {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while flow.screen() != screen {
+        assert!(
+            Instant::now() < deadline,
+            "still at {:?}, waiting for {screen:?}",
+            flow.screen()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        tick(30);
+    }
+}
+
+fn uninstall_puts_everything_back_then_removes_nookery_and_keeps_settings() {
+    let desk = Desk::new(6, 2, b"nookery-ui.exe, for the tests");
+    let flow = open_uninstall(&desk);
+    let page = flow.window().get_page();
+    assert_eq!(page.primary, "Keep Nookery", "the default keeps it");
+    assert_eq!(page.secondary, "Uninstall");
+    assert!(!flow.window().get_remove_settings(), "unticked at first");
+
+    press(&flow, "Uninstall");
+    assert_eq!(flow.screen(), SetupScreen::PuttingBack);
+    wait_until(&flow, SetupScreen::Uninstalled);
+
+    for item in desk.all() {
+        assert!(!hider::is_hidden(item), "{item} shows again");
+    }
+    desk.assert_removed();
+    assert!(desk.data().join("hidden.json").exists(), "settings kept");
+    assert_eq!(desk.journal_records(), 0);
+    assert_eq!(flow.window().get_items(), 8);
+    assert!(!flow.window().get_remove_settings());
+    assert_eq!(
+        slint::Model::row_count(&flow.window().get_page().ticks),
+        2,
+        "no 'Your settings were removed'"
+    );
+    press(&flow, "Close");
+    assert!(flow.is_closed());
+    assert_eq!(flow.exit_code(), 0);
+}
+
+fn ticking_remove_settings_removes_the_data_folder_after_a_complete_release() {
+    let desk = Desk::new(6, 2, b"nookery-ui.exe, for the tests");
+    let flow = open_uninstall(&desk);
+    press(&flow, "Also remove my Nookery settings");
+    assert!(flow.window().get_remove_settings(), "ticked");
+    press(&flow, "Uninstall");
+    wait_until(&flow, SetupScreen::Uninstalled);
+
+    for item in desk.all() {
+        assert!(!hider::is_hidden(item));
+    }
+    desk.assert_removed();
+    assert!(!desk.data().exists(), "the data folder is gone");
+    assert!(desk.sb.path().join("user").is_dir(), "nothing else");
+    assert!(flow.window().get_remove_settings());
+    assert_eq!(flow.exit_code(), 0);
+}
+
+fn a_declined_prompt_stops_at_still_hidden_then_try_again_finishes() {
+    let desk = Desk::new(6, 2, b"nookery-ui.exe, for the tests");
+    desk.decline_shared(true);
+    let flow = open_uninstall(&desk);
+    press(&flow, "Also remove my Nookery settings");
+    press(&flow, "Uninstall");
+    wait_until(&flow, SetupScreen::StillHidden);
+
+    assert_eq!(flow.window().get_shared(), 2);
+    let page = flow.window().get_page();
+    assert_eq!(page.primary, "Try again");
+    assert_eq!(page.secondary, "Finish uninstalling");
+    for item in &desk.user {
+        assert!(!hider::is_hidden(item));
+    }
+    for item in &desk.shared {
+        assert!(hider::is_hidden(item), "{item} still hidden");
+    }
+    assert!(
+        desk.sb.dir().join(install::NOOKERY_EXE).is_file(),
+        "nothing removed yet"
+    );
+
+    // Accepted this time.
+    desk.decline_shared(false);
+    press(&flow, "Try again");
+    wait_until(&flow, SetupScreen::Uninstalled);
+    for item in desk.all() {
+        assert!(!hider::is_hidden(item));
+    }
+    desk.assert_removed();
+    assert!(!desk.data().exists(), "ticked, and now complete");
+    assert_eq!(flow.window().get_items(), 8);
+    assert_eq!(flow.exit_code(), 0);
+}
+
+fn finish_uninstalling_leaves_the_shared_records_and_the_data_folder() {
+    let desk = Desk::new(6, 2, b"nookery-ui.exe, for the tests");
+    desk.decline_shared(true);
+    let flow = open_uninstall(&desk);
+    press(&flow, "Also remove my Nookery settings");
+    press(&flow, "Uninstall");
+    wait_until(&flow, SetupScreen::StillHidden);
+
+    press(&flow, "Finish uninstalling");
+    wait_until(&flow, SetupScreen::Uninstalled);
+    desk.assert_removed();
+    for item in &desk.shared {
+        assert!(hider::is_hidden(item), "{item} still hidden");
+    }
+    assert_eq!(
+        desk.journal_records(),
+        2,
+        "hidden.json keeps its 2 records though the box was ticked"
+    );
+    assert!(
+        !flow.window().get_remove_settings(),
+        "settings kept, and said so"
+    );
+    assert_eq!(flow.window().get_items(), 6);
+    assert_eq!(flow.exit_code(), 2);
+}
+
+fn a_release_that_fails_removes_nothing() {
+    let desk = Desk::new(3, 0, b"nookery-ui.exe, for the tests");
+    let before = desk.install_snapshot();
+    let journal = std::fs::read(desk.data().join("hidden.json")).unwrap();
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(desk.data().join("hidden.json"))
+            .unwrap()
+    };
+    let flow = open_uninstall(&desk);
+    press(&flow, "Uninstall");
+    wait_until(&flow, SetupScreen::ReleaseFailed);
+    drop(held);
+
+    assert_eq!(
+        flow.window().get_code(),
+        "5.32",
+        "a sharing violation, as a code"
+    );
+    assert!(desk.install_snapshot() == before, "nothing removed");
+    assert_eq!(
+        std::fs::read(desk.data().join("hidden.json")).unwrap(),
+        journal
+    );
+    for item in desk.all() {
+        assert!(hider::is_hidden(item));
+    }
+    press(&flow, "Close");
+    assert_eq!(flow.exit_code(), 1);
+}
+
+fn a_running_nookery_is_closed_first() {
+    let desk = Desk::new(2, 0, b"nookery-ui.exe, for the tests");
+    let stub = desk.sb.path().join("stub");
+    std::fs::create_dir_all(&stub).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), stub.join("nookery.exe")).unwrap();
+    let mut running = Command::new(stub.join("nookery.exe"))
+        .env("NOOKERY_STUB_HOLD", "1")
+        .spawn()
+        .unwrap();
+    let name = instance::sandbox_name(desk.sb.path());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !instance::is_running(&name) {
+        assert!(Instant::now() < deadline, "the stub didn't start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let flow = open_uninstall(&desk);
+    press(&flow, "Uninstall");
+    wait_until(&flow, SetupScreen::Uninstalled);
+    let _ = running.wait();
+    assert!(
+        desk.sb.stub_log().contains("exit"),
+        "{:?}",
+        desk.sb.stub_log()
+    );
+    desk.assert_removed();
+    for item in desk.all() {
+        assert!(!hider::is_hidden(item));
+    }
+}
+
+fn keep_nookery_changes_nothing() {
+    let desk = Desk::new(2, 1, b"nookery-ui.exe, for the tests");
+    let before = desk.sb.snapshot();
+    let flow = open_uninstall(&desk);
+    press(&flow, "Keep Nookery");
+    assert!(flow.is_closed());
+    assert_eq!(flow.exit_code(), 0);
+    assert!(desk.sb.snapshot() == before, "nothing changed");
+    for item in desk.all() {
+        assert!(hider::is_hidden(item));
+    }
+}
+
+/// The installed `nookery-ui.exe`'s copy in `<sandbox>\temp`, run `--uninstall --silent --from
+/// <from>` with `TEMP` there too.
+fn silent_uninstall(desk: &Desk, from: &Path) -> std::process::Output {
+    let temp = desk.sb.path().join("temp");
+    let copy = temp.join("Nookery-uninstall-test");
+    std::fs::create_dir_all(&copy).unwrap();
+    let exe = copy.join(install::NOOKERY_UI_EXE);
+    std::fs::copy(env!("CARGO_BIN_EXE_nookery-ui"), &exe).unwrap();
+    Command::new(&exe)
+        .args(["--uninstall", "--silent", "--from"])
+        .arg(from)
+        .env("NOOKERY_SANDBOX", desk.sb.path())
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
+        .output()
+        .expect("run the uninstaller")
+}
+
+fn silent_uninstall_exit_codes() {
+    let ui = std::fs::read(env!("CARGO_BIN_EXE_nookery-ui")).unwrap();
+
+    // Complete: 0, and the settings are kept.
+    let desk = Desk::new(3, 1, &ui);
+    let out = silent_uninstall(&desk, &desk.sb.dir());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    desk.assert_removed();
+    for item in desk.all() {
+        assert!(!hider::is_hidden(item));
+    }
+    assert!(desk.data().join("hidden.json").exists());
+    drop(desk);
+
+    // Shared shortcuts left hidden: 2, and everything else removed.
+    let desk = Desk::new(3, 2, &ui);
+    desk.decline_shared(true);
+    let out = silent_uninstall(&desk, &desk.sb.dir());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    desk.assert_removed();
+    assert_eq!(desk.journal_records(), 2);
+    drop(desk);
+
+    // A release that fails: 1, nothing removed.
+    let desk = Desk::new(3, 0, &ui);
+    let before = desk.install_snapshot();
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(desk.data().join("hidden.json"))
+            .unwrap()
+    };
+    let out = silent_uninstall(&desk, &desk.sb.dir());
+    drop(held);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(desk.install_snapshot() == before, "nothing removed");
+
+    // A folder that isn't the install's: 1, nothing done.
+    let out = silent_uninstall(&desk, &desk.sb.path().join("user"));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(desk.install_snapshot() == before, "nothing removed");
+    for item in desk.all() {
+        assert!(hider::is_hidden(item));
+    }
+}
+
+fn the_uninstaller_runs_from_a_temp_copy_that_cleans_up() {
+    let ui = std::fs::read(env!("CARGO_BIN_EXE_nookery-ui")).unwrap();
+    let desk = Desk::new(2, 0, &ui);
+    let temp = desk.sb.path().join("temp");
+    std::fs::create_dir_all(&temp).unwrap();
+    let out = Command::new(desk.sb.dir().join(install::NOOKERY_UI_EXE))
+        .args(["--uninstall", "--silent"])
+        .env("NOOKERY_SANDBOX", desk.sb.path())
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
+        .output()
+        .expect("run the installed uninstaller");
+    assert_eq!(out.status.code(), Some(0), "the copy started: {out:?}");
+
+    // The copy does the work, from %TEMP%, after the first process has gone.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while install::installed(&desk.sb.places()).is_some() || desk.sb.dir().exists() {
+        assert!(Instant::now() < deadline, "the copy didn't uninstall");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    desk.assert_removed();
+    for item in desk.all() {
+        assert!(!hider::is_hidden(item));
+    }
+
+    // Soft: its folder should be gone within 10 s of its exit.
+    let copies = || {
+        std::fs::read_dir(&temp)
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("Nookery-uninstall-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while copies() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if copies() == 0 {
+        eprint!("(the temp copy's folder is gone) ");
+    } else {
+        eprint!("(soft check: the temp copy's folder is still there after 12 s) ");
+    }
 }
 
 // ---- the screens ---------------------------------------------------------------------------

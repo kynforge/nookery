@@ -9,7 +9,9 @@
 //! - A failure shows its code (never a path) and Copy details; nothing was changed.
 //! - Esc and the title bar's Close are Cancel, except while installing, which has no Cancel
 //!   (it takes under a second, and rolls back on any error anyway).
+//! - The uninstaller's window ([`UninstallFlow`]) is described in [`super::uninstall`].
 
+use super::uninstall::{self, Outcome, Plan, Released, Removed, Uninstall};
 use super::{Done, Failure, First, Job, Progress, Setup, VERSION, exit};
 use crate::ui::{SetupScreen, SetupWindow, Shell, Theme};
 use nookery_core::release::SetupAction;
@@ -337,6 +339,314 @@ impl Inner {
     }
 }
 
+// ---- the uninstaller ----------------------------------------------------------------------
+
+/// The uninstaller's window: Confirm → Putting things back → Uninstalled. Shared shortcuts left
+/// hidden (the prompt declined): Try again, or Finish uninstalling without them. A release
+/// that doesn't finish: Nookery is still installed, and nothing was removed.
+pub struct UninstallFlow {
+    inner: Rc<UninstallInner>,
+}
+
+struct UninstallInner {
+    ui: SetupWindow,
+    uninstall: Arc<Uninstall>,
+    me: Weak<UninstallInner>,
+    work: RefCell<Option<UninstallWork>>,
+    poll: Timer,
+    /// Items shown so far, over every try.
+    shown: Cell<usize>,
+    /// The last release, when it left shared shortcuts hidden (for Finish uninstalling).
+    left: Cell<Option<Released>>,
+    exit: Cell<i32>,
+    closed: Cell<bool>,
+    on_close: Box<dyn Fn()>,
+}
+
+struct UninstallWork {
+    messages: mpsc::Receiver<UninstallMessage>,
+    started: Instant,
+    /// Where it lands, once the work is done.
+    landing: Option<Landing>,
+}
+
+enum UninstallMessage {
+    Plan(Plan),
+    Released(Released),
+    Removed(Result<Removed, String>),
+}
+
+enum Landing {
+    Released(Released),
+    Removed(Result<Removed, String>),
+}
+
+impl UninstallFlow {
+    /// The window, at Confirm (not shown yet). `on_close` runs once, when it's done and the
+    /// window hidden.
+    pub fn new(
+        uninstall: Arc<Uninstall>,
+        on_close: impl Fn() + 'static,
+    ) -> Result<UninstallFlow, PlatformError> {
+        let ui = SetupWindow::new()?;
+        ui.set_licence_text(crate::present::setup_licence_text().into());
+        ui.set_screen(SetupScreen::UninstallConfirm);
+        let inner = Rc::new_cyclic(|me| UninstallInner {
+            ui,
+            uninstall,
+            me: me.clone(),
+            work: RefCell::new(None),
+            poll: Timer::default(),
+            shown: Cell::new(0),
+            left: Cell::new(None),
+            exit: Cell::new(uninstall::exit::OK),
+            closed: Cell::new(false),
+            on_close: Box::new(on_close),
+        });
+        inner.connect();
+        Ok(UninstallFlow { inner })
+    }
+
+    pub fn window(&self) -> &SetupWindow {
+        &self.inner.ui
+    }
+
+    pub fn screen(&self) -> SetupScreen {
+        self.inner.ui.get_screen()
+    }
+
+    /// What the process exits with ([`uninstall::exit`]).
+    pub fn exit_code(&self) -> i32 {
+        self.inner.exit.get()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.get()
+    }
+}
+
+impl UninstallInner {
+    fn connect(&self) {
+        let me = self.me.clone();
+        let with = move |f: fn(&UninstallInner)| {
+            let me = me.clone();
+            move || {
+                if let Some(inner) = me.upgrade() {
+                    f(&inner);
+                }
+            }
+        };
+        self.ui.on_primary_clicked(with(UninstallInner::primary));
+        self.ui
+            .on_secondary_clicked(with(UninstallInner::secondary));
+        self.ui.on_close_clicked(with(UninstallInner::cancel));
+        let me = self.me.clone();
+        self.ui.window().on_close_requested(move || {
+            let Some(inner) = me.upgrade() else {
+                return CloseRequestResponse::HideWindow;
+            };
+            if inner.busy() {
+                return CloseRequestResponse::KeepWindowShown;
+            }
+            inner.cancelled();
+            inner.finish();
+            CloseRequestResponse::HideWindow
+        });
+    }
+
+    fn busy(&self) -> bool {
+        self.work.borrow().is_some()
+    }
+
+    fn primary(&self) {
+        use SetupScreen as S;
+        match self.ui.get_screen() {
+            // Keep Nookery.
+            S::UninstallConfirm => self.close(),
+            S::StillHidden => self.start(None),
+            S::PuttingBack => {}
+            _ => self.close(),
+        }
+    }
+
+    fn secondary(&self) {
+        use SetupScreen as S;
+        match self.ui.get_screen() {
+            S::UninstallConfirm => self.start(None),
+            S::StillHidden => {
+                let left = self.left.get();
+                if left.is_some() {
+                    self.start(left);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Esc, or the title bar's Close: Cancel, except while putting things back.
+    fn cancel(&self) {
+        if self.ui.get_screen() != SetupScreen::PuttingBack {
+            self.cancelled();
+            self.close();
+        }
+    }
+
+    /// Leaving at Still hidden removes nothing.
+    fn cancelled(&self) {
+        if self.ui.get_screen() == SetupScreen::StillHidden {
+            self.exit.set(uninstall::exit::FAILED);
+        }
+    }
+
+    /// Puts things back, then removes Nookery if everything is; or with `finish` (the release
+    /// that left shared shortcuts hidden), removes the rest of Nookery without them.
+    fn start(&self, finish: Option<Released>) {
+        if self.busy() {
+            return;
+        }
+        let settings = self.ui.get_remove_settings();
+        self.ui.set_screen(SetupScreen::PuttingBack);
+        let (send, messages) = mpsc::channel();
+        let uninstall = self.uninstall.clone();
+        let spawned = std::thread::Builder::new()
+            .name("nookery-uninstall".into())
+            .spawn(move || {
+                let released = match finish {
+                    Some(released) => released,
+                    None => {
+                        let plan = send.clone();
+                        let released = uninstall.release(&mut |p| {
+                            let _ = plan.send(UninstallMessage::Plan(p));
+                        });
+                        let _ = send.send(UninstallMessage::Released(released));
+                        if released.outcome != Outcome::Everything {
+                            return;
+                        }
+                        released
+                    }
+                };
+                let removed = uninstall.remove(&released, settings);
+                let _ = send.send(UninstallMessage::Removed(removed));
+            });
+        if spawned.is_err() {
+            self.land(Landing::Released(Released {
+                shown: 0,
+                shared_left: 0,
+                journal_reset: false,
+                journal_empty: false,
+                outcome: Outcome::Failed,
+                code: 0,
+            }));
+            return;
+        }
+        *self.work.borrow_mut() = Some(UninstallWork {
+            messages,
+            started: Instant::now(),
+            landing: None,
+        });
+        let me = self.me.clone();
+        self.poll.start(TimerMode::Repeated, POLL, move || {
+            if let Some(inner) = me.upgrade() {
+                inner.pick_up();
+            }
+        });
+    }
+
+    fn pick_up(&self) {
+        let landing = {
+            let mut work = self.work.borrow_mut();
+            let Some(w) = work.as_mut() else {
+                self.poll.stop();
+                return;
+            };
+            loop {
+                match w.messages.try_recv() {
+                    Ok(UninstallMessage::Plan(p)) => {
+                        self.ui.set_items(count(p.hidden));
+                        self.ui.set_shared(count(p.shared));
+                    }
+                    Ok(UninstallMessage::Released(r)) => {
+                        self.shown.set(self.shown.get() + r.shown);
+                        if r.outcome != Outcome::Everything {
+                            w.landing = Some(Landing::Released(r));
+                        } else {
+                            self.left.set(None);
+                        }
+                    }
+                    Ok(UninstallMessage::Removed(r)) => w.landing = Some(Landing::Removed(r)),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if w.landing.is_none() {
+                            w.landing = Some(Landing::Removed(Err("8.0".into())));
+                        }
+                        break;
+                    }
+                }
+            }
+            if w.landing.is_some() && w.started.elapsed() >= INSTALLING_AT_LEAST {
+                work.take().and_then(|w| w.landing)
+            } else {
+                None
+            }
+        };
+        if let Some(landing) = landing {
+            self.poll.stop();
+            self.land(landing);
+        }
+    }
+
+    fn land(&self, landing: Landing) {
+        match landing {
+            Landing::Released(r) => match r.stop_code() {
+                Some(code) => {
+                    self.exit.set(uninstall::exit::FAILED);
+                    self.ui.set_code(code.into());
+                    self.ui.set_screen(SetupScreen::ReleaseFailed);
+                }
+                None => {
+                    self.left.set(Some(r));
+                    self.ui.set_shared(count(r.shared_left));
+                    self.ui.set_screen(SetupScreen::StillHidden);
+                }
+            },
+            Landing::Removed(Ok(removed)) => {
+                let shared_left = self.left.get().is_some();
+                self.exit.set(if shared_left {
+                    uninstall::exit::SHARED_LEFT
+                } else {
+                    uninstall::exit::OK
+                });
+                self.ui.set_items(count(self.shown.get()));
+                self.ui.set_remove_settings(removed.settings);
+                self.ui.set_screen(SetupScreen::Uninstalled);
+            }
+            Landing::Removed(Err(code)) => {
+                self.exit.set(uninstall::exit::FAILED);
+                self.ui.set_code(code.into());
+                self.ui.set_screen(SetupScreen::RemoveFailed);
+            }
+        }
+    }
+
+    fn close(&self) {
+        if self.busy() {
+            return;
+        }
+        let _ = self.ui.hide();
+        self.finish();
+    }
+
+    fn finish(&self) {
+        if !self.closed.replace(true) {
+            (self.on_close)();
+        }
+    }
+}
+
+fn count(n: usize) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
 /// Setup with its window: shows it centred on the monitor under the pointer, runs the event
 /// loop until setup is done, and returns the exit code. The renderer has been selected.
 pub fn run(setup: Setup) -> i32 {
@@ -346,8 +656,30 @@ pub fn run(setup: Setup) -> i32 {
         Ok(flow) => flow,
         Err(_) => return exit::FAILED,
     };
-    let ui = flow.window();
-    let sandbox = flow.inner.setup.sandbox.is_some();
+    if !show_and_wait(flow.window(), flow.inner.setup.sandbox.is_some()) {
+        return exit::FAILED;
+    }
+    flow.exit_code()
+}
+
+/// The uninstaller with its window, as [`run`].
+pub fn run_uninstall(uninstall: Uninstall) -> i32 {
+    let sandbox = uninstall.sandbox.is_some();
+    let flow = match UninstallFlow::new(Arc::new(uninstall), || {
+        let _ = slint::quit_event_loop();
+    }) {
+        Ok(flow) => flow,
+        Err(_) => return uninstall::exit::FAILED,
+    };
+    if !show_and_wait(flow.window(), sandbox) {
+        return uninstall::exit::FAILED;
+    }
+    flow.exit_code()
+}
+
+/// Shows `ui` centred on the monitor under the pointer and runs the event loop until the flow
+/// quits it. False if the window couldn't be shown.
+fn show_and_wait(ui: &SetupWindow, sandbox: bool) -> bool {
     ui.global::<Shell>().set_sandbox(sandbox);
     ui.global::<Shell>().set_scheme_override(scheme(sandbox));
     ui.global::<Theme>()
@@ -355,7 +687,7 @@ pub fn run(setup: Setup) -> i32 {
     ui.set_motion(animation_effects());
     place_centred(ui.window());
     if ui.show().is_err() {
-        return exit::FAILED;
+        return false;
     }
     let hwnd = crate::windows::hwnd(ui.window());
     if let Some(hwnd) = hwnd {
@@ -377,7 +709,7 @@ pub fn run(setup: Setup) -> i32 {
         }
     });
     let _ = slint::run_event_loop_until_quit();
-    flow.exit_code()
+    true
 }
 
 /// Dark, the installer's hero. A development build's sandbox can preview light with

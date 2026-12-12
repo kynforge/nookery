@@ -732,3 +732,138 @@ fn velopacks_uninstall_argument_is_just_an_unknown_argument() {
     assert_eq!(status.code(), Some(2));
     assert!(!sb.path().join("data").exists());
 }
+
+// ---- --release-all --report (the uninstaller's) ----
+
+/// `--release-all --report` run in `sb`, with `admin` as `NOOKERY_TEST_ADMIN` when given: its
+/// exit code and stdout's lines.
+fn report(sb: &TempDir, admin: Option<&str>) -> (Option<i32>, Vec<serde_json::Value>) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nookery"));
+    command
+        .args(["--release-all", "--report"])
+        .env("NOOKERY_SANDBOX", sb.path())
+        .env_remove("NOOKERY_OLD_NOOKS_ROOT")
+        .env_remove("NOOKERY_TEST_ADMIN");
+    if let Some(admin) = admin {
+        command.env("NOOKERY_TEST_ADMIN", admin);
+    }
+    let out = command.output().expect("run nookery.exe");
+    let text = String::from_utf8(out.stdout).expect("stdout is UTF-8");
+    let lines = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("not JSON: {l:?}")))
+        .collect();
+    (out.status.code(), lines)
+}
+
+/// Denies everyone write access to `path`'s attributes (`deny`), or takes that back.
+fn deny_attributes(path: &str, deny: bool) {
+    let args: &[&str] = if deny {
+        &["/deny", "*S-1-1-0:(WA)"]
+    } else {
+        &["/remove:d", "*S-1-1-0"]
+    };
+    assert!(
+        Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn release_all_report_prints_the_plan_then_the_result_and_nothing_else() {
+    let sb = sandbox();
+    let a = file(&sb, "user", "a.txt");
+    let b = file(&sb, "user", "b.txt");
+    let s = file(&sb, "shared", "s.lnk");
+    hidden_in_a_nook(&sb, &[&a, &b, &s]);
+
+    // The shared item needs the admin prompt, which is declined.
+    deny_attributes(&s, true);
+    let (code, lines) = report(&sb, Some("decline"));
+    deny_attributes(&s, false);
+
+    assert_eq!(code, Some(2));
+    assert_eq!(
+        lines,
+        [
+            serde_json::json!({"Type": "Plan", "Hidden": 3, "Shared": 1}),
+            serde_json::json!({
+                "Type": "Result", "Shown": 2, "SharedLeft": 1, "JournalReset": false,
+                "JournalEmpty": false, "Outcome": "NotShared", "Code": 0
+            }),
+        ]
+    );
+    assert!(!hider::is_hidden(&a) && !hider::is_hidden(&b));
+    assert!(hider::is_hidden(&s));
+
+    // Again, allowed this time: everything, and the journal is empty.
+    let (code, lines) = report(&sb, None);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        lines,
+        [
+            serde_json::json!({"Type": "Plan", "Hidden": 1, "Shared": 1}),
+            serde_json::json!({
+                "Type": "Result", "Shown": 1, "SharedLeft": 0, "JournalReset": false,
+                "JournalEmpty": true, "Outcome": "Everything", "Code": 0
+            }),
+        ]
+    );
+    assert!(!hider::is_hidden(&s));
+    assert!(load_journal(&sb).entries.is_empty());
+}
+
+#[test]
+fn release_all_report_says_failed_when_the_journal_cant_be_read() {
+    let sb = sandbox();
+    let a = file(&sb, "user", "a.txt");
+    hidden_in_a_nook(&sb, &[&a]);
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(data(&sb, "hidden.json"))
+            .unwrap()
+    };
+    let (code, lines) = report(&sb, None);
+    drop(held);
+
+    assert_eq!(code, Some(1));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["Type"], "Result");
+    assert_eq!(lines[0]["Outcome"], "Failed");
+    assert_eq!(lines[0]["Code"], 32, "a sharing violation");
+    assert!(hider::is_hidden(&a));
+}
+
+#[test]
+fn release_all_report_says_still_running_when_nookery_wont_close() {
+    let sb = sandbox();
+    // A copy that never answers the close request.
+    let name = instance::sandbox_name(sb.path());
+    let held = Instance::acquire(&name, || {}, || {}).unwrap().unwrap();
+    let started = std::time::Instant::now();
+    let (code, lines) = report(&sb, None);
+    drop(held);
+    assert!(started.elapsed() >= Duration::from_secs(10), "it waited");
+    assert_eq!(code, Some(4));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["Outcome"], "StillRunning");
+}
+
+#[test]
+fn release_all_without_a_sandbox_changes_nothing() {
+    let status = Command::new(env!("CARGO_BIN_EXE_nookery"))
+        .args(["--release-all", "--report"])
+        .env_remove("NOOKERY_SANDBOX")
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&status.stdout).contains(r#""Outcome":"Failed""#));
+}
