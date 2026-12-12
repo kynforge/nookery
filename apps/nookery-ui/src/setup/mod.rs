@@ -16,6 +16,8 @@
 //! Like `nookery.exe --set-hidden`, this is a command-line mode apart from the window mode
 //! (`--parent`): the two never run in one process.
 
+pub mod apply;
+pub mod fetch;
 pub mod screens;
 pub mod uninstall;
 
@@ -62,6 +64,16 @@ pub enum Mode {
         silent: bool,
         from: Option<PathBuf>,
     },
+    /// `--update-fetch --parent <pid> --dir <install folder>` ([`fetch`]), in any order.
+    UpdateFetch {
+        parent: u32,
+        dir: PathBuf,
+    },
+    /// `--apply-update --wait <pid> [--relaunch]` ([`apply`]), in any order.
+    ApplyUpdate {
+        wait: u32,
+        relaunch: bool,
+    },
 }
 
 /// The setup mode the command line (the arguments after the exe's name) and the exe's file
@@ -73,6 +85,12 @@ pub fn mode(args: &[String], exe_name: &str) -> Option<Mode> {
     if args.iter().any(|a| a == "--uninstall") {
         return uninstall_mode(args);
     }
+    if args.iter().any(|a| a == "--update-fetch") {
+        return fetch_mode(args);
+    }
+    if args.iter().any(|a| a == "--apply-update") {
+        return apply_mode(args);
+    }
     let setup_file = !exe_name.eq_ignore_ascii_case("nookery-ui.exe");
     match args {
         [] if setup_file => Some(Mode::Setup { silent: false }),
@@ -83,6 +101,40 @@ pub fn mode(args: &[String], exe_name: &str) -> Option<Mode> {
         }
         _ => None,
     }
+}
+
+fn fetch_mode(args: &[String]) -> Option<Mode> {
+    let (mut verb, mut parent, mut dir) = (false, None, None);
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--update-fetch" if !verb => verb = true,
+            "--parent" if parent.is_none() => parent = Some(rest.next()?.parse().ok()?),
+            "--dir" if dir.is_none() => dir = Some(PathBuf::from(rest.next()?)),
+            _ => return None,
+        }
+    }
+    Some(Mode::UpdateFetch {
+        parent: parent?,
+        dir: dir?,
+    })
+}
+
+fn apply_mode(args: &[String]) -> Option<Mode> {
+    let (mut verb, mut wait, mut relaunch) = (false, None, false);
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--apply-update" if !verb => verb = true,
+            "--wait" if wait.is_none() => wait = Some(rest.next()?.parse().ok()?),
+            "--relaunch" if !relaunch => relaunch = true,
+            _ => return None,
+        }
+    }
+    Some(Mode::ApplyUpdate {
+        wait: wait?,
+        relaunch,
+    })
 }
 
 fn uninstall_mode(args: &[String]) -> Option<Mode> {

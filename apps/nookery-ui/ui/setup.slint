@@ -50,6 +50,8 @@ export enum SetupScreen {
     release-failed,
     // Everything is back, but removing Nookery failed and was undone.
     remove-failed,
+    // A downloaded update being installed (`--apply-update`), when it takes over a second.
+    updating,
 }
 
 // What the stage does.
@@ -1130,6 +1132,15 @@ export component SetupWindow inherits NookeryWindow {
     }
 
     pure function words(s: SetupScreen) -> SetupPage {
+        if s == SetupScreen.updating {
+            return {
+                heading: "Updating Nookery",
+                body: "Glass nooks that keep your desktop tidy.",
+                art: SetupArt.filling,
+                tidy: true,
+                progress: SetupProgress.steps,
+            };
+        }
         if s == SetupScreen.welcome || s == SetupScreen.welcome-old-nooks || s == SetupScreen.installing {
             return {
                 heading: s == SetupScreen.installing ? "Installing Nookery" : "Nookery",

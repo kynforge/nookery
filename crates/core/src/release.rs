@@ -227,9 +227,15 @@ struct RawFeed {
 }
 
 pub fn parse_feed(json: &[u8]) -> Result<Feed, FeedError> {
+    parse_feed_for(json, false)
+}
+
+/// As [`parse_feed`]; with `loopback_http` (a development build's local test feed), the setup
+/// file's link may also be plain `http://127.0.0.1[:port]/…`, and nowhere else.
+pub fn parse_feed_for(json: &[u8], loopback_http: bool) -> Result<Feed, FeedError> {
     let raw: RawFeed = serde_json::from_slice(json).map_err(|_| FeedError::Malformed)?;
     let version: Version = raw.version.parse().map_err(|_| FeedError::BadVersion)?;
-    if !is_https(&raw.url) {
+    if !is_https(&raw.url) && !(loopback_http && is_loopback_http(&raw.url)) {
         return Err(FeedError::NotHttps);
     }
     let sha256 = raw
@@ -273,6 +279,20 @@ fn is_https(url: &str) -> bool {
             .split(['/', '?', '#'])
             .next()
             .is_some_and(|host| !host.is_empty())
+}
+
+/// `http://127.0.0.1`, with a port or not, then a path or nothing.
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        .map(|_| &url[7..])
+    else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (name, port) = host.split_once(':').unwrap_or((host, ""));
+    name == "127.0.0.1" && port.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn hex32(s: &str) -> Option<[u8; 32]> {

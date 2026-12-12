@@ -65,7 +65,7 @@ const FRAME_MS: u64 = 50;
 const NAME: &str = "final";
 
 /// Every screen, with its file name.
-const SCREENS: [(SetupScreen, &str); 18] = [
+const SCREENS: [(SetupScreen, &str); 19] = [
     (SetupScreen::Welcome, "01-welcome"),
     (SetupScreen::WelcomeOldNooks, "02-welcome-0.1.4"),
     (SetupScreen::Installing, "03-installing"),
@@ -84,6 +84,7 @@ const SCREENS: [(SetupScreen, &str); 18] = [
     (SetupScreen::StillHidden, "16-still-hidden"),
     (SetupScreen::ReleaseFailed, "17-release-failed"),
     (SetupScreen::RemoveFailed, "18-remove-failed"),
+    (SetupScreen::Updating, "19-updating"),
 ];
 
 /// The sheet's flow, left to right.
@@ -218,6 +219,26 @@ fn main() {
             (
                 "silent_uninstall_from_the_install_folder_returns_the_real_result",
                 silent_uninstall_from_the_install_folder_returns_the_real_result,
+            ),
+            (
+                "update_fetch_downloads_a_newer_setup_file_into_pending",
+                update_fetch_downloads_a_newer_setup_file_into_pending,
+            ),
+            (
+                "update_fetch_answers_up_to_date_failed_and_never_writes_elsewhere",
+                update_fetch_answers_up_to_date_failed_and_never_writes_elsewhere,
+            ),
+            (
+                "apply_update_waits_installs_and_relaunches",
+                apply_update_waits_installs_and_relaunches,
+            ),
+            (
+                "apply_update_without_relaunch_starts_nothing",
+                apply_update_without_relaunch_starts_nothing,
+            ),
+            (
+                "a_failed_apply_rolls_back_and_relaunches_the_old_version_saying_so",
+                a_failed_apply_rolls_back_and_relaunches_the_old_version_saying_so,
             ),
         ]);
     }
@@ -570,6 +591,43 @@ fn setup_mode_comes_from_the_arguments_and_the_name() {
         Some(Mode::Setup { silent: true })
     );
     assert_eq!(setup::mode(&args(&["--silent"]), ui), None);
+    // The updates' modes, under either name.
+    assert_eq!(
+        setup::mode(
+            &args(&["--update-fetch", "--parent", "12", "--dir", r"C:\x"]),
+            ui
+        ),
+        Some(Mode::UpdateFetch {
+            parent: 12,
+            dir: r"C:\x".into()
+        })
+    );
+    assert_eq!(
+        setup::mode(
+            &args(&["--apply-update", "--relaunch", "--wait", "7"]),
+            named
+        ),
+        Some(Mode::ApplyUpdate {
+            wait: 7,
+            relaunch: true
+        })
+    );
+    assert_eq!(
+        setup::mode(&args(&["--apply-update", "--wait", "7"]), named),
+        Some(Mode::ApplyUpdate {
+            wait: 7,
+            relaunch: false
+        })
+    );
+    assert_eq!(setup::mode(&args(&["--apply-update"]), named), None);
+    assert_eq!(
+        setup::mode(&args(&["--update-fetch", "--dir", "x"]), ui),
+        None
+    );
+    assert_eq!(
+        setup::mode(&args(&["--apply-update", "--wait", "x"]), named),
+        None
+    );
     assert_eq!(setup::mode(&args(&["--setup", "--other"]), ui), None);
 }
 
@@ -1625,6 +1683,302 @@ fn silent_uninstall_from_the_install_folder_returns_the_real_result() {
     drop(held);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(desk.install_snapshot() == before, "nothing removed");
+}
+
+// ---- updates: the fetch and the apply ------------------------------------------------------
+
+/// Path to (status, body).
+type Routes = Arc<std::sync::Mutex<BTreeMap<String, (u16, Vec<u8>)>>>;
+
+/// A test HTTP server on 127.0.0.1: answers each path from its table (404 otherwise), and
+/// counts the requests for each.
+struct FeedServer {
+    port: u16,
+    routes: Routes,
+    hits: Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
+}
+
+impl FeedServer {
+    fn start() -> FeedServer {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let routes: Routes = Arc::default();
+        let hits: Arc<std::sync::Mutex<BTreeMap<String, usize>>> = Arc::default();
+        let (table, count) = (routes.clone(), hits.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (table, count) = (table.clone(), count.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut first = String::new();
+                    if reader.read_line(&mut first).is_err() {
+                        return;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+                    *count.lock().unwrap().entry(path.clone()).or_default() += 1;
+                    let (status, body) = table
+                        .lock()
+                        .unwrap()
+                        .get(&path)
+                        .cloned()
+                        .unwrap_or((404, b"not here".to_vec()));
+                    let mut out = stream;
+                    let _ = write!(
+                        out,
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = out.write_all(&body);
+                });
+            }
+        });
+        FeedServer { port, routes, hits }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn serve(&self, path: &str, status: u16, body: &[u8]) {
+        self.routes
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), (status, body.to_vec()));
+    }
+
+    fn hits(&self, path: &str) -> usize {
+        self.hits.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
+    /// A feed for `version` naming `/setup.exe`, with `body`'s size and `hash`.
+    fn feed(&self, version: &str, size: usize, hash: &[u8; 32], url: Option<&str>) {
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let feed = format!(
+            r#"{{"Version":"{version}","Url":"{}","Sha256":"{hex}","Size":{size},"Notes":["Faster nooks."]}}"#,
+            url.map_or_else(|| self.url("/setup.exe"), str::to_owned)
+        );
+        self.serve("/feed.json", 200, feed.as_bytes());
+    }
+}
+
+/// `nookery-ui.exe --update-fetch` for the sandbox's install folder (or `dir`), with the
+/// feed at `feed`: its exit code and its one line.
+fn update_fetch(sb: &Sandbox, feed: &str, dir: Option<&Path>) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_nookery-ui"))
+        .args([
+            "--update-fetch",
+            "--parent",
+            &std::process::id().to_string(),
+        ])
+        .arg("--dir")
+        .arg(dir.map_or_else(|| sb.dir(), Path::to_owned))
+        .env("NOOKERY_SANDBOX", sb.path())
+        .env("NOOKERY_FEED_URL", feed)
+        .output()
+        .expect("run the fetch");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "one line: {text:?}");
+    (out.status.code(), text.trim().to_owned())
+}
+
+fn pending_names(sb: &Sandbox) -> Vec<String> {
+    std::fs::read_dir(sb.dir().join("pending"))
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn update_fetch_downloads_a_newer_setup_file_into_pending() {
+    use nookery_ipc::FetchReply;
+    let sb = Sandbox::new();
+    sb.install(setup::VERSION);
+    let pending = sb.dir().join("pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(pending.join("Nookery-Setup-0.9.0.exe"), "old").unwrap();
+    std::fs::write(pending.join("Nookery-Setup-9.9.9.exe.part"), "half").unwrap();
+
+    let server = FeedServer::start();
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    server.serve("/setup.exe", 200, &body);
+    server.feed(
+        "9.9.9",
+        body.len(),
+        &nookery_win::fetch::sha256(&body),
+        None,
+    );
+
+    let (code, line) = update_fetch(&sb, &server.url("/feed.json"), None);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        FetchReply::parse(&line),
+        Some(FetchReply::Ready {
+            version: "9.9.9".into(),
+            notes: vec!["Faster nooks.".into()],
+        }),
+        "{line}"
+    );
+    assert_eq!(
+        pending_names(&sb),
+        ["Nookery-Setup-9.9.9.exe"],
+        "the rest are gone"
+    );
+    assert_eq!(
+        std::fs::read(pending.join("Nookery-Setup-9.9.9.exe")).unwrap(),
+        body
+    );
+
+    // Again: already there with the right hash, so not downloaded again.
+    let (_, again) = update_fetch(&sb, &server.url("/feed.json"), None);
+    assert_eq!(again, line);
+    assert_eq!(server.hits("/setup.exe"), 1);
+}
+
+fn update_fetch_answers_up_to_date_failed_and_never_writes_elsewhere() {
+    use nookery_ipc::FetchReply;
+    let server = FeedServer::start();
+    let body = b"a setup file".to_vec();
+    server.serve("/setup.exe", 200, &body);
+    let sha = nookery_win::fetch::sha256(&body);
+
+    // This version: up to date, and nothing is written.
+    let sb = Sandbox::new();
+    sb.install(setup::VERSION);
+    server.feed(setup::VERSION, body.len(), &sha, None);
+    let (code, line) = update_fetch(&sb, &server.url("/feed.json"), None);
+    assert_eq!(code, Some(0));
+    assert_eq!(FetchReply::parse(&line), Some(FetchReply::UpToDate));
+    assert!(!sb.dir().join("pending").exists());
+
+    // A wrong hash: no file, not even a part.
+    server.feed("9.9.9", body.len(), &[7; 32], None);
+    let (_, line) = update_fetch(&sb, &server.url("/feed.json"), None);
+    assert_eq!(FetchReply::parse(&line), Some(FetchReply::Failed(9004)));
+    assert_eq!(pending_names(&sb), Vec::<String>::new());
+
+    // No feed there.
+    let (_, line) = update_fetch(&sb, &server.url("/missing.json"), None);
+    assert_eq!(FetchReply::parse(&line), Some(FetchReply::Failed(404)));
+
+    // A link to plain http anywhere but 127.0.0.1 is refused before anything connects.
+    server.feed(
+        "9.9.9",
+        body.len(),
+        &sha,
+        Some("http://example.invalid/setup.exe"),
+    );
+    let (_, line) = update_fetch(&sb, &server.url("/feed.json"), None);
+    assert_eq!(FetchReply::parse(&line), Some(FetchReply::Failed(9007)));
+
+    // A folder that isn't the install's: refused, and nothing written there.
+    server.feed("9.9.9", body.len(), &sha, None);
+    let elsewhere = sb.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let (_, line) = update_fetch(&sb, &server.url("/feed.json"), Some(&elsewhere));
+    assert_eq!(FetchReply::parse(&line), Some(FetchReply::Failed(9008)));
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+    // No feed in this build: off.
+    let (_, line) = update_fetch(&sb, "", None);
+    assert_eq!(FetchReply::parse(&line), Some(FetchReply::Failed(9009)));
+    assert_eq!(
+        server.hits("/setup.exe"),
+        1,
+        "downloaded only for the wrong hash"
+    );
+}
+
+/// The sandbox at 0.9.0, with this build's `nookery-ui.exe` waiting in `pending\` as the
+/// setup file for this version.
+fn update_waiting(sb: &Sandbox) -> PathBuf {
+    sb.install("0.9.0");
+    let pending = sb.dir().join("pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    let file = pending.join(format!("Nookery-Setup-{}.exe", setup::VERSION));
+    std::fs::copy(env!("CARGO_BIN_EXE_nookery-ui"), &file).unwrap();
+    file
+}
+
+fn apply_update(sb: &Sandbox, file: &Path, wait: u32, relaunch: bool) -> std::process::Output {
+    let mut command = Command::new(file);
+    command.args(["--apply-update", "--wait", &wait.to_string()]);
+    if relaunch {
+        command.arg("--relaunch");
+    }
+    command
+        .env("NOOKERY_SANDBOX", sb.path())
+        .env("NOOKERY_PAYLOAD", std::env::current_exe().unwrap())
+        .env("NOOKERY_APPLY_WINDOW", "off")
+        .env_remove("NOOKERY_FAKE_ELEVATED")
+        .output()
+        .expect("run the apply")
+}
+
+fn apply_update_waits_installs_and_relaunches() {
+    let sb = Sandbox::new();
+    let file = update_waiting(&sb);
+    // The exiting Nookery: a process that ends in about a second.
+    let mut exiting = Command::new("ping")
+        .args(["-n", "2", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = apply_update(&sb, &file, exiting.id(), true);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        exiting.try_wait().unwrap().is_some(),
+        "it waited for the old process"
+    );
+    assert_eq!(
+        sb.installed_version(),
+        Some(setup::VERSION.parse().unwrap())
+    );
+    assert_eq!(
+        std::fs::read(sb.dir().join(install::NOOKERY_UI_EXE)).unwrap(),
+        std::fs::read(&file).unwrap(),
+        "the setup file is the new nookery-ui.exe"
+    );
+    assert_eq!(sb.wait_for_starts(1).trim(), "start []", "a normal start");
+}
+
+fn apply_update_without_relaunch_starts_nothing() {
+    let sb = Sandbox::new();
+    let file = update_waiting(&sb);
+    let out = apply_update(&sb, &file, u32::MAX - 7, false);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        sb.installed_version(),
+        Some(setup::VERSION.parse().unwrap())
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(sb.stub_log(), "");
+}
+
+fn a_failed_apply_rolls_back_and_relaunches_the_old_version_saying_so() {
+    let sb = Sandbox::new();
+    let file = update_waiting(&sb);
+    let before = sb.snapshot();
+    // SAFETY: one thread; the apply process reads it.
+    unsafe { std::env::set_var("NOOKERY_SETUP_FAIL_AT", "2") };
+    let out = apply_update(&sb, &file, u32::MAX - 7, true);
+    unsafe { std::env::remove_var("NOOKERY_SETUP_FAIL_AT") };
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(sb.snapshot() == before, "rolled back");
+    assert_eq!(sb.installed_version(), Some("0.9.0".parse().unwrap()));
+    assert_eq!(
+        sb.wait_for_starts(1).trim(),
+        "start [--update-failed 9102]",
+        "the copying stage, with no Windows error"
+    );
 }
 
 // ---- the screens ---------------------------------------------------------------------------

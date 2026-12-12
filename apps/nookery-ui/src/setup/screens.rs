@@ -282,13 +282,7 @@ impl Inner {
     }
 
     fn show_progress(&self, p: Progress) {
-        let (step, progress) = match p {
-            Progress::Closing => ("Closing Nookery\u{2026}", 0.1),
-            Progress::Step(Step::Copying) => ("Copying Nookery\u{2026}", 0.35),
-            Progress::Step(Step::AddingToStart) => ("Adding it to Start\u{2026}", 0.7),
-            Progress::Step(Step::Registering) => ("Adding it to Start\u{2026}", 0.85),
-            Progress::Step(Step::Done) => ("Done", 1.0),
-        };
+        let (step, progress) = progress_words(p);
         self.ui.set_step(step.into());
         self.ui.set_progress(progress);
     }
@@ -647,6 +641,17 @@ fn count(n: usize) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }
 
+/// A job's step, in words, and how far along the bar it is.
+pub(crate) fn progress_words(p: Progress) -> (&'static str, f32) {
+    match p {
+        Progress::Closing => ("Closing Nookery\u{2026}", 0.1),
+        Progress::Step(Step::Copying) => ("Copying Nookery\u{2026}", 0.35),
+        Progress::Step(Step::AddingToStart) => ("Adding it to Start\u{2026}", 0.7),
+        Progress::Step(Step::Registering) => ("Adding it to Start\u{2026}", 0.85),
+        Progress::Step(Step::Done) => ("Done", 1.0),
+    }
+}
+
 /// Setup with its window: shows it centred on the monitor under the pointer, runs the event
 /// loop until setup is done, and returns the exit code. The renderer has been selected.
 pub fn run(setup: Setup) -> i32 {
@@ -679,7 +684,7 @@ pub fn run_uninstall(uninstall: Uninstall) -> i32 {
 
 /// Shows `ui` centred on the monitor under the pointer and runs the event loop until the flow
 /// quits it. False if the window couldn't be shown.
-fn show_and_wait(ui: &SetupWindow, sandbox: bool) -> bool {
+pub(crate) fn show_and_wait(ui: &SetupWindow, sandbox: bool) -> bool {
     ui.global::<Shell>().set_sandbox(sandbox);
     ui.global::<Shell>().set_scheme_override(scheme(sandbox));
     ui.global::<Theme>()

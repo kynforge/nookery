@@ -1,7 +1,7 @@
 //! Versions, what setup does given what's installed, and the update feed.
 
 use nookery_core::release::{
-    Feed, FeedError, SetupAction, Version, is_newer, parse_feed, setup_action,
+    Feed, FeedError, SetupAction, Version, is_newer, parse_feed, parse_feed_for, setup_action,
 };
 
 fn v(s: &str) -> Version {
@@ -268,4 +268,32 @@ fn the_built_in_feed_is_empty_unless_packed_with_one() {
     if option_env!("NOOKERY_FEED_URL").is_none() {
         assert_eq!(nookery_core::release::FEED_URL, "");
     }
+}
+
+#[test]
+fn a_loopback_http_link_is_only_for_a_development_builds_test_feed() {
+    let local = |url: &str| feed_json(&[("Url", url.into())]);
+    for url in [
+        "http://127.0.0.1:8123/Nookery-Setup-1.1.0.exe",
+        "http://127.0.0.1/x.exe",
+    ] {
+        assert!(parse_feed_for(&local(url), true).is_ok(), "{url}");
+        assert_eq!(parse_feed(&local(url)), Err(FeedError::NotHttps), "{url}");
+        assert_eq!(parse_feed_for(&local(url), false), Err(FeedError::NotHttps));
+    }
+    for url in [
+        "http://127.0.0.1.example.test/x.exe",
+        "http://localhost:8123/x.exe",
+        "http://127.0.0.2/x.exe",
+        "http://127.0.0.1:80@example.test/x.exe",
+        "http://example.test/x.exe",
+    ] {
+        assert_eq!(
+            parse_feed_for(&local(url), true),
+            Err(FeedError::NotHttps),
+            "{url}"
+        );
+    }
+    // https stays fine either way.
+    assert!(parse_feed_for(&feed_json(&[]), true).is_ok());
 }

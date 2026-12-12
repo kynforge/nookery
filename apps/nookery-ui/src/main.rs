@@ -75,6 +75,12 @@ fn run() -> i32 {
     match setup::mode(&raw, &exe_name) {
         Some(setup::Mode::Setup { silent }) => return run_setup(silent),
         Some(setup::Mode::Uninstall { silent, from }) => return run_uninstall(silent, from),
+        Some(setup::Mode::UpdateFetch { dir, .. }) => {
+            return setup::fetch::run_and_answer(&dir);
+        }
+        Some(setup::Mode::ApplyUpdate { wait, relaunch }) => {
+            return setup::apply::run(wait, relaunch, select_renderer);
+        }
         None => {}
     }
     install_panic_hook();
