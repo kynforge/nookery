@@ -826,7 +826,7 @@ fn an_older_version_updates_closing_and_restarting_nookery() {
         flow.window()
             .get_page()
             .body
-            .contains("1.0.0-rc.1 is installed"),
+            .contains(&format!("{} is installed", env!("CARGO_PKG_VERSION"))),
     );
     // Untouched: the data folder's bytes and time, and the Run value.
     assert_eq!(
