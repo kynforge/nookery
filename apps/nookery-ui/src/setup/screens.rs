@@ -697,7 +697,13 @@ pub(crate) fn show_and_wait(ui: &SetupWindow, sandbox: bool) -> bool {
     let hwnd = crate::windows::hwnd(ui.window());
     if let Some(hwnd) = hwnd {
         round_corners(hwnd);
+        // The uninstaller's copy in %TEMP% was allowed the foreground by the process that
+        // started it; without asking, it can open behind Installed apps, where Enter and Esc
+        // never reach it.
+        // SAFETY: a live HWND.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
     }
+    ui.invoke_focus_keys();
     // The loops run only while the window has the focus; a change is set only when it
     // happens, so an idle window still draws nothing.
     let focus = Timer::default();

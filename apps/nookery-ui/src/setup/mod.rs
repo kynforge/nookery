@@ -356,7 +356,14 @@ impl Setup {
         let lock = if job != Job::Install || was_running {
             progress(Progress::Closing);
             match instance::close_running(&self.instance, CLOSE_WAIT) {
-                Ok(Some(lock)) => Some(lock),
+                // It lets go of the lock before it has exited: its exe stays in use until then.
+                Ok(Some(lock)) => {
+                    let exe = places.dir().join(install::NOOKERY_EXE);
+                    if !install::running::wait_for_exit(&exe, install::running::EXIT_WAIT) {
+                        return Err(Failure::NotClosed);
+                    }
+                    Some(lock)
+                }
                 Ok(None) => return Err(Failure::NotClosed),
                 Err(e) => return Err(Failure::Failed(code(Stage::Closing, &e))),
             }
@@ -367,20 +374,23 @@ impl Setup {
         #[cfg(debug_assertions)]
         install::files::fail_rename_for_tests(self.fail_rename_at);
         let stage = Cell::new(Stage::Copying);
-        let installed = install::install(
-            &places,
-            &self.payload.as_payload(),
-            &self.version,
-            &mut |step| {
-                match step {
-                    Step::Copying => stage.set(Stage::Copying),
-                    Step::AddingToStart => stage.set(Stage::AddingToStart),
-                    Step::Registering => stage.set(Stage::Registering),
-                    Step::Done => {}
-                }
-                progress(Progress::Step(step));
-            },
-        );
+        // A file still in use (a process just gone, a scanner) gets a few more tries.
+        let installed = install::running::retry_in_use(|| {
+            install::install(
+                &places,
+                &self.payload.as_payload(),
+                &self.version,
+                &mut |step| {
+                    match step {
+                        Step::Copying => stage.set(Stage::Copying),
+                        Step::AddingToStart => stage.set(Stage::AddingToStart),
+                        Step::Registering => stage.set(Stage::Registering),
+                        Step::Done => {}
+                    }
+                    progress(Progress::Step(step));
+                },
+            )
+        });
         #[cfg(debug_assertions)]
         install::files::fail_rename_for_tests(None);
 

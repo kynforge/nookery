@@ -213,8 +213,15 @@ impl Uninstall {
             return Err("8.0".into());
         }
         let places = self.places().map_err(|e| format!("8.{}", os_code(&e)))?;
+        // The release closed a running Nookery, which lets go of its lock before it has
+        // exited: its exe can't be moved until it has. Then a file still in use gets a few
+        // more tries.
+        let _ = install::running::wait_for_exit(
+            &places.dir().join(NOOKERY_EXE),
+            install::running::EXIT_WAIT,
+        );
         let parked = self.park_installed_ui(&places);
-        if let Err(e) = install::remove(&places, &mut |_| {}) {
+        if let Err(e) = install::running::retry_in_use(|| install::remove(&places, &mut |_| {})) {
             if let Some((from, to)) = parked {
                 let _ = std::fs::rename(to, from);
             }
@@ -331,7 +338,16 @@ pub fn hop(silent: bool) -> i32 {
             .ok()
             .and_then(|status| status.code())
             .unwrap_or(exit::FAILED),
-        Ok(_) => exit::OK,
+        Ok(child) => {
+            // Kept until the copy's window is up (at most 5 s): the foreground it was allowed
+            // is this process's to give, and lapses if this one has already gone.
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the child's own handle, live while `child` is.
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitForInputIdle(child.as_raw_handle(), 5000)
+            };
+            exit::OK
+        }
         Err(_) => {
             eprintln!("The uninstaller couldn't start its copy in %TEMP%, so nothing was changed.");
             exit::FAILED

@@ -1077,6 +1077,10 @@ export component SetupWindow inherits NookeryWindow {
         root.intro-done = false;
         intro-timer.restart();
     }
+    // Once the window is up: the keys have the focus, so Enter is the default button.
+    public function focus-keys() {
+        keys.focus();
+    }
     function screen-changed() {
         // Enter and Esc work at once on every screen, with no click first.
         keys.focus();

@@ -214,6 +214,10 @@ fn main() {
                 "a_running_nookery_is_closed_first",
                 a_running_nookery_is_closed_first,
             ),
+            (
+                "removing_waits_for_a_closed_nookery_that_is_slow_to_exit",
+                removing_waits_for_a_closed_nookery_that_is_slow_to_exit,
+            ),
             ("keep_nookery_changes_nothing", keep_nookery_changes_nothing),
             ("silent_uninstall_exit_codes", silent_uninstall_exit_codes),
             (
@@ -279,6 +283,7 @@ fn main() {
 
 /// Copied as `nookery.exe`: records its start, and with `NOOKERY_STUB_HOLD` holds the
 /// sandbox's lock as a running Nookery does until it's asked to exit (or a minute passes).
+/// With `NOOKERY_STUB_SLOW_EXIT_MS` it then takes that long more to exit, as a real one can.
 fn stub() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let log = std::env::var_os("NOOKERY_STUB_LOG").map(PathBuf::from);
@@ -311,6 +316,12 @@ fn stub() {
         let _ = exit.recv_timeout(Duration::from_secs(60));
         drop(held);
         note("exit");
+        if let Some(ms) = std::env::var("NOOKERY_STUB_SLOW_EXIT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
     }
 }
 
@@ -716,10 +727,12 @@ fn an_older_version_updates_closing_and_restarting_nookery() {
         .modified()
         .unwrap();
 
-    // The old version, running.
+    // The old version, running, and slow to exit once it has let go of its lock, as a real
+    // one can be: the update waits for it.
     let name = instance::sandbox_name(sb.path());
     let mut running = Command::new(sb.dir().join(install::NOOKERY_EXE))
         .env("NOOKERY_STUB_HOLD", "1")
+        .env("NOOKERY_STUB_SLOW_EXIT_MS", "2500")
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1527,6 +1540,49 @@ fn a_running_nookery_is_closed_first() {
     for item in desk.all() {
         assert!(!hider::is_hidden(item));
     }
+}
+
+fn removing_waits_for_a_closed_nookery_that_is_slow_to_exit() {
+    use nookery_ui::setup::uninstall::{Outcome, Released};
+    let sb = Sandbox::new();
+    sb.install("0.9.0");
+    // Running from the install folder, then closed as the release closes it: it lets go of
+    // its lock at once but exits only 2.5 s later, and until then the folder can't move.
+    let name = instance::sandbox_name(sb.path());
+    let mut running = Command::new(sb.dir().join(install::NOOKERY_EXE))
+        .env("NOOKERY_STUB_HOLD", "1")
+        .env("NOOKERY_STUB_SLOW_EXIT_MS", "2500")
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !instance::is_running(&name) {
+        assert!(Instant::now() < deadline, "the stub never took the lock");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(
+        instance::close_running(&name, Duration::from_secs(10))
+            .unwrap()
+            .expect("the stub closes"),
+    );
+    assert!(running.try_wait().unwrap().is_none(), "not exited yet");
+
+    let uninstall = Uninstall {
+        sandbox: Some(sb.path().to_path_buf()),
+        park: None,
+    };
+    let released = Released {
+        shown: 0,
+        shared_left: 0,
+        journal_reset: false,
+        journal_empty: true,
+        outcome: Outcome::Everything,
+        code: 0,
+    };
+    if let Err(code) = uninstall.remove(&released, false) {
+        panic!("Error {code}");
+    }
+    assert!(running.try_wait().unwrap().is_some(), "waited for it");
+    assert!(!sb.dir().exists());
 }
 
 fn keep_nookery_changes_nothing() {
