@@ -867,3 +867,18 @@ fn release_all_without_a_sandbox_changes_nothing() {
     assert_eq!(status.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&status.stdout).contains(r#""Outcome":"Failed""#));
 }
+
+#[test]
+fn a_journal_set_aside_as_unreadable_means_the_journal_isnt_empty() {
+    let sb = sandbox();
+    let a = file(&sb, "user", "a.txt");
+    hidden_in_a_nook(&sb, &[&a]);
+    // An earlier journal, unreadable and set aside: it may still list hidden items.
+    fs::write(data(&sb, "hidden.json.bad"), "{ not json").unwrap();
+
+    let (code, lines) = report(&sb, None);
+    assert_eq!(code, Some(0));
+    assert_eq!(lines[1]["Outcome"], "Everything");
+    assert_eq!(lines[1]["JournalEmpty"], false);
+    assert!(!hider::is_hidden(&a));
+}

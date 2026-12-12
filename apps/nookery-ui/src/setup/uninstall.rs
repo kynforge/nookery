@@ -28,6 +28,7 @@
 //! moved, not deleted), where it goes with the rest; on a failure it's moved back.
 
 use super::dev_rules;
+use nookery_core::journal::HiddenJournal;
 use nookery_win::child;
 use nookery_win::install::{self, NOOKERY_EXE, NOOKERY_UI_EXE, Places};
 use serde::Deserialize;
@@ -222,9 +223,9 @@ impl Uninstall {
         let settings = settings
             && released.outcome == Outcome::Everything
             && released.journal_empty
-            && self
-                .data_dir()
-                .is_ok_and(|data| !data.exists() || std::fs::remove_dir_all(&data).is_ok());
+            && self.data_dir().is_ok_and(|data| {
+                !data.exists() || (journal_gone(&data) && std::fs::remove_dir_all(&data).is_ok())
+            });
         Ok(Removed { settings })
     }
 }
@@ -244,6 +245,28 @@ impl Uninstall {
         let _ = std::fs::remove_file(&to);
         std::fs::rename(&from, &to).ok()?;
         Some((from, to))
+    }
+}
+
+/// Whether the data folder `data` holds no record of anything hidden: `hidden.json` absent or
+/// readable with no records, and no other `hidden.json…` file (a `hidden.json.bad` set aside
+/// as unreadable, a leftover from a save) that could still list hidden items. Anything in
+/// doubt keeps the folder.
+pub fn journal_gone(data: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(data) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if name.starts_with("hidden.json") && name != "hidden.json" {
+            return false;
+        }
+    }
+    match std::fs::read(data.join("hidden.json")) {
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+        Ok(bytes) => serde_json::from_slice::<Option<HiddenJournal>>(&bytes)
+            .is_ok_and(|j| j.is_none_or(|j| j.entries.is_empty())),
     }
 }
 
@@ -286,8 +309,7 @@ pub fn hop(silent: bool) -> i32 {
         let from = me
             .parent()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        let folder = std::env::temp_dir().join(format!("{TEMP_FOLDER}-{}", std::process::id()));
-        std::fs::create_dir_all(&folder)?;
+        let folder = make_temp_folder(&std::env::temp_dir())?;
         let copy = folder.join(NOOKERY_UI_EXE);
         std::fs::copy(&me, &copy)?;
         let mut command = std::process::Command::new(&copy);
@@ -317,9 +339,61 @@ pub fn hop(silent: bool) -> i32 {
     }
 }
 
+/// Makes a new folder `Nookery-uninstall-<pid>-<random>` in `temp`: never one that's there
+/// already (a few names are tried), and never a link to somewhere else.
+pub fn make_temp_folder(temp: &Path) -> io::Result<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    for _ in 0..8 {
+        let mut random = std::collections::hash_map::RandomState::new().build_hasher();
+        random.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        let folder = temp.join(format!(
+            "{TEMP_FOLDER}-{}-{:016x}",
+            std::process::id(),
+            random.finish()
+        ));
+        match std::fs::create_dir(&folder) {
+            Ok(()) => {
+                if is_link(&folder) {
+                    return Err(io::Error::other("the new folder is a link"));
+                }
+                return Ok(folder);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+/// Whether `path` is a reparse point (a junction or a link), or can't be looked at.
+fn is_link(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    std::fs::symlink_metadata(path).map_or(true, |m| {
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    })
+}
+
+/// The arguments for `cmd.exe` that wait two seconds, then delete `folder`; None for a path
+/// `cmd` could read as anything but a path (`%`, `^`, `!` or `"` in it).
+pub fn self_delete_command(folder: &Path) -> Option<String> {
+    let text = folder.to_str()?;
+    if text.contains(['%', '^', '!', '"']) || text.is_empty() {
+        return None;
+    }
+    Some(format!(
+        r#"/d /c ping -n 3 127.0.0.1 > nul & rmdir /s /q "{text}""#
+    ))
+}
+
 /// Step 5, at the temp copy's exit: when this exe runs from `%TEMP%\Nookery-uninstall-<n>\`,
 /// starts a hidden `cmd.exe` that waits two seconds for this process to end, then deletes the
-/// folder. Anything else is left alone.
+/// folder. Anything else is left alone: a folder that's a link, or whose path `cmd` would
+/// read as more than a path ([`self_delete_command`]), stays for Storage Sense.
 pub fn clean_up_temp_copy() {
     let Some(folder) = std::env::current_exe()
         .ok()
@@ -334,23 +408,88 @@ pub fn clean_up_temp_copy() {
     let Some(parent) = folder.parent() else {
         return;
     };
-    if !named || !same_folder(parent, &std::env::temp_dir()) {
+    if !named || !same_folder(parent, &std::env::temp_dir()) || is_link(&folder) {
         return;
     }
+    let Some(arguments) = self_delete_command(&folder) else {
+        return;
+    };
     let cmd = std::env::var_os("SystemRoot")
         .map(|root| PathBuf::from(root).join(r"System32\cmd.exe"))
         .unwrap_or_else(|| PathBuf::from("cmd.exe"));
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new(cmd)
-        .raw_arg(format!(
-            r#"/d /c ping -n 3 127.0.0.1 > nul & rmdir /s /q "{}""#,
-            folder.display()
-        ))
+        .raw_arg(arguments)
         .current_dir(parent)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_self_delete_refuses_paths_cmd_would_read_otherwise() {
+        let ok = Path::new(r"C:\Users\a b\AppData\Local\Temp\Nookery-uninstall-1-ab");
+        assert_eq!(
+            self_delete_command(ok).unwrap(),
+            r#"/d /c ping -n 3 127.0.0.1 > nul & rmdir /s /q "C:\Users\a b\AppData\Local\Temp\Nookery-uninstall-1-ab""#
+        );
+        for bad in [
+            r"C:\Users\%USERNAME%\Temp\Nookery-uninstall-1",
+            r"C:\Users\a^b\Temp\Nookery-uninstall-1",
+            r"C:\Users\a!b!\Temp\Nookery-uninstall-1",
+            r#"C:\Users\a" & del x & "\Temp\Nookery-uninstall-1"#,
+        ] {
+            assert_eq!(self_delete_command(Path::new(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_hop_folder_is_always_new_and_never_a_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = make_temp_folder(temp.path()).unwrap();
+        let b = make_temp_folder(temp.path()).unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        let name = a.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(name.starts_with(&format!("Nookery-uninstall-{}-", std::process::id())));
+        assert!(!is_link(&a));
+        // A junction is a link.
+        let junction = temp.path().join("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&a)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(is_link(&junction));
+    }
+
+    #[test]
+    fn the_journal_is_gone_only_when_nothing_could_still_list_hidden_items() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        assert!(journal_gone(d), "no journal at all");
+        std::fs::write(d.join("hidden.json"), r#"{"Entries":{},"Ids":{}}"#).unwrap();
+        assert!(journal_gone(d), "an empty journal");
+        std::fs::write(d.join("hidden.json"), "null").unwrap();
+        assert!(journal_gone(d), "null, as an empty journal");
+        std::fs::write(d.join("hidden.json.bad"), "{ not json").unwrap();
+        assert!(!journal_gone(d), "a journal set aside as unreadable");
+        std::fs::remove_file(d.join("hidden.json.bad")).unwrap();
+        std::fs::write(d.join("hidden.json"), "{ not json").unwrap();
+        assert!(!journal_gone(d), "an unreadable journal");
+        assert!(
+            !journal_gone(&d.join("missing")),
+            "a folder that can't be read"
+        );
+    }
 }

@@ -194,6 +194,10 @@ fn main() {
                 ticking_remove_settings_removes_the_data_folder_after_a_complete_release,
             ),
             (
+                "settings_stay_while_an_unreadable_journal_is_left",
+                settings_stay_while_an_unreadable_journal_is_left,
+            ),
+            (
                 "a_declined_prompt_stops_at_still_hidden_then_try_again_finishes",
                 a_declined_prompt_stops_at_still_hidden_then_try_again_finishes,
             ),
@@ -1319,6 +1323,23 @@ fn ticking_remove_settings_removes_the_data_folder_after_a_complete_release() {
     assert!(!desk.data().exists(), "the data folder is gone");
     assert!(desk.sb.path().join("user").is_dir(), "nothing else");
     assert!(flow.window().get_remove_settings());
+    assert_eq!(flow.exit_code(), 0);
+}
+
+fn settings_stay_while_an_unreadable_journal_is_left() {
+    let desk = Desk::new(2, 0, b"nookery-ui.exe, for the tests");
+    // A journal set aside as unreadable: it may still list hidden items.
+    std::fs::write(desk.data().join("hidden.json.bad"), "{ not json").unwrap();
+    let flow = open_uninstall(&desk);
+    press(&flow, "Also remove my Nookery settings");
+    press(&flow, "Uninstall");
+    wait_until(&flow, SetupScreen::Uninstalled);
+    desk.assert_removed();
+    assert!(
+        desk.data().join("hidden.json.bad").exists(),
+        "the data folder stays"
+    );
+    assert!(!flow.window().get_remove_settings(), "and says so");
     assert_eq!(flow.exit_code(), 0);
 }
 

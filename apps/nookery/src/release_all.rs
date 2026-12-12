@@ -268,7 +268,8 @@ fn release(plan: &dyn Fn(usize, usize)) -> std::io::Result<(Outcome, Counts)> {
     // an empty journal.
     let journal_empty = json_file::load(&journal_file, HiddenJournal::empty, &|_| {})
         .is_ok_and(|j| j.entries.is_empty())
-        && left == 0;
+        && left == 0
+        && !set_aside_journal(&data);
     let counts = Counts {
         shown: hidden.saturating_sub(left),
         shared_left,
@@ -284,6 +285,21 @@ fn release(plan: &dyn Fn(usize, usize)) -> std::io::Result<(Outcome, Counts)> {
         Outcome::Failed
     };
     Ok((outcome, counts))
+}
+
+/// Whether the data folder holds a `hidden.json…` file besides the journal (a
+/// `hidden.json.bad` set aside as unreadable, say): it may still list hidden items, so the
+/// journal doesn't count as empty. A folder that can't be read counts as holding one.
+fn set_aside_journal(data: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(data) else {
+        return true;
+    };
+    entries.into_iter().any(|e| {
+        e.map_or(true, |e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            name.starts_with("hidden.json") && name != "hidden.json"
+        })
+    })
 }
 
 /// Runs the admin helper and waits for its answer.
