@@ -55,6 +55,7 @@ use crate::commands::{
     TidyPlan, WindowRequest,
 };
 use crate::menus::{self, ItemCommand, NookCommand, TrayCommand};
+use crate::stats_host::StatsHost;
 use crate::tray::{self, Tray};
 use crate::ui_host::{self, UiEvent, UiHost};
 use crate::updates::{self, Updates};
@@ -712,6 +713,8 @@ pub struct App {
     quick_hide: Option<QuickHide>,
     /// Log lines from quick-hide's thread, written on this one.
     quick_hide_log: (mpsc::Sender<LogLine>, mpsc::Receiver<LogLine>),
+    /// The always-on-top stats nook's process, while it shows.
+    stats: StatsHost,
     windows: HashMap<String, Shown>,
     desktop_watcher: Option<DesktopWatcher>,
     changes: mpsc::Receiver<DesktopChange>,
@@ -933,6 +936,7 @@ impl App {
                 keep_tidy,
                 quick_hide: None,
                 quick_hide_log: mpsc::channel(),
+                stats: StatsHost::new(&data),
                 windows: HashMap::new(),
                 desktop_watcher: None,
                 changes,
@@ -989,6 +993,7 @@ impl App {
         self.repair_start_with_windows();
         self.turn_on_start_with_windows_once();
         self.start_updates(update_failed);
+        self.stats.start_if_on();
     }
 
     /// Schedules the first update check. A failed install counts (after two, the waiting
@@ -2476,6 +2481,10 @@ impl App {
                 });
                 return;
             }
+            TrayCommand::StatsNook => {
+                self.stats.toggle();
+                return;
+            }
             TrayCommand::RestartToUpdate => Command::RestartToUpdate,
             TrayCommand::Exit => Command::Exit,
         });
@@ -3094,6 +3103,7 @@ impl App {
         self.windows.clear();
         self.before_tidy = None;
         self.tray.remove();
+        self.stats.stop();
         unsafe { PostQuitMessage(0) };
     }
 
@@ -3419,13 +3429,14 @@ fn show_tray_menu(hwnd: HWND) {
     let Some(app) = app() else {
         return;
     };
-    let (hidden, update_ready) = match app.try_borrow() {
-        Ok(a) if !a.closed => (a.hidden, a.updates.ready().is_some()),
+    let (hidden, update_ready, stats_on) = match app.try_borrow_mut() {
+        Ok(mut a) if !a.closed => (a.hidden, a.updates.ready().is_some(), a.stats.is_on()),
         _ => return,
     };
     let mut at = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut at) };
-    let Some(command) = menus::show(&menus::tray_menu(hidden, update_ready), hwnd, at) else {
+    let Some(command) = menus::show(&menus::tray_menu(hidden, stats_on, update_ready), hwnd, at)
+    else {
         return;
     };
     if let Ok(mut a) = app.try_borrow_mut()
@@ -3597,7 +3608,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         }
         #[cfg(debug_assertions)]
         test_messages::TRAY_MENU => {
-            let menu = menus::tray_menu(a.hidden, a.updates.ready().is_some());
+            let menu = menus::tray_menu(a.hidden, a.stats.is_on(), a.updates.ready().is_some());
             let labels: Vec<String> = menu
                 .iter()
                 .map(|e| match e {

@@ -10,6 +10,7 @@ mod log;
 mod menus;
 mod places;
 mod release_all;
+mod stats_host;
 mod tray;
 mod ui_host;
 mod updates;
@@ -50,6 +51,24 @@ fn main() -> ExitCode {
         let v2 = nookery_win::displays::is_per_monitor_v2();
         println!("{}", if v2 { "per-monitor-v2" } else { "other" });
         return ExitCode::SUCCESS;
+    }
+
+    // The always-on-top stats nook, in a process of its own (started by the running copy).
+    if args.first().map(String::as_str) == Some(nookery_win::stats::VERB) {
+        if places::dev_rules() && !places::is_sandbox() {
+            return exit_code(1);
+        }
+        let Ok(dir) = places::data_dir() else {
+            return exit_code(1);
+        };
+        let path = dir.join(nookery_core::stats::FILE_NAME);
+        return exit_code(nookery_win::stats::run(&path, &|m| log::line(m)));
+    }
+    // Prints which processes present how often, to check the frame rate (needs admin or
+    // Performance Log Users, and a console: run from a terminal).
+    if args.first().map(String::as_str) == Some(nookery_win::stats::PROBE_VERB) {
+        let secs = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
+        return exit_code(nookery_win::stats::probe(secs));
     }
 
     let code = match args.first().map(String::as_str) {

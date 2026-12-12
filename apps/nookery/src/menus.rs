@@ -308,14 +308,21 @@ pub enum TrayCommand {
     Settings,
     /// Settings' About page (Slint's licence asks for an About screen reached from here).
     About,
+    /// Shows or hides the always-on-top stats nook.
+    StatsNook,
     /// Shown only while an update waits: installs it and starts Nookery again.
     RestartToUpdate,
     Exit,
 }
 
 /// `TrayIcon`'s menu. Settings is drawn bold: a left-click on the icon opens it.
-/// `update_ready`: an update waits, so "Restart to update" shows above Exit.
-pub fn tray_menu(nooks_hidden: bool, update_ready: bool) -> Vec<Entry<TrayCommand>> {
+/// `stats_on`: the stats nook shows (checked). `update_ready`: an update waits, so "Restart
+/// to update" shows above Exit.
+pub fn tray_menu(
+    nooks_hidden: bool,
+    stats_on: bool,
+    update_ready: bool,
+) -> Vec<Entry<TrayCommand>> {
     let mut menu = vec![
         item("New nook", TrayCommand::NewNook, false),
         item("New folder view…", TrayCommand::NewFolderView, false),
@@ -330,6 +337,7 @@ pub fn tray_menu(nooks_hidden: bool, update_ready: bool) -> Vec<Entry<TrayComman
             TrayCommand::ToggleHidden,
             false,
         ),
+        item("Stats nook", TrayCommand::StatsNook, stats_on),
         Entry::Item {
             label: "Settings".to_owned(),
             command: TrayCommand::Settings,
@@ -712,28 +720,34 @@ mod tests {
     #[test]
     fn the_tray_menu_names_hide_or_show() {
         assert_eq!(
-            labels(&tray_menu(false, false)),
+            labels(&tray_menu(false, false, false)),
             [
                 "New nook",
                 "New folder view…",
                 "Tidy my desktop…",
                 "-",
                 "Hide nooks",
+                "Stats nook",
                 "Settings",
                 "About Nookery",
                 "-",
                 "Exit"
             ]
         );
-        assert_eq!(bold(&tray_menu(false, false)), ["Settings"]);
-        assert_eq!(labels(&tray_menu(true, false))[4], "Show nooks");
+        assert_eq!(bold(&tray_menu(false, false, false)), ["Settings"]);
+        assert_eq!(labels(&tray_menu(true, false, false))[4], "Show nooks");
+        assert_eq!(
+            checked(&tray_menu(false, true, false)),
+            [TrayCommand::StatsNook]
+        );
+        assert!(checked(&tray_menu(false, false, false)).is_empty());
     }
 
     #[test]
     fn restart_to_update_shows_above_exit_only_while_an_update_waits() {
-        let menu = labels(&tray_menu(false, true));
+        let menu = labels(&tray_menu(false, false, true));
         assert_eq!(menu[menu.len() - 2..], ["Restart to update", "Exit"]);
-        assert!(!labels(&tray_menu(false, false)).contains(&"Restart to update".to_owned()));
+        assert!(!labels(&tray_menu(false, false, false)).contains(&"Restart to update".to_owned()));
     }
 
     #[test]
