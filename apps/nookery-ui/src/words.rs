@@ -158,7 +158,7 @@ pub fn tidy_plan_body(loose: usize, welcome: bool) -> String {
     format!(
         "{}Nookery will sort your {loose} desktop item{} like this:",
         if welcome {
-            "Nookery keeps your desktop tidy in labelled glass panels that sit on the desktop, under your windows. "
+            "Nookery keeps your desktop tidy in labeled glass panels that sit on the desktop, under your windows. "
         } else {
             ""
         },
@@ -171,7 +171,7 @@ pub fn already_tidy_body(welcome: bool) -> String {
     format!(
         "{}Your desktop is already tidy: everything on it is in a nook. Make an empty nook and drag things into it any time.",
         if welcome {
-            "Nookery keeps your desktop tidy in labelled glass panels. "
+            "Nookery keeps your desktop tidy in labeled glass panels. "
         } else {
             ""
         }

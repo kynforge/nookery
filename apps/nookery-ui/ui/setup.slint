@@ -1157,7 +1157,7 @@ export component SetupWindow inherits NookeryWindow {
                 body: "Glass nooks that keep your desktop tidy.",
                 alert: s == SetupScreen.welcome-old-nooks ? "Clearpane Nooks 0.1.4 is installed. Nookery will wait until you uninstall it." : "",
                 note: s == SetupScreen.installing ? "" : "Installs just for you, in a second. No admin needed.",
-                link: "Licence and notices",
+                link: "License and notices",
                 art: s == SetupScreen.installing ? SetupArt.filling : SetupArt.scene,
                 progress: s == SetupScreen.installing ? SetupProgress.steps : SetupProgress.none,
                 primary: "Install",
@@ -1242,7 +1242,7 @@ export component SetupWindow inherits NookeryWindow {
         }
         if s == SetupScreen.licence {
             return {
-                heading: "Licence and notices",
+                heading: "License and notices",
                 licence: true,
                 art: SetupArt.scene,
                 primary: "Back",

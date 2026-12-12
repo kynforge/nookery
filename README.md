@@ -53,3 +53,7 @@ and the checksums to `dist\<version>\`.
 
 A debug build runs only when `NOOKERY_SANDBOX` names a folder for it. It then works on a
 test desktop in that folder, never on your real one.
+
+## License
+
+MIT, see LICENSE. Third-party licenses are in THIRD-PARTY-NOTICES.txt.

@@ -793,7 +793,7 @@ pub fn tidy_row((title, count, tint): &(String, usize, Argb)) -> ui::TidyRow {
 /// `THIRD-PARTY-NOTICES.txt` (written by `tools/notices`), built in.
 pub const NOTICES: &str = include_str!("../../../THIRD-PARTY-NOTICES.txt");
 
-/// Settings' third-party licences page (About's "Third-party licences").
+/// Settings' third-party licences page (About's "Third-party licenses").
 pub const LICENCES: &str = "licences";
 
 /// One package in the notices: its name, version and licence, and the section with its text.
@@ -818,7 +818,7 @@ pub fn notices(file: &str) -> (Vec<Notice>, Vec<String>) {
         if !is_rule(line, '=') {
             continue;
         }
-        let licence = lines.next().and_then(|l| l.strip_prefix("Licence: "));
+        let licence = lines.next().and_then(|l| l.strip_prefix("License: "));
         let names = lines.next().and_then(|l| l.strip_prefix("Packages: "));
         let (Some(licence), Some(names)) = (licence, names) else {
             continue;
@@ -859,15 +859,15 @@ pub fn licence_row(n: &Notice) -> ui::LicenceRow {
     }
 }
 
-/// Setup's "Licence and notices" view: Nookery's own licence, then each package and its
+/// Setup's "License and notices" view: Nookery's own licence, then each package and its
 /// licence by name. The texts themselves are in `THIRD-PARTY-NOTICES.txt` in the install
 /// folder (one long text is slow in the software renderer).
 pub fn setup_licence_text() -> String {
     let (packages, _) = notices(NOTICES);
     let mut out = String::from(
-        "Nookery is free software under the MIT licence.\n\n\
-         It is built from these open-source packages, each under its own licence. Their full \
-         licence texts are in THIRD-PARTY-NOTICES.txt in Nookery's folder, and in Settings › \
+        "Nookery is free software under the MIT license.\n\n\
+         It is built from these open-source packages, each under its own license. Their full \
+         license texts are in THIRD-PARTY-NOTICES.txt in Nookery's folder, and in Settings › \
          About.\n\n",
     );
     for p in &packages {

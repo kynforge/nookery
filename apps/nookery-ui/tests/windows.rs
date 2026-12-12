@@ -981,7 +981,7 @@ fn settings_third_party_licences_list_every_package_and_open_to_their_text() {
     let (windows, w, _) = settings_with(two_nooks());
     let model = w.global::<SettingsModel>();
     click(&w, "About");
-    click(&w, "Third-party licences");
+    click(&w, "Third-party licenses");
     assert_eq!(model.get_page(), "licences");
     // Every package the file names, counted from its "Packages:" lines.
     let named: usize = present::NOTICES
@@ -1811,7 +1811,7 @@ fn nook_page_arrows_in_the_colour_and_look_rows_coalesce() {
     }
     assert_eq!(find(&w, "Violet").accessible_checked(), Some(true));
     assert_eq!(
-        find(&w, "Colour").accessible_value().as_deref(),
+        find(&w, "Color").accessible_value().as_deref(),
         Some("Violet")
     );
     assert!(sent.borrow().is_empty());
@@ -1834,7 +1834,7 @@ fn nook_page_arrows_in_the_colour_and_look_rows_coalesce() {
     click(&w, "Aurora gradient");
     assert_eq!(sent.borrow().len(), 3);
     assert_eq!(
-        find(&w, "Colour").accessible_value().as_deref(),
+        find(&w, "Color").accessible_value().as_deref(),
         Some("Aurora gradient")
     );
     // Quiet: the timers have stopped.
@@ -2110,7 +2110,7 @@ fn welcome_sends_welcomed_once_however_it_closes() {
     assert!(
         w.global::<TidyModel>()
             .get_body()
-            .starts_with("Nookery keeps your desktop tidy in labelled glass panels that sit")
+            .starts_with("Nookery keeps your desktop tidy in labeled glass panels that sit")
     );
     assert!(control(&w, "Start with an empty nook").is_some());
     close(&windows, Kind::Welcome);

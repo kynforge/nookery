@@ -2290,7 +2290,7 @@ impl App {
         match result {
             Ok(true) => {}
             Ok(false) | Err(CANCELLED) => {
-                log::line("Delete cancelled: the items stay where they were.")
+                log::line("Delete canceled: the items stay where they were.")
             }
             // The client has logged the failure's code (with no path).
             Err(code) => self.notify("Couldn't delete that", &tray::error_text(code)),

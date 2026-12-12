@@ -940,7 +940,7 @@ fn a_cancelled_delete_leaves_the_item_in_its_nook_hidden_again() {
 
     assert!(
         eventually(Duration::from_secs(15), || log_text(&sb)
-            .contains("Delete cancelled")),
+            .contains("Delete canceled")),
         "{}",
         log_text(&sb)
     );

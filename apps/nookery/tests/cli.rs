@@ -460,7 +460,7 @@ fn the_built_exe_says_it_is_nookery_and_its_version() {
             "nookery.exe",
             // The installer's Installed apps entry names the same publisher.
             nookery_win::install::PUBLISHER,
-            "© 2026 Matt Kynaston. MIT licence.",
+            "© 2026 Matt Kynaston. MIT license.",
         ]
     );
     // The app icon, then the tray's two glyphs.

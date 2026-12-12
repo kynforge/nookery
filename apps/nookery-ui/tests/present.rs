@@ -344,14 +344,14 @@ fn the_notices_file_reads_back_as_every_package_and_its_text() {
         "intro",
         "",
         rule,
-        "Licence: MIT",
+        "License: MIT",
         "Packages: zeta 1.0.0, alpha 0.2.1",
         line,
         "",
         "MIT text",
         "",
         rule,
-        "Licence: LicenseRef-Slint-Royalty-free-2.0",
+        "License: LicenseRef-Slint-Royalty-free-2.0",
         "Packages: slint 1.19.1",
         line,
         "",
@@ -387,7 +387,7 @@ fn the_notices_file_reads_back_as_every_package_and_its_text() {
     assert!(packages.iter().any(|p| p.name == "slint"));
     assert!(packages.iter().any(|p| p.name == "windows-sys"));
     let setup = present::setup_licence_text();
-    assert!(setup.contains("MIT licence") && setup.contains("THIRD-PARTY-NOTICES.txt"));
+    assert!(setup.contains("MIT license") && setup.contains("THIRD-PARTY-NOTICES.txt"));
     assert!(setup.contains("slint 1.19.1 (LicenseRef-Slint-Royalty-free-2.0)"));
 }
 

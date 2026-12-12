@@ -174,7 +174,7 @@ pub fn nook_menu(nook: &Nook) -> Vec<Entry<NookCommand>> {
             .into_iter()
             .map(|g| item(gradient_name(g), C::Gradient(g), nook.gradient == Some(g))),
     );
-    menu.push(sub("Colour", colours));
+    menu.push(sub("Color", colours));
     menu.push(sub(
         "Look",
         Look::ALL
@@ -524,7 +524,7 @@ mod tests {
                 "-",
                 "Icon size",
                 "Sort by",
-                "Colour",
+                "Color",
                 "Look",
                 "Keep tidy",
                 "-",
@@ -549,7 +549,7 @@ mod tests {
             [NookCommand::Sort(SortOrder::Manual)]
         );
         assert_eq!(
-            labels(submenu(&menu, "Colour")),
+            labels(submenu(&menu, "Color")),
             [
                 "None",
                 "Blue",
@@ -566,7 +566,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            checked(submenu(&menu, "Colour")),
+            checked(submenu(&menu, "Color")),
             [NookCommand::Tint(NookTint::Green)]
         );
         let tidy = submenu(&menu, "Keep tidy");
@@ -593,7 +593,7 @@ mod tests {
                 "-",
                 "Icon size",
                 "Sort by",
-                "Colour",
+                "Color",
                 "Look",
                 "Open folder",
                 "-",
@@ -620,7 +620,7 @@ mod tests {
         let mut n = nook("n", NookKind::Group);
         n.gradient = Some(Gradient::DeepSpace);
         let menu = nook_menu(&n);
-        let colour = submenu(&menu, "Colour");
+        let colour = submenu(&menu, "Color");
         assert_eq!(
             checked(colour),
             [NookCommand::Gradient(Gradient::DeepSpace)]
@@ -639,7 +639,7 @@ mod tests {
         n.gradient = None;
         n.tint = NookTint::None;
         assert_eq!(
-            checked(submenu(&nook_menu(&n), "Colour")),
+            checked(submenu(&nook_menu(&n), "Color")),
             [NookCommand::Tint(NookTint::None)]
         );
     }

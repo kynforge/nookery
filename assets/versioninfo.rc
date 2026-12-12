@@ -13,7 +13,7 @@
 
 #define NOOKERY_COMPANY "Kynforge"
 #define NOOKERY_PRODUCT "Nookery"
-#define NOOKERY_COPYRIGHT "© 2026 Matt Kynaston. MIT licence."
+#define NOOKERY_COPYRIGHT "© 2026 Matt Kynaston. MIT license."
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION NOOKERY_VERSION_NUMBERS

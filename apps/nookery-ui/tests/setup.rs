@@ -591,7 +591,7 @@ fn pointer_click(window: &SetupWindow, label: &str) {
 fn a_button_answers_the_first_pointer_click() {
     let sb = Sandbox::new();
     let flow = open(sb.setup("1.0.0-rc.1"));
-    pointer_click(flow.window(), "Licence and notices");
+    pointer_click(flow.window(), "License and notices");
     assert_eq!(flow.screen(), SetupScreen::Licence, "one click on the link");
     pointer_click(flow.window(), "Back");
     assert_eq!(flow.screen(), SetupScreen::Welcome, "one click on Back");
@@ -1057,11 +1057,11 @@ fn a_failure_mid_install_shows_codes_only_and_changes_nothing() {
 fn the_licence_shows_in_place_with_back() {
     let sb = Sandbox::new();
     let flow = open(sb.setup("1.0.0-rc.1"));
-    click(&flow, "Licence and notices");
+    click(&flow, "License and notices");
     assert_eq!(flow.screen(), SetupScreen::Licence);
     let text = flow.window().get_licence_text();
     assert!(
-        text.contains("free software under the MIT licence"),
+        text.contains("free software under the MIT license"),
         "{text}"
     );
     assert!(text.contains("slint "), "the packages are listed");

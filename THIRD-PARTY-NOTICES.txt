@@ -1,10 +1,10 @@
 Third-party notices for Nookery
 
 Nookery is built from the open-source packages listed below. Each section gives a
-licence's text and the packages (with their versions) it covers.
+license's text and the packages (with their versions) it covers.
 
 ==============================================================================
-Licence: Apache-2.0
+License: Apache-2.0
 Packages: accesskit_winit 0.34.3
 ------------------------------------------------------------------------------
 
@@ -211,7 +211,7 @@ Packages: accesskit_winit 0.34.3
    limitations under the License.
 
 ==============================================================================
-Licence: Apache-2.0
+License: Apache-2.0
 Packages: codespan-reporting 0.13.1, imgref 1.12.3, unicode-linebreak 0.1.5
 ------------------------------------------------------------------------------
 
@@ -418,7 +418,7 @@ Packages: codespan-reporting 0.13.1, imgref 1.12.3, unicode-linebreak 0.1.5
    limitations under the License.
 
 ==============================================================================
-Licence: Apache-2.0
+License: Apache-2.0
 Packages: glutin 0.32.3, glutin_egl_sys 0.7.1, glutin_wgl_sys 0.6.1
 ------------------------------------------------------------------------------
 
@@ -625,7 +625,7 @@ Apache License
    limitations under the License.
 
 ==============================================================================
-Licence: Apache-2.0
+License: Apache-2.0
 Packages: moxcms 0.8.2, pxfm 0.2.1
 ------------------------------------------------------------------------------
 
@@ -832,7 +832,7 @@ Packages: moxcms 0.8.2, pxfm 0.2.1
    limitations under the License.
 
 ==============================================================================
-Licence: Apache-2.0
+License: Apache-2.0
 Packages: spirv 0.4.0+sdk-1.4.341.0
 ------------------------------------------------------------------------------
 
@@ -1039,7 +1039,7 @@ Packages: spirv 0.4.0+sdk-1.4.341.0
    limitations under the License.
 
 ==============================================================================
-Licence: Apache-2.0
+License: Apache-2.0
 Packages: winit 0.30.13
 ------------------------------------------------------------------------------
 
@@ -1246,7 +1246,7 @@ Apache License
    limitations under the License.
 
 ==============================================================================
-Licence: BSD-2-Clause
+License: BSD-2-Clause
 Packages: arrayref 0.3.9
 ------------------------------------------------------------------------------
 
@@ -1278,7 +1278,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-Licence: BSD-3-Clause
+License: BSD-3-Clause
 Packages: tiny-skia 0.12.0, tiny-skia-path 0.12.0
 ------------------------------------------------------------------------------
 
@@ -1314,7 +1314,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-Licence: BSL-1.0
+License: BSL-1.0
 Packages: clipboard-win 5.5.0
 ------------------------------------------------------------------------------
 
@@ -1345,7 +1345,7 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: BSL-1.0
+License: BSL-1.0
 Packages: error-code 3.4.0
 ------------------------------------------------------------------------------
 
@@ -1374,7 +1374,7 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: ISC
+License: ISC
 Packages: libloading 0.8.9
 ------------------------------------------------------------------------------
 
@@ -1392,7 +1392,7 @@ NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE US
 THIS SOFTWARE.
 
 ==============================================================================
-Licence: LicenseRef-Slint-Royalty-free-2.0
+License: LicenseRef-Slint-Royalty-free-2.0
 Packages: i-slint-backend-selector 1.19.1, i-slint-backend-testing 1.19.1, i-slint-backend-winit 1.19.1, i-slint-common 1.19.1, i-slint-compiler 1.19.1, i-slint-core 1.19.1, i-slint-core-macros 1.19.1, i-slint-renderer-skia 1.19.1, i-slint-renderer-software 1.19.1, slint 1.19.1, slint-macros 1.19.1
 ------------------------------------------------------------------------------
 
@@ -1441,7 +1441,7 @@ SixtyFPS is only liable for conflicting rights of third parties if SixtyFPS was 
 Unless required by law, SixtyFPS won't be liable for any direct, indirect, incidental, or consequential damages arising in any way out of the use of the Software.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: accesskit 0.25.2, accesskit_consumer 0.39.3, accesskit_windows 0.35.3
 ------------------------------------------------------------------------------
 
@@ -1468,7 +1468,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: adler2 2.0.1, allocator-api2 0.2.22, borsh 1.9.0, countme 3.0.1, displaydoc 0.2.7, glow 0.18.0, itoa 1.0.19, lazy_static 1.5.1, num_enum 0.7.6, num_enum_derive 0.7.6, once_cell 1.21.4, pin-project 1.2.0, pin-project-internal 1.2.0, pin-project-lite 0.2.19, portable-atomic 1.15.0, proc-macro-crate 3.5.0, proc-macro2 1.0.107, quote 1.0.47, rowan 0.17.0, rustc-hash 1.1.0, rustversion 1.0.23, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, smol_str 0.2.2, smol_str 0.3.7, spin_on 0.1.1, syn 2.0.119, syn 3.0.10, text-size 1.1.1, thiserror 2.0.21, thiserror-impl 2.0.21, zmij 1.0.23
 ------------------------------------------------------------------------------
 
@@ -1497,7 +1497,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: annotate-snippets 0.12.18, anstyle 1.0.15, toml_datetime 1.1.3+spec-1.1.0, toml_edit 0.25.21+spec-1.1.0, toml_parser 1.1.7+spec-1.1.0, toml_writer 1.2.0+spec-1.1.0
 ------------------------------------------------------------------------------
 
@@ -1522,7 +1522,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: arboard 3.7.0
 ------------------------------------------------------------------------------
 
@@ -1549,7 +1549,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: arrayvec 0.7.9
 ------------------------------------------------------------------------------
 
@@ -1580,7 +1580,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: ash 0.38.0+1.3.281
 ------------------------------------------------------------------------------
 
@@ -1611,7 +1611,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: base64 0.23.1
 ------------------------------------------------------------------------------
 
@@ -1638,7 +1638,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: bincode 2.0.1
 ------------------------------------------------------------------------------
 
@@ -1665,7 +1665,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: bit-set 0.10.0
 ------------------------------------------------------------------------------
 
@@ -1696,7 +1696,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: bit-vec 0.9.1
 ------------------------------------------------------------------------------
 
@@ -1727,7 +1727,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: bitflags 2.13.2, log 0.4.35, num-traits 0.2.19
 ------------------------------------------------------------------------------
 
@@ -1758,7 +1758,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: by_address 1.2.1
 ------------------------------------------------------------------------------
 
@@ -1789,7 +1789,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: bytemuck 1.25.2, bytemuck_derive 1.12.1
 ------------------------------------------------------------------------------
 
@@ -1804,7 +1804,7 @@ The above copyright notice and this permission notice (including the next paragr
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: byteorder-lite 0.1.0, memchr 2.8.4
 ------------------------------------------------------------------------------
 
@@ -1831,7 +1831,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: bytes 1.12.2
 ------------------------------------------------------------------------------
 
@@ -1862,7 +1862,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: cfg-if 1.0.5
 ------------------------------------------------------------------------------
 
@@ -1893,7 +1893,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: chrono 0.4.46
 ------------------------------------------------------------------------------
 
@@ -2138,7 +2138,7 @@ limitations under the License.
 ~~~~
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: clru 0.6.3
 ------------------------------------------------------------------------------
 
@@ -2163,7 +2163,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: color_quant 1.1.0
 ------------------------------------------------------------------------------
 
@@ -2190,7 +2190,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: const-field-offset 0.2.1, const-field-offset-macro 0.2.1, vtable 0.5.1, vtable-macro 0.5.1
 ------------------------------------------------------------------------------
 
@@ -2205,7 +2205,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: convert_case 0.10.0
 ------------------------------------------------------------------------------
 
@@ -2232,7 +2232,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: crc32fast 1.5.6
 ------------------------------------------------------------------------------
 
@@ -2259,7 +2259,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: critical-section 1.2.0
 ------------------------------------------------------------------------------
 
@@ -2290,7 +2290,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: crossbeam-channel 0.5.17, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23
 ------------------------------------------------------------------------------
 
@@ -2323,7 +2323,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: cursor-icon 1.2.0
 ------------------------------------------------------------------------------
 
@@ -2348,7 +2348,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: data-url 0.3.2, idna 1.1.0, percent-encoding 2.3.2, url 2.5.9
 ------------------------------------------------------------------------------
 
@@ -2379,7 +2379,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: derive_more 2.1.1, derive_more-impl 2.1.1
 ------------------------------------------------------------------------------
 
@@ -2406,7 +2406,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: document-features 0.2.12, pin-weak 1.1.0
 ------------------------------------------------------------------------------
 
@@ -2431,7 +2431,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: either 1.19.0, itertools 0.15.0
 ------------------------------------------------------------------------------
 
@@ -2462,7 +2462,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: equivalent 1.0.3
 ------------------------------------------------------------------------------
 
@@ -2493,7 +2493,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: euclid 0.22.14
 ------------------------------------------------------------------------------
 
@@ -2524,7 +2524,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: fdeflate 0.3.7, image 0.25.10, image-webp 0.2.5
 ------------------------------------------------------------------------------
 
@@ -2555,7 +2555,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: field-offset 0.3.6
 ------------------------------------------------------------------------------
 
@@ -2582,7 +2582,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: flate2 1.1.11
 ------------------------------------------------------------------------------
 
@@ -2613,7 +2613,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: float-cmp 0.9.0
 ------------------------------------------------------------------------------
 
@@ -2638,7 +2638,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: font-types 0.12.7, read-fonts 0.41.0, skrifa 0.44.0
 ------------------------------------------------------------------------------
 
@@ -2669,7 +2669,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: fontdb 0.24.0
 ------------------------------------------------------------------------------
 
@@ -2696,7 +2696,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: fontique 0.12.0
 ------------------------------------------------------------------------------
 
@@ -2727,7 +2727,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: form_urlencoded 1.2.3
 ------------------------------------------------------------------------------
 
@@ -2758,7 +2758,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: gif 0.14.2
 ------------------------------------------------------------------------------
 
@@ -2785,7 +2785,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: glutin-winit 0.5.0
 ------------------------------------------------------------------------------
 
@@ -2810,7 +2810,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: gpu-allocator 0.28.0
 ------------------------------------------------------------------------------
 
@@ -2823,7 +2823,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: half 2.7.1, linebender_resource_handle 0.1.1
 ------------------------------------------------------------------------------
 
@@ -2848,7 +2848,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: harfrust 0.12.0
 ------------------------------------------------------------------------------
 
@@ -2876,7 +2876,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: hashbrown 0.14.5, hashbrown 0.16.1, hashbrown 0.17.2
 ------------------------------------------------------------------------------
 
@@ -2907,7 +2907,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: heck 0.5.0, unicode-bidi 0.3.18, unicode-segmentation 1.14.0, unicode-width 0.2.3, unicode-xid 0.2.6
 ------------------------------------------------------------------------------
 
@@ -2938,7 +2938,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: htmlparser 0.2.1, simplecss 0.2.2, unicode-vo 0.1.0
 ------------------------------------------------------------------------------
 
@@ -2965,7 +2965,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: idna_adapter 1.2.2
 ------------------------------------------------------------------------------
 
@@ -2996,7 +2996,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: imagesize 0.15.0
 ------------------------------------------------------------------------------
 
@@ -3023,7 +3023,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: indexmap 2.14.2
 ------------------------------------------------------------------------------
 
@@ -3054,7 +3054,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: keyboard-types 0.8.3
 ------------------------------------------------------------------------------
 
@@ -3079,7 +3079,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: kurbo 0.13.1, polycool 0.4.0
 ------------------------------------------------------------------------------
 
@@ -3110,7 +3110,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: libm 0.2.16
 ------------------------------------------------------------------------------
 
@@ -3374,7 +3374,7 @@ have been licensed under extremely permissive terms.
 Copyright notices are retained in src/* files where relevant.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: litrs 1.1.0
 ------------------------------------------------------------------------------
 
@@ -3405,7 +3405,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: lock_api 0.4.14, parking_lot 0.12.5, parking_lot_core 0.9.12
 ------------------------------------------------------------------------------
 
@@ -3436,7 +3436,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: lyon_algorithms 1.0.22, lyon_extra 1.1.0, lyon_geom 1.0.20, lyon_path 1.0.19
 ------------------------------------------------------------------------------
 
@@ -3463,7 +3463,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: memmap2 0.9.12
 ------------------------------------------------------------------------------
 
@@ -3495,7 +3495,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: memoffset 0.9.1
 ------------------------------------------------------------------------------
 
@@ -3520,7 +3520,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: miniz_oxide 0.8.9, miniz_oxide 0.9.1
 ------------------------------------------------------------------------------
 
@@ -3550,7 +3550,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: muda 0.21.2
 ------------------------------------------------------------------------------
 
@@ -3577,7 +3577,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: naga 30.0.2, naga-types 30.0.2, wgpu 30.0.2, wgpu-core 30.0.2, wgpu-core-deps-windows-linux-android 30.0.2, wgpu-hal 30.0.2, wgpu-naga-bridge 30.0.2, wgpu-types 30.0.2
 ------------------------------------------------------------------------------
 
@@ -3604,7 +3604,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: natord 1.0.9
 ------------------------------------------------------------------------------
 
@@ -3631,7 +3631,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: ordered-float 5.5.1
 ------------------------------------------------------------------------------
 
@@ -3662,7 +3662,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: parlance 0.1.2, parley 0.12.0, parley_data 0.12.0
 ------------------------------------------------------------------------------
 
@@ -3693,7 +3693,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: parley_emoji 0.12.0
 ------------------------------------------------------------------------------
 
@@ -3726,7 +3726,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: parley_engine 0.12.0
 ------------------------------------------------------------------------------
 
@@ -3757,7 +3757,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: pico-args 0.5.0
 ------------------------------------------------------------------------------
 
@@ -3782,7 +3782,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: pin-utils 0.1.1
 ------------------------------------------------------------------------------
 
@@ -3813,7 +3813,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: png 0.18.1
 ------------------------------------------------------------------------------
 
@@ -3844,7 +3844,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: presser 0.3.1
 ------------------------------------------------------------------------------
 
@@ -3875,7 +3875,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: profiling 1.0.18
 ------------------------------------------------------------------------------
 
@@ -3902,7 +3902,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: pulldown-cmark 0.13.6
 ------------------------------------------------------------------------------
 
@@ -3929,7 +3929,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: quick-error 2.0.1
 ------------------------------------------------------------------------------
 
@@ -3954,7 +3954,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: range-alloc 0.1.5
 ------------------------------------------------------------------------------
 
@@ -3981,7 +3981,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: raw-window-handle 0.6.2
 ------------------------------------------------------------------------------
 
@@ -4008,7 +4008,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: rayon 1.12.0, rayon-core 1.13.0
 ------------------------------------------------------------------------------
 
@@ -4039,7 +4039,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: renderdoc-sys 1.1.0
 ------------------------------------------------------------------------------
 
@@ -4070,7 +4070,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: resvg 0.49.0, usvg 0.49.0
 ------------------------------------------------------------------------------
 
@@ -4101,7 +4101,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: rgb 0.8.53
 ------------------------------------------------------------------------------
 
@@ -4128,7 +4128,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: roxmltree 0.21.2
 ------------------------------------------------------------------------------
 
@@ -4155,7 +4155,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: rspolib 0.1.2
 ------------------------------------------------------------------------------
 
@@ -4182,7 +4182,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: scoped-tls-hkt 0.1.5
 ------------------------------------------------------------------------------
 
@@ -4213,7 +4213,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: scopeguard 1.2.0
 ------------------------------------------------------------------------------
 
@@ -4244,7 +4244,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: simd-adler32 0.3.10
 ------------------------------------------------------------------------------
 
@@ -4271,7 +4271,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: siphasher 1.0.5
 ------------------------------------------------------------------------------
 
@@ -4294,7 +4294,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: skia-bindings 0.157.0
 ------------------------------------------------------------------------------
 
@@ -4321,7 +4321,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: skia-safe 0.157.0
 ------------------------------------------------------------------------------
 
@@ -4348,7 +4348,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: slab 0.4.12
 ------------------------------------------------------------------------------
 
@@ -4379,7 +4379,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: smallvec 1.16.6
 ------------------------------------------------------------------------------
 
@@ -4410,7 +4410,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: snafu 0.8.9, snafu-derive 0.8.9
 ------------------------------------------------------------------------------
 
@@ -4441,7 +4441,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: softbuffer 0.4.8
 ------------------------------------------------------------------------------
 
@@ -4466,7 +4466,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: stable_deref_trait 1.2.1
 ------------------------------------------------------------------------------
 
@@ -4497,7 +4497,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: static_assertions 1.1.0
 ------------------------------------------------------------------------------
 
@@ -4524,7 +4524,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: strict-num 0.1.1
 ------------------------------------------------------------------------------
 
@@ -4549,7 +4549,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: strum 0.28.0, strum_macros 0.28.0
 ------------------------------------------------------------------------------
 
@@ -4576,7 +4576,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: svgtypes 0.16.2
 ------------------------------------------------------------------------------
 
@@ -4601,7 +4601,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: swash 0.2.10, zeno 0.3.3
 ------------------------------------------------------------------------------
 
@@ -4632,7 +4632,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: synstructure 0.14.0
 ------------------------------------------------------------------------------
 
@@ -4645,7 +4645,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: sys-locale 0.3.2
 ------------------------------------------------------------------------------
 
@@ -4672,7 +4672,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: taffy 0.15.1
 ------------------------------------------------------------------------------
 
@@ -4699,7 +4699,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: tinyvec 1.13.3
 ------------------------------------------------------------------------------
 
@@ -4710,7 +4710,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: tracing 0.1.44, tracing-attributes 0.1.31, tracing-core 0.1.36
 ------------------------------------------------------------------------------
 
@@ -4741,7 +4741,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: typed-index-collections 3.5.0
 ------------------------------------------------------------------------------
 
@@ -4772,7 +4772,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: unicase 2.10.0
 ------------------------------------------------------------------------------
 
@@ -4797,7 +4797,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: unicode-script 0.5.9
 ------------------------------------------------------------------------------
 
@@ -4830,7 +4830,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: unty 0.0.4
 ------------------------------------------------------------------------------
 
@@ -4857,7 +4857,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: utf8_iter 1.1.0, utf_types 1.0.0
 ------------------------------------------------------------------------------
 
@@ -4888,7 +4888,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: uuid 1.29.3
 ------------------------------------------------------------------------------
 
@@ -4920,7 +4920,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: webbrowser 1.2.8
 ------------------------------------------------------------------------------
 
@@ -4953,7 +4953,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: weezl 0.1.12
 ------------------------------------------------------------------------------
 
@@ -4980,7 +4980,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: windows 0.101.0, windows 0.62.2, windows-collections 0.101.0, windows-collections 0.3.2, windows-core 0.101.0, windows-core 0.62.2, windows-future 0.101.0, windows-future 0.3.2, windows-implement 0.101.0, windows-implement 0.60.2, windows-interface 0.101.0, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-numerics 0.101.0, windows-numerics 0.3.1, windows-reference 0.101.0, windows-result 0.101.0, windows-result 0.4.1, windows-strings 0.101.0, windows-strings 0.5.1, windows-sys 0.101.0, windows-sys 0.52.0, windows-sys 0.61.2, windows-targets 0.52.6, windows-threading 0.101.0, windows-threading 0.2.1, windows-time 0.101.0, windows_x86_64_msvc 0.52.6
 ------------------------------------------------------------------------------
 
@@ -5007,7 +5007,7 @@ Packages: windows 0.101.0, windows 0.62.2, windows-collections 0.101.0, windows-
     SOFTWARE
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: winnow 1.0.5
 ------------------------------------------------------------------------------
 
@@ -5031,7 +5031,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: xmlwriter 0.1.0
 ------------------------------------------------------------------------------
 
@@ -5058,7 +5058,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: yazi 0.2.2
 ------------------------------------------------------------------------------
 
@@ -5083,7 +5083,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: zerocopy 0.8.66, zerocopy-derive 0.8.66
 ------------------------------------------------------------------------------
 
@@ -5114,7 +5114,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Licence: MIT
+License: MIT
 Packages: zune-core 0.5.4, zune-jpeg 0.5.15
 ------------------------------------------------------------------------------
 
@@ -5141,7 +5141,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Licence: MIT AND Apache-2.0
+License: MIT AND Apache-2.0
 Packages: dpi 0.1.2
 ------------------------------------------------------------------------------
 
@@ -5402,7 +5402,7 @@ Apache License
    limitations under the License.
 
 ==============================================================================
-Licence: MIT AND Unicode-3.0
+License: MIT AND Unicode-3.0
 Packages: unicode-ident 1.0.27
 ------------------------------------------------------------------------------
 
@@ -5473,7 +5473,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ==============================================================================
-Licence: Unicode-3.0
+License: Unicode-3.0
 Packages: fixed_decimal 0.7.3, icu_collections 2.4.0, icu_decimal 2.4.0, icu_decimal_data 2.4.0, icu_locale_core 2.4.0, icu_locale_fallback 2.4.0, icu_locale_fallback_data 2.4.0, icu_normalizer 2.4.0, icu_normalizer_data 2.4.0, icu_plurals 2.4.0, icu_plurals_data 2.4.0, icu_properties 2.4.0, icu_properties_data 2.4.0, icu_provider 2.4.0, icu_segmenter 2.4.0, icu_segmenter_data 2.4.0, litemap 0.8.3, potential_utf 0.1.6, tinystr 0.8.5, writeable 0.6.4, yoke 0.8.4, yoke-derive 0.8.4, zerofrom 0.1.8, zerofrom-derive 0.1.8, zerotrie 0.2.5, zerovec 0.11.9, zerovec-derive 0.11.7
 ------------------------------------------------------------------------------
 
@@ -5525,7 +5525,7 @@ Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
 ==============================================================================
-Licence: Zlib
+License: Zlib
 Packages: foldhash 0.2.0
 ------------------------------------------------------------------------------
 
@@ -5550,7 +5550,7 @@ the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-Licence: Zlib
+License: Zlib
 Packages: slotmap 1.1.1
 ------------------------------------------------------------------------------
 
@@ -5575,7 +5575,7 @@ the following restrictions:
  3. This notice may not be removed or altered from any source distribution.
 
 ==============================================================================
-Licence: Zlib
+License: Zlib
 Packages: zlib-rs 0.6.9
 ------------------------------------------------------------------------------
 

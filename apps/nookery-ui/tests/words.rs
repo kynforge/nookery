@@ -139,7 +139,7 @@ fn the_tidy_plan_counts_the_items_and_welcome_says_what_nookery_is() {
     );
     assert_eq!(
         words::tidy_plan_body(2, true),
-        "Nookery keeps your desktop tidy in labelled glass panels that sit on the desktop, under your windows. Nookery will sort your 2 desktop items like this:"
+        "Nookery keeps your desktop tidy in labeled glass panels that sit on the desktop, under your windows. Nookery will sort your 2 desktop items like this:"
     );
 }
 
@@ -158,7 +158,7 @@ fn with_nothing_loose_the_desktop_is_already_tidy() {
     assert!(words::already_tidy_body(false).starts_with("Your desktop is already tidy"));
     assert!(
         words::already_tidy_body(true)
-            .starts_with("Nookery keeps your desktop tidy in labelled glass panels. Your desktop")
+            .starts_with("Nookery keeps your desktop tidy in labeled glass panels. Your desktop")
     );
 }
 

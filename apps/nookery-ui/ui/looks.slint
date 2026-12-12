@@ -265,7 +265,7 @@ export component ColourRow inherits FocusScope {
     property <string> current-name: root.current < root.tints.length ? root.tints[root.current].name : root.gradients[root.current - root.tints.length].name;
     focus-on-click: false;
     accessible-role: radio-group;
-    accessible-label: "Colour";
+    accessible-label: "Color";
     accessible-value: root.current-name;
     function hover(name: string, on: bool) {
         if on {

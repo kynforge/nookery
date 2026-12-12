@@ -560,7 +560,7 @@ component AboutPage inherits ScrollView {
             HorizontalLayout {
                 alignment: start;
                 Button {
-                    text: "Third-party licences";
+                    text: "Third-party licenses";
                     clicked => {
                         SettingsModel.licence-open = -1;
                         SettingsModel.page = "licences";
@@ -718,13 +718,13 @@ component LicencesPage inherits VerticalLayout {
         }
     }
     Text {
-        text: "Third-party licences";
+        text: "Third-party licenses";
         font-size: 22px;
         font-weight: 600;
         color: Palette.foreground;
     }
     SecondaryText {
-        text: "Nookery is built from these open-source packages. Choose one to read its licence. All of them are also in THIRD-PARTY-NOTICES.txt in Nookery's folder.";
+        text: "Nookery is built from these open-source packages. Choose one to read its license. All of them are also in THIRD-PARTY-NOTICES.txt in Nookery's folder.";
     }
     ListView {
         vertical-stretch: 1;

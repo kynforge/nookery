@@ -79,7 +79,7 @@ fn parse(expr: &str) -> Result<Expr, String> {
     let mut at = 0;
     let parsed = parse_or(&tokens, &mut at)?;
     if at != tokens.len() {
-        return Err(format!("can't parse the licence {expr:?}"));
+        return Err(format!("can't parse the license {expr:?}"));
     }
     Ok(parsed)
 }
@@ -111,17 +111,17 @@ fn parse_and(t: &[String], at: &mut usize) -> Result<Expr, String> {
 }
 
 fn parse_one(t: &[String], at: &mut usize) -> Result<Expr, String> {
-    let word = t.get(*at).ok_or("a licence expression ends too soon")?;
+    let word = t.get(*at).ok_or("a license expression ends too soon")?;
     *at += 1;
     let one = if word == "(" {
         let inner = parse_or(t, at)?;
         if t.get(*at).map(String::as_str) != Some(")") {
-            return Err("a licence expression's bracket isn't closed".into());
+            return Err("a license expression's bracket isn't closed".into());
         }
         *at += 1;
         inner
     } else if ["OR", "AND", "WITH", ")"].contains(&word.as_str()) {
-        return Err(format!("{word} where a licence should be"));
+        return Err(format!("{word} where a license should be"));
     } else {
         Expr::Id(word.clone())
     };
@@ -162,7 +162,7 @@ fn pick(expr: &Expr) -> Option<(usize, Vec<String>)> {
 pub fn choose(expression: &str) -> Result<Vec<String>, String> {
     let parsed = parse(expression)?;
     let (_, mut ids) =
-        pick(&parsed).ok_or_else(|| format!("the licence {expression:?} isn't allowed"))?;
+        pick(&parsed).ok_or_else(|| format!("the license {expression:?} isn't allowed"))?;
     ids.sort_by_key(|id| ALLOWED.iter().position(|a| a == id));
     Ok(ids)
 }
@@ -265,7 +265,7 @@ pub fn entry(package: &Value, texts: &Path) -> Result<Entry, String> {
     let who = format!("{name} {version}");
     let expression = package["license"]
         .as_str()
-        .ok_or_else(|| format!("{who} gives no licence"))?;
+        .ok_or_else(|| format!("{who} gives no license"))?;
     let ids = choose(expression).map_err(|e| format!("{who}: {e}"))?;
     let dir = Path::new(package["manifest_path"].as_str().unwrap_or_default())
         .parent()
@@ -391,11 +391,11 @@ pub fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
         "Third-party notices for Nookery\n\n\
          Nookery is built from the open-source packages listed below. Each section gives a\n\
-         licence's text and the packages (with their versions) it covers.\n",
+         license's text and the packages (with their versions) it covers.\n",
     );
     for (key, packages) in &sections {
         out += &format!(
-            "\n{SECTION_RULE}\nLicence: {}\nPackages: {}\n{HEADING_RULE}\n\n{}\n",
+            "\n{SECTION_RULE}\nLicense: {}\nPackages: {}\n{HEADING_RULE}\n\n{}\n",
             key.0,
             packages.join(", "),
             texts[key]
@@ -600,11 +600,11 @@ mod tests {
         // One section per distinct text: the two with the same file share one.
         let file = render(&written);
         assert!(
-            file.contains("Licence: MIT\nPackages: dual 1.0.0, plain-mit 1.0.0\n"),
+            file.contains("License: MIT\nPackages: dual 1.0.0, plain-mit 1.0.0\n"),
             "{file}"
         );
         assert!(
-            file.contains("Licence: MIT\nPackages: no-file 1.0.0\n"),
+            file.contains("License: MIT\nPackages: no-file 1.0.0\n"),
             "{file}"
         );
         assert_eq!(file.matches(SECTION_RULE).count(), 2);
