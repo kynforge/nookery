@@ -263,10 +263,15 @@ fn a_pre_release_feed_never_updates_a_release_build() {
 }
 
 #[test]
-fn the_built_in_feed_is_empty_unless_packed_with_one() {
-    // No host is baked in: where releases live isn't decided. Packing sets NOOKERY_FEED_URL.
+fn a_release_build_reads_the_github_feed_and_a_development_build_only_its_test_feed() {
+    use nookery_core::release::{FEED_URL, GITHUB_FEED_URL, feed_url};
     if option_env!("NOOKERY_FEED_URL").is_none() {
-        assert_eq!(nookery_core::release::FEED_URL, "");
+        assert_eq!(FEED_URL, GITHUB_FEED_URL);
+    }
+    assert!(GITHUB_FEED_URL.starts_with("https://github.com/kynforge/nookery/releases/"));
+    // Tests run under the development rules: never the real feed.
+    if std::env::var_os("NOOKERY_FEED_URL").is_none() {
+        assert_eq!(feed_url(), "");
     }
 }
 

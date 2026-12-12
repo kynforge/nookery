@@ -162,21 +162,26 @@ pub fn setup_action(this: &Version, installed: Option<&Version>) -> SetupAction 
     }
 }
 
-/// The update feed's address, set when Nookery is packed (`NOOKERY_FEED_URL` at build time).
-/// Empty means this build's updates are off. Where releases live isn't decided, so no host is
-/// written here.
+/// Where releases are published: GitHub's link to the latest release's feed.
+pub const GITHUB_FEED_URL: &str =
+    "https://github.com/kynforge/nookery/releases/latest/download/nookery-feed.json";
+
+/// The update feed's address in a release build: [`GITHUB_FEED_URL`], unless
+/// `NOOKERY_FEED_URL` was set at build time (an empty one turns updates off).
 pub const FEED_URL: &str = match option_env!("NOOKERY_FEED_URL") {
     Some(url) => url,
-    None => "",
+    None => GITHUB_FEED_URL,
 };
 
-/// The feed's address: the one packed in ([`FEED_URL`]), or, under the development rules
-/// (debug or `measure`), `NOOKERY_FEED_URL` when it is set. Empty means updates are off.
+/// The feed's address: [`FEED_URL`] in a release build. Under the development rules (debug
+/// or `measure`) only `NOOKERY_FEED_URL` at run time, so tests and sandboxes never reach the
+/// real feed; without it, updates are off. Empty means updates are off.
 pub fn feed_url() -> String {
     #[cfg(any(debug_assertions, feature = "measure"))]
-    if let Some(url) = std::env::var_os("NOOKERY_FEED_URL") {
-        return url.to_string_lossy().into_owned();
-    }
+    return std::env::var_os("NOOKERY_FEED_URL")
+        .map(|url| url.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    #[cfg(not(any(debug_assertions, feature = "measure")))]
     FEED_URL.to_owned()
 }
 

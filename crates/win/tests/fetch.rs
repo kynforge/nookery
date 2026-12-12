@@ -99,6 +99,26 @@ fn serve(stream: TcpStream, port: u16, seen: &std::sync::Mutex<Vec<String>>) {
             &format!("Location: http://127.0.0.1:{port}/good\r\n"),
             b"",
         ),
+        // GitHub's shape: /latest/download/<file> to the tagged release by a relative link,
+        // then to the asset host by a long signed one.
+        "/releases/latest/download/nookery-feed.json" => send(
+            &mut out,
+            "302 Found",
+            "Location: /releases/download/v9.9.9/nookery-feed.json\r\n",
+            b"",
+        ),
+        "/releases/download/v9.9.9/nookery-feed.json" => send(
+            &mut out,
+            "302 Found",
+            &format!(
+                "Location: http://127.0.0.1:{port}/asset?sig={}\r\n",
+                "x".repeat(3000)
+            ),
+            b"",
+        ),
+        p if p.starts_with("/asset?sig=") && p.len() > 3000 => {
+            send(&mut out, "200 OK", "", &body())
+        }
         "/slow" => {
             std::thread::sleep(Duration::from_secs(20));
             send(&mut out, "200 OK", "", b"late");
@@ -217,6 +237,22 @@ fn a_redirect_to_another_hosts_http_is_refused() {
         fetch::get(&server.url("/to-good"), DEV, 1 << 20, WAIT).unwrap(),
         body()
     );
+}
+
+#[test]
+fn a_github_style_chain_with_a_long_signed_link_is_followed() {
+    let server = Server::start();
+    assert_eq!(
+        fetch::get(
+            &server.url("/releases/latest/download/nookery-feed.json"),
+            DEV,
+            1 << 20,
+            WAIT
+        )
+        .unwrap(),
+        body()
+    );
+    assert_eq!(server.requests.load(Ordering::SeqCst), 3);
 }
 
 #[test]

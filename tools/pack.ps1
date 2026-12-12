@@ -18,8 +18,10 @@
          release-notes.md              a draft, for Matt
          symbols\                      the PDBs: kept, never uploaded
 
-    The feed's URL is <FeedBase>/Nookery-Setup-<version>.exe. FeedBase is empty until Matt
-    decides where releases live; the feed's URL is empty then.
+    The feed's URL is <FeedBase>/Nookery-Setup-<version>.exe. FeedBase is the GitHub release
+    tagged v<version>: https://github.com/kynforge/nookery/releases/download/v<version>.
+    The app reads the feed from .../releases/latest/download/nookery-feed.json, so the
+    release's assets must be the setup file and nookery-feed.json, under those names.
 
 .EXAMPLE
     tools\pack.ps1 -Version 1.0.0-rc.1 -Dirty
@@ -31,6 +33,7 @@ param(
     [switch] $Sign,
     # Allows a working tree with changes: a trial build, never a release.
     [switch] $Dirty,
+    # Defaults to the GitHub release tagged v<version>.
     [string] $FeedBase = "",
     # Up to three lines of at most 120 characters, for the feed and About.
     [string[]] $Notes = @(),
@@ -111,7 +114,8 @@ try {
 
     $hash = (Get-FileHash -Algorithm SHA256 $setupFile).Hash.ToLowerInvariant()
     $size = (Get-Item $setupFile).Length
-    $url = if ($FeedBase) { "$($FeedBase.TrimEnd('/'))/$setupName" } else { "" }
+    if (-not $FeedBase) { $FeedBase = "https://github.com/kynforge/nookery/releases/download/v$Version" }
+    $url = "$($FeedBase.TrimEnd('/'))/$setupName"
     $feed = [ordered]@{
         Version = $Version
         Url     = $url

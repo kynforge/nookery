@@ -408,22 +408,31 @@ fn query_number64(request: &Internet, what: u32) -> Result<u64, Error> {
     }
 }
 
+/// A header's text. A long one (GitHub's signed download links run past 1,000 characters) is
+/// read again into a buffer of the size WinHTTP asks for, up to 32 KiB.
 fn query_text(request: &Internet, what: u32) -> Result<String, Error> {
-    let mut buf = vec![0u16; 2048];
-    let mut len = (buf.len() * 2) as u32;
-    // SAFETY: an open request; `buf` holds `len` bytes.
-    let ok = unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            what,
-            std::ptr::null(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(Error::last());
+    const MAX_BYTES: u32 = 32 * 1024;
+    let mut len = 4096u32;
+    loop {
+        let mut buf = vec![0u16; len.div_ceil(2) as usize];
+        // SAFETY: an open request; `buf` holds at least `len` bytes.
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                what,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Ok(String::from_utf16_lossy(&buf[..len as usize / 2]));
+        }
+        let error = Error::last();
+        // ERROR_INSUFFICIENT_BUFFER: `len` is now the size needed, in bytes.
+        if error != Error::Win32(122) || len <= (buf.len() * 2) as u32 || len > MAX_BYTES {
+            return Err(error);
+        }
     }
-    Ok(String::from_utf16_lossy(&buf[..len as usize / 2]))
 }
