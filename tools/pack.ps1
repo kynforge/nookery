@@ -15,7 +15,7 @@
          nookery-feed.json             the update feed: version, URL, SHA-256, size, notes
          SHA256SUMS.txt                the files' SHA-256s
          THIRD-PARTY-NOTICES.txt
-         release-notes.md              a draft, for Matt
+         release-notes.md              the GitHub release's notes
          symbols\                      the PDBs: kept, never uploaded
 
     The feed's URL is <FeedBase>/Nookery-Setup-<version>.exe. FeedBase is the GitHub release
@@ -125,20 +125,29 @@ try {
     }
     [System.IO.File]::WriteAllText((Join-Path $dist "nookery-feed.json"), ($feed | ConvertTo-Json), $utf8)
 
+    $what = if ($Notes.Count) { $Notes | ForEach-Object { "- $_" } } else { @("- Fixes and small improvements.") }
+    $pre = if ($Version -match '-') {
+        @("This is a pre-release, for trying out before 1.0. It updates itself to later releases.", "")
+    } else { @() }
     $notes = @(
         "# Nookery $Version",
         "",
-        "*A draft: edit before publishing.*",
-        "",
+        "Nookery keeps your Windows desktop tidy. It gathers desktop icons into nooks: small panels on the desktop that you can name, move, roll up and restyle. Your files stay where they are.",
+        ""
+    ) + $pre + @(
         "## What's new",
         ""
-    ) + ($Notes | ForEach-Object { "- $_" }) + @(
+    ) + $what + @(
         "",
         "## Install",
         "",
-        "Download ``$setupName`` and run it. It installs just for you, with no admin prompt.",
+        "Download ``$setupName`` below and run it. It installs just for you, with no admin prompt, on Windows 10 or 11 (x64).",
         "",
-        "SHA-256: ``$hash``"
+        "The setup file isn't signed yet, so Windows SmartScreen may say it protected your PC. Choose **More info**, then **Run anyway**.",
+        "",
+        "To uninstall, open **Settings > Apps > Installed apps**, find Nookery, and choose **Uninstall**. Every icon goes back on your desktop first.",
+        "",
+        "SHA-256 of the setup file: ``$hash``"
     )
     [System.IO.File]::WriteAllText((Join-Path $dist "release-notes.md"), ($notes -join "`r`n") + "`r`n", $utf8)
 
