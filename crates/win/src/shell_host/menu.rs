@@ -423,6 +423,8 @@ pub(super) fn show(
     // SAFETY: the owner window and the popup are live. Coming to the front first is what
     // makes the menu close on a click elsewhere; posting WM_NULL after is the documented
     // companion to that.
+    // Submenus still fade in, which can leave them blank: see `menu_repaint`.
+    let repaint = crate::menu_repaint::MenuRepaint::new();
     let chosen = unsafe {
         SetForegroundWindow(owner);
         let chosen = TrackPopupMenuEx(
@@ -437,6 +439,7 @@ pub(super) fn show(
         PostMessageW(owner, WM_NULL, 0, 0);
         chosen
     };
+    drop(repaint);
     ACTIVE.with(|cell| cell.borrow_mut().take());
     #[cfg(debug_assertions)]
     test::menu_closed(owner);

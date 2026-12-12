@@ -16,6 +16,7 @@ pub mod install;
 pub mod instance;
 #[cfg(feature = "measure")]
 pub mod measure;
+pub mod menu_repaint;
 pub mod nook_window;
 pub mod path;
 pub mod quick_hide;
