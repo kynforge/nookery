@@ -170,6 +170,16 @@ pub const FEED_URL: &str = match option_env!("NOOKERY_FEED_URL") {
     None => "",
 };
 
+/// The feed's address: the one packed in ([`FEED_URL`]), or, under the development rules
+/// (debug or `measure`), `NOOKERY_FEED_URL` when it is set. Empty means updates are off.
+pub fn feed_url() -> String {
+    #[cfg(any(debug_assertions, feature = "measure"))]
+    if let Some(url) = std::env::var_os("NOOKERY_FEED_URL") {
+        return url.to_string_lossy().into_owned();
+    }
+    FEED_URL.to_owned()
+}
+
 /// The largest setup file a feed may offer.
 pub const MAX_SETUP_SIZE: u64 = 64 * 1024 * 1024;
 /// At most this many lines of notes are kept...
@@ -293,6 +303,16 @@ fn is_loopback_http(url: &str) -> bool {
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let (name, port) = host.split_once(':').unwrap_or((host, ""));
     name == "127.0.0.1" && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A SHA-256 as 64 lowercase hex digits.
+pub fn to_hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 64 hex digits (either case) as a SHA-256; None for anything else.
+pub fn from_hex(s: &str) -> Option<[u8; 32]> {
+    hex32(s)
 }
 
 fn hex32(s: &str) -> Option<[u8; 32]> {

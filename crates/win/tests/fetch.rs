@@ -267,9 +267,9 @@ fn an_unsigned_file_has_no_signer_and_fails_closed_once_a_signer_is_pinned() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("plain.exe");
     std::fs::write(&f, b"MZ not really").unwrap();
-    assert_eq!(fetch::signer(&f), Ok(None));
+    assert_eq!(fetch::signer_with(&f, OFFLINE), Ok(None));
     assert_eq!(
-        fetch::verify_signature(&f, Some(&[7; 32])),
+        fetch::verify_signature_with(&f, Some(&[7; 32]), OFFLINE),
         Err(Error::WrongSigner)
     );
 }
@@ -289,6 +289,9 @@ fn with_no_signer_pinned_the_signature_is_not_checked() {
         assert_eq!(fetch::verify_signature(&copy, None), Ok(()));
     }
 }
+
+/// Revocation isn't checked online here: these tests make no network call.
+const OFFLINE: fetch::Revocation = fetch::Revocation::Offline;
 
 /// A file with an embedded signature: Git for Windows' `git-bash.exe` if it's here.
 fn signed_file() -> Option<&'static Path> {
@@ -313,14 +316,19 @@ fn a_signed_file_passes_only_against_its_own_certificate_and_a_changed_copy_fail
         eprintln!("no embedded-signed file to try: skipped");
         return;
     };
-    let thumbprint = fetch::signer(signed).unwrap().expect("signed");
+    let thumbprint = fetch::signer_with(signed, OFFLINE)
+        .unwrap()
+        .expect("signed");
     assert_ne!(thumbprint, [0; 32]);
-    assert_eq!(fetch::verify_signature(signed, Some(&thumbprint)), Ok(()));
+    assert_eq!(
+        fetch::verify_signature_with(signed, Some(&thumbprint), OFFLINE),
+        Ok(())
+    );
     // Another certificate's thumbprint: a mismatch fails closed.
     let mut other = thumbprint;
     other[0] ^= 1;
     assert_eq!(
-        fetch::verify_signature(signed, Some(&other)),
+        fetch::verify_signature_with(signed, Some(&other), OFFLINE),
         Err(Error::WrongSigner)
     );
 
@@ -328,8 +336,8 @@ fn a_signed_file_passes_only_against_its_own_certificate_and_a_changed_copy_fail
     let copy = dir.path().join("changed.exe");
     std::fs::write(&copy, broken(signed)).unwrap();
     assert!(
-        fetch::signer(&copy).is_err(),
+        fetch::signer_with(&copy, OFFLINE).is_err(),
         "a broken signature is an error"
     );
-    assert!(fetch::verify_signature(&copy, Some(&thumbprint)).is_err());
+    assert!(fetch::verify_signature_with(&copy, Some(&thumbprint), OFFLINE).is_err());
 }

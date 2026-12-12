@@ -213,6 +213,15 @@ fn write_transparency<S: Serializer>(t: &u8, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_u8(normalize_transparency(f64::from(*t)))
 }
 
+/// A value of the right shape gives `Some`; anything else gives `None`.
+fn lenient_struct<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
+}
+
 /// A known name gives its value; anything else gives the default.
 fn lenient_enum<'de, D, T>(d: D) -> Result<T, D::Error>
 where
@@ -391,6 +400,32 @@ pub struct Settings {
         skip_serializing_if = "is_default"
     )]
     pub update_failures: u32,
+    /// The update waiting in `pending\`, as the fetch that left it there checked it. A waiting
+    /// file is run only if it still matches, and one with no record here is deleted.
+    #[serde(
+        default,
+        deserialize_with = "lenient_struct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    /// (Boxed: the settings travel in every `Status`.)
+    pub pending_update: Option<Box<PendingUpdate>>,
+    /// The version whose setup file was last started to install. A start still below it
+    /// counts as a failed try.
+    #[serde(
+        default,
+        deserialize_with = "lenient_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tried_update: Option<String>,
+}
+
+/// A waiting update's setup file: its version, SHA-256 (64 hex digits) and size in bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PendingUpdate {
+    pub version: String,
+    pub sha256: String,
+    pub size: u64,
 }
 
 fn yes() -> bool {
@@ -408,6 +443,8 @@ impl Default for Settings {
             default_look: Look::Fluent,
             announced_update: None,
             update_failures: 0,
+            pending_update: None,
+            tried_update: None,
         }
     }
 }

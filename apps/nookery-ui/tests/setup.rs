@@ -1824,6 +1824,8 @@ fn update_fetch_downloads_a_newer_setup_file_into_pending() {
         Some(FetchReply::Ready {
             version: "9.9.9".into(),
             notes: vec!["Faster nooks.".into()],
+            sha256: nookery_core::release::to_hex(&nookery_win::fetch::sha256(&body)),
+            size: body.len() as u64,
         }),
         "{line}"
     );

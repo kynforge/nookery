@@ -989,26 +989,43 @@ impl App {
         self.start_updates(update_failed);
     }
 
-    /// Schedules the first update check. After a failed install (`--update-failed`), counts
-    /// the failure: after two, the waiting setup file is deleted.
+    /// Schedules the first update check. A failed install counts (after two, the waiting
+    /// setup file is deleted): one that said so (`--update-failed`), or one tried at Exit or a
+    /// restart (`tried_update`) that left this version still below it.
     fn start_updates(&mut self, update_failed: Option<u32>) {
         let mut settings = self.settings.clone();
-        match update_failed {
-            Some(code) => {
-                log::report("The update couldn't be installed.", Some(code));
-                settings.update_failures += 1;
-                if settings.update_failures >= 2 {
-                    self.updates.forget_pending();
-                    settings.update_failures = 0;
-                }
-            }
-            None => settings.update_failures = 0,
+        let tried = settings.tried_update.take();
+        let tried_failed = tried
+            .as_deref()
+            .is_some_and(|v| self.updates.tried_failed(v));
+        if let Some(code) = update_failed {
+            log::report("The update couldn't be installed.", Some(code));
+        } else if tried_failed {
+            log::line("The update tried last time didn't install.");
         }
+        let mut forget = false;
+        if update_failed.is_some() || tried_failed {
+            settings.update_failures += 1;
+            if settings.update_failures >= 2 {
+                forget = true;
+                settings.update_failures = 0;
+            }
+        } else if tried.is_some() {
+            // The update tried last time installed.
+            settings.update_failures = 0;
+        }
+        self.updates.start(
+            settings.check_for_updates,
+            update_failed,
+            settings.pending_update.as_deref().cloned(),
+        );
+        if forget {
+            self.updates.forget_pending();
+        }
+        settings.pending_update = self.updates.waiting().cloned().map(Box::new);
         if settings != self.settings {
             self.update_settings(settings);
         }
-        self.updates
-            .start(self.settings.check_for_updates, update_failed);
     }
 
     /// The fetch process answered. A version newly ready is announced once, ever.
@@ -1022,10 +1039,23 @@ impl App {
             );
             self.update_balloon.set(true);
             let mut settings = self.settings.clone();
+            // A different version starts its count of failed tries afresh.
+            settings.update_failures = 0;
             settings.announced_update = Some(version);
             self.update_settings(settings);
         }
+        self.save_waiting_update();
         self.status_changed();
+    }
+
+    /// Keeps `settings.json`'s record of the waiting setup file in step.
+    fn save_waiting_update(&mut self) {
+        let waiting = self.updates.waiting();
+        if self.settings.pending_update.as_deref() != waiting {
+            let mut settings = self.settings.clone();
+            settings.pending_update = waiting.cloned().map(Box::new);
+            self.update_settings(settings);
+        }
     }
 
     /// Something that a restart for an update must wait for: a drag, a notice in a nook,
@@ -1043,10 +1073,22 @@ impl App {
     /// it outlives it), which waits for this process to end, then closes as Exit does.
     /// `relaunch`: start Nookery again afterwards.
     fn apply_update(&mut self, relaunch: bool) -> Outcome {
-        let Some((exe, args)) = self.updates.apply_command(relaunch) else {
+        let version = self.updates.ready().map(str::to_owned);
+        let command = self.updates.apply_command(relaunch);
+        self.save_waiting_update();
+        let (Some(version), Some((exe, args))) = (version, command) else {
+            self.status_changed();
             return Outcome::Refused("no update is waiting".to_owned());
         };
+        // Recorded first, so a setup that never brings the new version counts as a failure
+        // at the next start.
+        let mut settings = self.settings.clone();
+        settings.tried_update = Some(version);
+        self.update_settings(settings);
         if let Err(e) = updates::start_apply(&exe, &args) {
+            let mut settings = self.settings.clone();
+            settings.tried_update = None;
+            self.update_settings(settings);
             log::report(
                 "Couldn't start installing the update.",
                 e.raw_os_error().map(|c| c as u32),
@@ -2524,9 +2566,16 @@ impl App {
                 Outcome::Done
             }
             Command::Exit => {
-                // A waiting update installs as Nookery goes, with no restart.
-                if self.updates.ready().is_some() && self.apply_update(false) == Outcome::Done {
-                    return Outcome::Done;
+                // A waiting update installs as Nookery goes, with no restart, unless a drag, a
+                // notice or the picker is under way: then it waits for the next restart.
+                if self.updates.ready().is_some() {
+                    if self.update_must_wait() {
+                        log::line(
+                            "Exit chosen mid-drag or notice: the update waits for next time.",
+                        );
+                    } else if self.apply_update(false) == Outcome::Done {
+                        return Outcome::Done;
+                    }
                 }
                 self.shut_down("Exit chosen");
                 Outcome::Done

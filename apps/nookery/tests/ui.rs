@@ -96,6 +96,8 @@ mod stub {
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from);
         let line = if let Some(version) = what.strip_prefix("ready ") {
+            // The hash and size of the file left waiting, as a real fetch answers.
+            let mut bytes = Vec::new();
             if let Some(dir) = dir {
                 let pending = dir.join("pending");
                 let _ = fs::create_dir_all(&pending);
@@ -103,8 +105,13 @@ mod stub {
                 if !file.exists() {
                     let _ = fs::copy(std::env::current_exe().unwrap(), &file);
                 }
+                bytes = fs::read(&file).unwrap_or_default();
             }
-            format!(r#"{{"Ready":"{version}","Notes":["Faster nooks","Fixes"]}}"#)
+            let sha = nookery_core::release::to_hex(&nookery_win::verify::sha256(&bytes));
+            format!(
+                r#"{{"Ready":"{version}","Notes":["Faster nooks","Fixes"],"Sha256":"{sha}","Size":{}}}"#,
+                bytes.len()
+            )
         } else if let Some(code) = what.strip_prefix("fail ") {
             format!(r#"{{"Failed":{code}}}"#)
         } else {
@@ -420,6 +427,18 @@ mod tests {
             (
                 "a_failed_install_shows_its_code_and_two_delete_the_waiting_file",
                 a_failed_install_shows_its_code_and_two_delete_the_waiting_file,
+            ),
+            (
+                "a_swapped_or_unrecorded_waiting_file_is_deleted_never_run",
+                a_swapped_or_unrecorded_waiting_file_is_deleted_never_run,
+            ),
+            (
+                "an_install_tried_at_exit_that_didnt_take_counts_as_a_failure",
+                an_install_tried_at_exit_that_didnt_take_counts_as_a_failure,
+            ),
+            (
+                "exit_mid_drag_leaves_the_update_waiting",
+                exit_mid_drag_leaves_the_update_waiting,
             ),
         ];
         let filters: Vec<String> = std::env::args()
@@ -2673,6 +2692,30 @@ mod tests {
         );
     }
 
+    /// Writes `settings.json` with `change` made to what is there.
+    fn change_settings(sb: &Sandbox, change: impl FnOnce(&mut Value)) {
+        let path = sb.data("settings.json");
+        let mut settings: Value = fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        change(&mut settings);
+        fs::write(&path, settings.to_string()).unwrap();
+    }
+
+    /// Records `bytes` as the waiting 9.9.9's checked file, as a fetch's answer does.
+    fn record_waiting(sb: &Sandbox, bytes: &[u8]) {
+        let sha = nookery_core::release::to_hex(&nookery_win::verify::sha256(bytes));
+        change_settings(sb, |s| {
+            s["PendingUpdate"] =
+                serde_json::json!({ "Version": "9.9.9", "Sha256": sha, "Size": bytes.len() });
+        });
+    }
+
+    fn settings_on_disk(sb: &Sandbox) -> Value {
+        serde_json::from_str(&fs::read_to_string(sb.data("settings.json")).unwrap()).unwrap()
+    }
+
     fn a_failed_install_shows_its_code_and_two_delete_the_waiting_file() {
         let sb = Sandbox::new();
         sb.nooks(&[], "group");
@@ -2683,6 +2726,7 @@ mod tests {
         fs::create_dir_all(pending(&sb)).unwrap();
         let waiting = pending(&sb).join("Nookery-Setup-9.9.9.exe");
         fs::write(&waiting, "stub").unwrap();
+        record_waiting(&sb, b"stub");
         // One at or below this version is deleted at the start.
         let old = pending(&sb).join(format!("Nookery-Setup-{}.exe", env!("CARGO_PKG_VERSION")));
         fs::write(&old, "old").unwrap();
@@ -2707,5 +2751,81 @@ mod tests {
         assert!(!waiting.exists(), "deleted after two");
         assert!(last_status(&sb, pid)["Settings"]["UpdateFailures"].is_null());
         sb.release_all(app);
+    }
+
+    fn a_swapped_or_unrecorded_waiting_file_is_deleted_never_run() {
+        let sb = Sandbox::new();
+        let (mut app, pid) = ready_app(&sb);
+        let waiting = pending(&sb).join("Nookery-Setup-9.9.9.exe");
+        assert_eq!(settings_on_disk(&sb)["PendingUpdate"]["Version"], "9.9.9");
+        // Swapped for other bytes of the same size: only the hash can tell.
+        let mut bytes = fs::read(&waiting).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        fs::write(&waiting, &bytes).unwrap();
+
+        send(&sb, pid, 1, Command::RestartToUpdate);
+        assert_eq!(outcome(&sb, pid, 1)["Refused"], "no update is waiting");
+        assert!(!waiting.exists(), "deleted");
+        assert!(sb.log().contains("its SHA-256 changed"), "{}", sb.log());
+        update_when(&sb, pid, |u| u["State"] == "Idle");
+        assert!(settings_on_disk(&sb)["PendingUpdate"].is_null());
+        // Exit now just exits.
+        send(&sb, pid, 2, Command::Exit);
+        assert!(app.exited_within(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(applied(&sb).is_empty(), "never run");
+
+        // A waiting file with no record of its check is deleted at the start, not offered.
+        fs::write(&waiting, "planted").unwrap();
+        let env = with_updates("600000");
+        let app = sb.start_installed_with(&[], &env_of(&env));
+        let pid = app.open_settings(&sb);
+        assert_eq!(last_status(&sb, pid)["Update"]["State"], "Idle");
+        assert!(!waiting.exists());
+        sb.release_all(app);
+    }
+
+    fn an_install_tried_at_exit_that_didnt_take_counts_as_a_failure() {
+        let sb = Sandbox::new();
+        let (mut app, pid) = ready_app(&sb);
+        let waiting = pending(&sb).join("Nookery-Setup-9.9.9.exe");
+        fetch_answers(&sb, "");
+        send(&sb, pid, 1, Command::Exit);
+        assert!(app.exited_within(Duration::from_secs(5)));
+        assert_eq!(settings_on_disk(&sb)["TriedUpdate"], "9.9.9");
+
+        // The setup (the stub) installed nothing: the next start, still below 9.9.9, counts it.
+        let env = with_updates("600000");
+        let mut app = sb.start_installed_with(&[], &env_of(&env));
+        let pid = app.open_settings(&sb);
+        let settings = last_status(&sb, pid)["Settings"].clone();
+        assert_eq!(settings["UpdateFailures"], 1, "{settings}");
+        assert!(settings["TriedUpdate"].is_null());
+        assert!(waiting.is_file(), "kept after one failure");
+        assert!(is_ready(&last_status(&sb, pid)["Update"]));
+
+        send(&sb, pid, 1, Command::Exit);
+        assert!(app.exited_within(Duration::from_secs(5)));
+        let app = sb.start_installed_with(&[], &env_of(&env));
+        let pid = app.open_settings(&sb);
+        assert!(!waiting.exists(), "deleted after two");
+        let settings = last_status(&sb, pid)["Settings"].clone();
+        assert!(settings["UpdateFailures"].is_null(), "{settings}");
+        assert!(settings["PendingUpdate"].is_null(), "{settings}");
+        assert_eq!(last_status(&sb, pid)["Update"]["State"], "Idle");
+        sb.release_all(app);
+    }
+
+    fn exit_mid_drag_leaves_the_update_waiting() {
+        let sb = Sandbox::new();
+        let (mut app, pid) = ready_app(&sb);
+        app.ask(TEST_DRAG, 1);
+        send(&sb, pid, 1, Command::Exit);
+        assert!(app.exited_within(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(applied(&sb).is_empty(), "not during a drag");
+        assert!(pending(&sb).join("Nookery-Setup-9.9.9.exe").is_file());
+        assert!(settings_on_disk(&sb)["TriedUpdate"].is_null());
     }
 }

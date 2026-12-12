@@ -622,6 +622,8 @@ fn the_fetch_processs_answers_read_back() {
         FetchReply::Ready {
             version: "1.1.0".into(),
             notes: vec!["Faster".into(), "ü".into()],
+            sha256: "ab".repeat(32),
+            size: 12_345,
         },
         FetchReply::Failed(12007),
     ];
@@ -630,10 +632,12 @@ fn the_fetch_processs_answers_read_back() {
     }
     assert_eq!(FetchReply::UpToDate.to_line(), r#"{"UpToDate":true}"#);
     assert_eq!(
-        FetchReply::parse(r#"{"Ready":"1.1.0","Notes":["a"]}"#),
+        FetchReply::parse(r#"{"Ready":"1.1.0","Notes":["a"],"Sha256":"00","Size":7}"#),
         Some(FetchReply::Ready {
             version: "1.1.0".into(),
-            notes: vec!["a".into()]
+            notes: vec!["a".into()],
+            sha256: "00".into(),
+            size: 7,
         })
     );
     for junk in [
@@ -642,6 +646,7 @@ fn the_fetch_processs_answers_read_back() {
         "{}",
         r#"{"Failed":"x"}"#,
         r#"{"UpToDate":false}"#,
+        r#"{"Ready":"1.1.0","Notes":["a"]}"#,
     ] {
         assert_eq!(FetchReply::parse(junk), None, "{junk}");
     }

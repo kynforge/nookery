@@ -71,9 +71,11 @@ fn check(dir: &Path) -> Result<FetchReply, u32> {
     let pending = own.join("pending");
     std::fs::create_dir_all(&pending).map_err(|e| os(&e))?;
     let file = pending.join(setup_name(&feed.version));
+    // A file already waiting is kept only if it passes every check a download would.
     let have = file.is_file()
         && fetch::sha256_file(&file).is_ok_and(|h| h == feed.sha256)
-        && std::fs::metadata(&file).is_ok_and(|m| m.len() == feed.size);
+        && std::fs::metadata(&file).is_ok_and(|m| m.len() == feed.size)
+        && fetch::verify_signature(&file, fetch::SIGNER_SHA256.as_ref()).is_ok();
     if !have {
         let mut part = file.as_os_str().to_owned();
         part.push(".part");
@@ -101,6 +103,8 @@ fn check(dir: &Path) -> Result<FetchReply, u32> {
     Ok(FetchReply::Ready {
         version: feed.version.to_string(),
         notes: feed.notes,
+        sha256: release::to_hex(&feed.sha256),
+        size: feed.size,
     })
 }
 

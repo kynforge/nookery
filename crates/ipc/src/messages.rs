@@ -69,6 +69,8 @@ impl ToMain {
 }
 
 /// What the main process sends the UI process.
+// `Status` is the large one; a message is built, sent and dropped, never kept in bulk.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "PascalCase")]
 pub enum ToUi {
@@ -466,11 +468,18 @@ pub enum UpdateState {
 }
 
 /// The update fetch process's one line of answer (`nookery-ui.exe --update-fetch`):
-/// `{"UpToDate":true}`, `{"Ready":"1.1.0","Notes":[…]}` or `{"Failed":12007}`.
+/// `{"UpToDate":true}`, `{"Ready":"1.1.0","Notes":[…],"Sha256":"…","Size":n}` or
+/// `{"Failed":12007}`. `Ready`'s SHA-256 (64 hex digits) and size are the feed's, which the
+/// waiting file was checked against: the main process checks it again before running it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchReply {
     UpToDate,
-    Ready { version: String, notes: Vec<String> },
+    Ready {
+        version: String,
+        notes: Vec<String>,
+        sha256: String,
+        size: u64,
+    },
     Failed(u32),
 }
 
@@ -479,8 +488,13 @@ impl FetchReply {
     pub fn to_line(&self) -> String {
         let value = match self {
             FetchReply::UpToDate => serde_json::json!({ "UpToDate": true }),
-            FetchReply::Ready { version, notes } => {
-                serde_json::json!({ "Ready": version, "Notes": notes })
+            FetchReply::Ready {
+                version,
+                notes,
+                sha256,
+                size,
+            } => {
+                serde_json::json!({ "Ready": version, "Notes": notes, "Sha256": sha256, "Size": size })
             }
             FetchReply::Failed(code) => serde_json::json!({ "Failed": code }),
         };
@@ -502,9 +516,12 @@ impl FetchReply {
                         .collect()
                 })
                 .unwrap_or_default();
+            // Without its hash and size, a ready file can't be checked again: not an answer.
             return Some(FetchReply::Ready {
                 version: version.to_owned(),
                 notes,
+                sha256: value["Sha256"].as_str()?.to_owned(),
+                size: value["Size"].as_u64()?,
             });
         }
         let code = value["Failed"].as_u64()?;

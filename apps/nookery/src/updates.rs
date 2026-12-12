@@ -1,7 +1,7 @@
 //! Updates, the main process's side: when to check, the short-lived fetch process that does
 //! the fetching, and what About and the tray are told.
 //!
-//! - **Off** when this build has no feed (`fetch::feed_url` is empty): `status()` is None and
+//! - **Off** when this build has no feed (`release::feed_url` is empty): `status()` is None and
 //!   About says so. A copy that isn't the installed one never updates itself
 //!   (`UpdateState::NotInstalled`).
 //! - **When:** one timer on the hidden window, a minute after the start and then every 24 h,
@@ -13,13 +13,18 @@
 //!   the file in `<install folder>\pending\`, and answers with one JSON line
 //!   ([`FetchReply`]). WinHTTP and TLS never load here.
 //! - **Applying** is never done at start-up: a waiting file found then only makes the state
-//!   `Ready`. The app starts the waiting setup file with `--apply-update` when asked to
-//!   restart for it, or at Exit, and then closes ([`Updates::apply_command`]).
-//! - **This process's one write in the install folder:** at the start, deleting `pending\`
-//!   setup files whose version is at or below its own.
+//!   `Ready`, and only if `settings.json` records it ([`PendingUpdate`], from the fetch's
+//!   answer) with the same version and size; any other is deleted. The app starts the waiting
+//!   setup file with `--apply-update` when asked to restart for it, or at Exit, and then
+//!   closes ([`Updates::apply_command`]). Just before, the file is hashed again (BCrypt) and
+//!   its signer checked (offline: the fetch checked revocation): one that no longer matches
+//!   is deleted, never run.
+//! - **This process's one kind of write in the install folder:** deleting `pending\` setup
+//!   files: at or below its own version, unrecorded, or failing the check before a run.
 
 use crate::log;
-use nookery_core::release::Version;
+use nookery_core::model::PendingUpdate;
+use nookery_core::release::{self, Version};
 use nookery_ipc::{FetchReply, UpdateState, UpdateStatus};
 use nookery_win::child;
 use std::ffi::OsStr;
@@ -71,6 +76,8 @@ pub struct Updates {
     own: Version,
     auto: bool,
     status: UpdateStatus,
+    /// The waiting file as the fetch checked it (`settings.json`'s `PendingUpdate`).
+    waiting: Option<PendingUpdate>,
     answers: (mpsc::Sender<Answer>, mpsc::Receiver<Answer>),
     fetching: bool,
     last_check: Option<Instant>,
@@ -82,7 +89,7 @@ impl Updates {
     /// `install`: the install folder and whether this copy is the installed one, or None if
     /// it couldn't be found.
     pub fn new(hwnd: HWND, message: u32, install: Option<(PathBuf, bool)>) -> Updates {
-        let feed = !nookery_win::fetch::feed_url().is_empty();
+        let feed = !nookery_core::release::feed_url().is_empty();
         let installed = install.as_ref().is_some_and(|(_, i)| *i);
         Updates {
             hwnd: hwnd as usize,
@@ -101,6 +108,7 @@ impl Updates {
                     UpdateState::NotInstalled
                 },
             },
+            waiting: None,
             answers: mpsc::channel(),
             fetching: false,
             last_check: None,
@@ -130,18 +138,36 @@ impl Updates {
         }
     }
 
-    /// At the start: tidies `pending\` and schedules the first check. A failed apply
+    /// The waiting file's record for `settings.json`: None once nothing waits.
+    pub fn waiting(&self) -> Option<&PendingUpdate> {
+        self.waiting.as_ref()
+    }
+
+    /// Whether `tried` (the version last started to install) didn't install: this one is
+    /// still below it.
+    pub fn tried_failed(&self, tried: &str) -> bool {
+        tried.parse::<Version>().is_ok_and(|v| self.own < v)
+    }
+
+    /// At the start: tidies `pending\` and schedules the first check. `recorded`: the waiting
+    /// file `settings.json` knows of; a file it doesn't match is deleted. A failed apply
     /// (`--update-failed <code>`) shows as `ApplyFailed`.
-    pub fn start(&mut self, auto: bool, apply_failed: Option<u32>) {
+    pub fn start(
+        &mut self,
+        auto: bool,
+        apply_failed: Option<u32>,
+        recorded: Option<PendingUpdate>,
+    ) {
         self.auto = auto;
         if !self.active() {
             return;
         }
-        if let Some(waiting) = self.tidy_pending() {
+        if let Some(waiting) = self.tidy_pending(recorded.as_ref()) {
             self.status.state = UpdateState::Ready {
-                version: waiting.to_string(),
+                version: waiting.version.clone(),
                 notes: Vec::new(),
             };
+            self.waiting = Some(waiting);
         }
         if let Some(code) = apply_failed {
             self.status.state = UpdateState::ApplyFailed { code };
@@ -151,31 +177,50 @@ impl Updates {
         }
     }
 
-    /// Deletes waiting setup files at or below this version, and returns the newest other.
-    fn tidy_pending(&self) -> Option<Version> {
+    /// Deletes waiting setup files at or below this version, and any `recorded` doesn't
+    /// describe (by version and size). Returns the record of the one kept.
+    fn tidy_pending(&self, recorded: Option<&PendingUpdate>) -> Option<PendingUpdate> {
         let pending = self.dir()?.join("pending");
-        let mut newest: Option<Version> = None;
+        let mut kept = None;
         for entry in std::fs::read_dir(&pending).ok()?.flatten() {
             let name = entry.file_name();
             let Some(version) = name.to_str().and_then(version_of) else {
                 continue;
             };
-            if version <= self.own {
-                if let Err(e) = std::fs::remove_file(entry.path()) {
-                    log::report(
-                        "Couldn't delete an installed update's setup file.",
-                        e.raw_os_error().map(|c| c as u32),
-                    );
-                }
-            } else if newest.as_ref().is_none_or(|n| version > *n) {
-                newest = Some(version);
+            let matches = recorded.filter(|r| {
+                version > self.own
+                    && r.version.parse::<Version>().is_ok_and(|v| v == version)
+                    && entry.metadata().is_ok_and(|m| m.len() == r.size)
+            });
+            if let Some(r) = matches {
+                kept = Some(r.clone());
+                continue;
+            }
+            if version > self.own {
+                log::line("A waiting setup file had no record of its check, so it was deleted.");
+            }
+            if let Err(e) = std::fs::remove_file(entry.path()) {
+                log::report(
+                    "Couldn't delete a waiting setup file.",
+                    e.raw_os_error().map(|c| c as u32),
+                );
             }
         }
-        newest
+        kept
     }
 
     /// Deletes every waiting setup file (after two failed tries at installing one).
     pub fn forget_pending(&mut self) {
+        self.forget_files();
+        log::line("The update failed twice, so its setup file was deleted.");
+    }
+
+    /// Deletes every waiting setup file; nothing waits any more.
+    fn forget_files(&mut self) {
+        self.waiting = None;
+        if self.ready().is_some() {
+            self.status.state = UpdateState::Idle;
+        }
         let Some(pending) = self.dir().map(|d| d.join("pending")) else {
             return;
         };
@@ -190,7 +235,6 @@ impl Updates {
                 }
             }
         }
-        log::line("The update failed twice, so its setup file was deleted.");
     }
 
     fn schedule(&self, after: Duration) {
@@ -329,9 +373,19 @@ impl Updates {
                     log::line("Nookery is up to date.");
                     self.status.state = UpdateState::Idle;
                 }
-                Ok(FetchReply::Ready { version, notes }) => {
+                Ok(FetchReply::Ready {
+                    version,
+                    notes,
+                    sha256,
+                    size,
+                }) => {
                     log::line("An update is ready to install.");
                     fresh = Some(version.clone());
+                    self.waiting = Some(PendingUpdate {
+                        version: version.clone(),
+                        sha256,
+                        size,
+                    });
                     self.status.state = UpdateState::Ready { version, notes };
                 }
                 Ok(FetchReply::Failed(code)) | Err(code) => {
@@ -347,11 +401,17 @@ impl Updates {
     }
 
     /// The waiting setup file and the arguments that install it, once this process has
-    /// gone: `--apply-update [--relaunch] --wait <pid>`.
-    pub fn apply_command(&self, relaunch: bool) -> Option<(PathBuf, Vec<String>)> {
-        let version = self.ready()?;
-        let exe = self.dir()?.join("pending").join(setup_name(version));
-        if !exe.is_file() {
+    /// gone: `--apply-update [--relaunch] --wait <pid>`. The file is checked again first
+    /// ([`check_waiting`]); one that fails is deleted and None returned.
+    pub fn apply_command(&mut self, relaunch: bool) -> Option<(PathBuf, Vec<String>)> {
+        let version = self.ready()?.to_owned();
+        let exe = self.dir()?.join("pending").join(setup_name(&version));
+        let record = self.waiting.as_ref().filter(|w| w.version == version);
+        if let Err(why) = check_waiting(&exe, record) {
+            log::line(&format!(
+                "The waiting update's setup file failed its check ({why}), so it was deleted."
+            ));
+            self.forget_files();
             return None;
         }
         let mut args = vec!["--apply-update".to_owned()];
@@ -371,6 +431,27 @@ impl Updates {
             KillTimer(self.hwnd as HWND, RESTART_TIMER);
         }
     }
+}
+
+/// Checks a waiting setup file just before it runs: it is there, its size and SHA-256 are
+/// still `record`'s, and its signer is this build's (when it is signed). Err with why not.
+pub fn check_waiting(exe: &Path, record: Option<&PendingUpdate>) -> Result<(), &'static str> {
+    use nookery_win::verify;
+    let record = record.ok_or("no record of its check")?;
+    let want = release::from_hex(&record.sha256).ok_or("no record of its check")?;
+    let size = std::fs::metadata(exe).map_err(|_| "it is gone")?.len();
+    if size != record.size {
+        return Err("its size changed");
+    }
+    if verify::sha256_file(exe).map_err(|_| "it couldn't be read")? != want {
+        return Err("its SHA-256 changed");
+    }
+    verify::verify_signature_with(
+        exe,
+        verify::SIGNER_SHA256.as_ref(),
+        verify::Revocation::Offline,
+    )
+    .map_err(|_| "its signature didn't verify")
 }
 
 /// Starts the installing setup file outside this process's job, so it outlives it.

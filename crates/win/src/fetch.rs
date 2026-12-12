@@ -9,14 +9,19 @@
 //! - Nothing is sent but `User-Agent: Nookery/<version>`: no cookies, no ids.
 //! - Every read stops at a cap. A download is hashed (SHA-256, BCrypt) as it is written, and
 //!   a wrong size or hash leaves no file.
-//! - [`signer`] and [`verify_signature`]: `WinVerifyTrust` with revocation checked along the
-//!   whole chain, then the signing certificate's SHA-256 thumbprint against [`SIGNER_SHA256`].
+//! - The hashing and the signature check are in [`crate::verify`] (re-exported here), which
+//!   the main process uses too without linking any of WinHTTP.
 
+use crate::verify::Sha256;
+pub use crate::verify::{
+    Revocation, SIGNER_SHA256, sha256, sha256_file, signer, signer_with, verify_signature,
+    verify_signature_with,
+};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
     WINHTTP_DISABLE_COOKIES, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTP,
@@ -26,15 +31,6 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
-};
-use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash,
-    BCryptFinishHash, BCryptHashData,
-};
-use windows_sys::Win32::Security::WinTrust::{
-    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
-    WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows_sys::core::w;
 
@@ -79,7 +75,7 @@ impl Error {
         Error::Win32(unsafe { GetLastError() })
     }
 
-    fn io(e: &io::Error) -> Error {
+    pub(crate) fn io(e: &io::Error) -> Error {
         Error::Win32(e.raw_os_error().map_or(1, |c| c as u32))
     }
 }
@@ -101,16 +97,9 @@ impl Rules {
     }
 }
 
-/// The feed's address: the one packed in ([`nookery_core::release::FEED_URL`]), or, under the
-/// development rules (debug or `measure`), `NOOKERY_FEED_URL` when it is set. Empty means
-/// updates are off.
-pub fn feed_url() -> String {
-    #[cfg(any(debug_assertions, feature = "measure"))]
-    if let Some(url) = std::env::var_os("NOOKERY_FEED_URL") {
-        return url.to_string_lossy().into_owned();
-    }
-    nookery_core::release::FEED_URL.to_owned()
-}
+/// The feed's address ([`nookery_core::release::feed_url`], where `nookery.exe` reads it
+/// without linking this module).
+pub use nookery_core::release::feed_url;
 
 const MAX_REDIRECTS: usize = 5;
 
@@ -154,28 +143,6 @@ pub fn download(
         let _ = std::fs::remove_file(to);
     }
     result
-}
-
-/// SHA-256 of `bytes`.
-pub fn sha256(bytes: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new().expect("SHA-256 is always there");
-    h.update(bytes).expect("hashing in memory");
-    h.finish().expect("hashing in memory")
-}
-
-/// SHA-256 of a file, read in chunks.
-pub fn sha256_file(path: &Path) -> Result<[u8; 32], Error> {
-    use std::io::Read;
-    let mut file = File::open(path).map_err(|e| Error::io(&e))?;
-    let mut h = Sha256::new()?;
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf).map_err(|e| Error::io(&e))?;
-        if n == 0 {
-            return h.finish();
-        }
-        h.update(&buf[..n])?;
-    }
 }
 
 // ---- WinHTTP --------------------------------------------------------------------------------
@@ -459,167 +426,4 @@ fn query_text(request: &Internet, what: u32) -> Result<String, Error> {
         return Err(Error::last());
     }
     Ok(String::from_utf16_lossy(&buf[..len as usize / 2]))
-}
-
-// ---- SHA-256 --------------------------------------------------------------------------------
-
-struct Sha256(BCRYPT_HASH_HANDLE);
-
-impl Sha256 {
-    fn new() -> Result<Sha256, Error> {
-        let mut h: BCRYPT_HASH_HANDLE = std::ptr::null_mut();
-        // SAFETY: the SHA-256 pseudo-handle; BCrypt allocates the hash object itself.
-        let status = unsafe {
-            BCryptCreateHash(
-                BCRYPT_SHA256_ALG_HANDLE,
-                &mut h,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null(),
-                0,
-                0,
-            )
-        };
-        if status < 0 {
-            Err(Error::Win32(status as u32))
-        } else {
-            Ok(Sha256(h))
-        }
-    }
-
-    fn update(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        for chunk in bytes.chunks(u32::MAX as usize) {
-            // SAFETY: an open hash; `chunk` is live.
-            let status = unsafe { BCryptHashData(self.0, chunk.as_ptr(), chunk.len() as u32, 0) };
-            if status < 0 {
-                return Err(Error::Win32(status as u32));
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Result<[u8; 32], Error> {
-        let mut out = [0u8; 32];
-        // SAFETY: an open hash; `out` holds 32 bytes.
-        let status = unsafe { BCryptFinishHash(self.0, out.as_mut_ptr(), 32, 0) };
-        if status < 0 {
-            Err(Error::Win32(status as u32))
-        } else {
-            Ok(out)
-        }
-    }
-}
-
-impl Drop for Sha256 {
-    fn drop(&mut self) {
-        // SAFETY: an open hash, destroyed once.
-        unsafe { BCryptDestroyHash(self.0) };
-    }
-}
-
-// ---- signatures -----------------------------------------------------------------------------
-
-const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
-const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003_u32 as i32;
-const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001_u32 as i32;
-
-/// The SHA-256 thumbprint (of the DER encoding) of the certificate that must sign a
-/// downloaded setup file. `None` while Nookery's releases are unsigned: then no signature is
-/// checked at all (see [`verify_signature`]). When signing is added, set this to the signing
-/// certificate's thumbprint, and every update must be signed by exactly that certificate.
-pub const SIGNER_SHA256: Option<[u8; 32]> = None;
-
-/// The SHA-256 thumbprint of the certificate that signed `path` (an embedded Authenticode
-/// signature that Windows trusts, revocation checked along the whole chain), None for an
-/// unsigned file, or an error for a signature that doesn't verify.
-pub fn signer(path: &Path) -> Result<Option<[u8; 32]>, Error> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut file = WINTRUST_FILE_INFO {
-        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
-        pcwszFilePath: wide.as_ptr(),
-        hFile: std::ptr::null_mut(),
-        pgKnownSubject: std::ptr::null_mut(),
-    };
-    let mut data = WINTRUST_DATA {
-        cbStruct: size_of::<WINTRUST_DATA>() as u32,
-        dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
-        dwUnionChoice: WTD_CHOICE_FILE,
-        dwStateAction: WTD_STATEACTION_VERIFY,
-        ..Default::default()
-    };
-    data.Anonymous.pFile = &mut file;
-    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    // SAFETY: `data` and `file` are live; no window.
-    let result = unsafe {
-        WinVerifyTrust(
-            INVALID_HANDLE_VALUE as _,
-            &mut action,
-            (&raw mut data).cast(),
-        )
-    };
-    let thumbprint = if result == 0 {
-        // SAFETY: verified, so the state data holds the signer's chain.
-        unsafe {
-            let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
-            let signer = if provider.is_null() {
-                std::ptr::null_mut()
-            } else {
-                WTHelperGetProvSignerFromChain(provider, 0, 0, 0)
-            };
-            if signer.is_null() || (*signer).csCertChain == 0 {
-                None
-            } else {
-                // The chain's first element is the signing (leaf) certificate.
-                let cert = (*(*signer).pasCertChain).pCert;
-                if cert.is_null() || (*cert).pbCertEncoded.is_null() {
-                    None
-                } else {
-                    let der = std::slice::from_raw_parts(
-                        (*cert).pbCertEncoded,
-                        (*cert).cbCertEncoded as usize,
-                    );
-                    Some(sha256(der))
-                }
-            }
-        }
-    } else {
-        None
-    };
-    data.dwStateAction = WTD_STATEACTION_CLOSE;
-    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    // SAFETY: closes the state the verify opened.
-    unsafe {
-        WinVerifyTrust(
-            INVALID_HANDLE_VALUE as _,
-            &mut action,
-            (&raw mut data).cast(),
-        )
-    };
-    match result {
-        // Verified, but no certificate could be read: never treated as unsigned.
-        0 => thumbprint.map(Some).ok_or(Error::WrongSigner),
-        TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN => Ok(None),
-        other => Err(Error::Win32(other as u32)),
-    }
-}
-
-/// Checks `path`'s signature against `expected`, a certificate's SHA-256 thumbprint
-/// (normally [`SIGNER_SHA256`]).
-///
-/// - With one, it fails closed: an unsigned file, a signature that doesn't verify (revoked
-///   included), or any other certificate is an error.
-/// - With none (today: releases are unsigned), no signature is checked at all; the file passes.
-///
-/// Either way this is on top of, never instead of, the size and SHA-256 from the feed that
-/// [`download`] always checks: a file reaches here only after those matched.
-pub fn verify_signature(path: &Path, expected: Option<&[u8; 32]>) -> Result<(), Error> {
-    let Some(want) = expected else {
-        return Ok(());
-    };
-    match signer(path)? {
-        Some(got) if got == *want => Ok(()),
-        _ => Err(Error::WrongSigner),
-    }
 }

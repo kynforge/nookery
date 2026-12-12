@@ -7,6 +7,10 @@ license.workspace = true
 [lib]
 name = "nookery_core"
 
+[features]
+# Sandbox measurement builds only, never shipped: the update feed's development switch.
+measure = []
+
 [dependencies]
 indexmap = { version = "2.14.2", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
