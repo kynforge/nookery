@@ -79,7 +79,7 @@ use nookery_core::view::Action;
 use nookery_core::view::{
     Hit, Key, NookView, Notice, Peek, TITLE_HEIGHT, ViewItem, roll_done, roll_height,
 };
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::rc::{Rc, Weak};
@@ -214,7 +214,8 @@ const LINE_DIPS: f64 = 16.0;
 thread_local! {
     static WINDOWS: RefCell<HashMap<isize, Weak<RefCell<State>>>> = RefCell::new(HashMap::new());
     static ANIMATING: RefCell<Vec<Weak<RefCell<State>>>> = const { RefCell::new(Vec::new()) };
-    static RENDERER: OnceCell<Rc<Renderer>> = const { OnceCell::new() };
+    /// Made by the first nook, kept for the rest, and let go by [`release_renderer`].
+    static RENDERER: RefCell<Option<Rc<Renderer>>> = const { RefCell::new(None) };
     /// DPI changes that arrived while their window was busy: (dpi, suggested rectangle).
     static DPI_LATER: RefCell<HashMap<isize, (u32, RECT)>> = RefCell::new(HashMap::new());
     /// Windows told their menu closed while they were busy: applied once they're free.
@@ -231,13 +232,23 @@ fn floating() -> bool {
 
 fn renderer() -> io::Result<Rc<Renderer>> {
     RENDERER.with(|cell| {
-        if let Some(r) = cell.get() {
+        if let Some(r) = &*cell.borrow() {
             return Ok(r.clone());
         }
         let r = Rc::new(Renderer::new()?);
-        let _ = cell.set(r.clone());
+        *cell.borrow_mut() = Some(r.clone());
         Ok(r)
     })
+}
+
+/// Lets go of the nooks' renderer once their windows have closed, so its Direct2D factory,
+/// and the WARP device inside it, are released before the process ends. A thread-local's
+/// destructor doesn't run on the main thread before `ExitProcess`, and WARP's own detach,
+/// with a device still alive, waits about two seconds for worker threads `ExitProcess` has
+/// already ended: the copy that was asked to close would hold its files that long.
+pub fn release_renderer() {
+    let r = RENDERER.with(|cell| cell.borrow_mut().take());
+    drop(r);
 }
 
 fn register_class() -> io::Result<()> {

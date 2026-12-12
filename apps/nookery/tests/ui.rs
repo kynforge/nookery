@@ -305,6 +305,10 @@ mod tests {
                 a_background_start_with_no_nooks_starts_no_ui,
             ),
             (
+                "a_background_first_start_starts_no_ui",
+                a_background_first_start_starts_no_ui,
+            ),
+            (
                 "the_trays_tidy_opens_the_tidy_window_and_no_dialog",
                 the_trays_tidy_opens_the_tidy_window_and_no_dialog,
             ),
@@ -1640,6 +1644,25 @@ mod tests {
         sb.release_all(app);
     }
 
+    /// Sign-in before anyone was welcomed (setup's Open Nookery not used): still silent, and
+    /// Welcome comes at the next start someone asks for.
+    fn a_background_first_start_starts_no_ui() {
+        let sb = Sandbox::new();
+        fs::write(sb.data("settings.json"), r#"{"QuickHide": false}"#).unwrap();
+        sb.nooks(&[sb.file("a.txt")], "group");
+        let app = sb.start_with(&["--background"], &[]);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(stub_pids(&sb), [0u32; 0]);
+        sb.release_all(app);
+        let app = sb.start(&[]);
+        assert!(
+            eventually(Duration::from_secs(10), || started_with(&sb, "welcome")
+                == 1),
+            "Welcome"
+        );
+        sb.release_all(app);
+    }
+
     fn the_trays_tidy_opens_the_tidy_window_and_no_dialog() {
         let sb = Sandbox::new();
         sb.nooks(&[], "group");
@@ -2574,6 +2597,9 @@ mod tests {
             "the check can see modules"
         );
         assert!(!has_module(app.pid(), "winhttp.dll"));
+        // The tray's glyphs are uncompressed, so no imaging codec loads to read them.
+        assert!(!has_module(app.pid(), "windowscodecs.dll"));
+        assert!(!has_module(app.pid(), "IconCodecService.dll"));
 
         // A click on the notification opens About.
         app.ask(TEST_BALLOON_CLICK, 0);

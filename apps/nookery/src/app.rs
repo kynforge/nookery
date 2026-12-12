@@ -455,7 +455,7 @@ fn install_console_handler() {
 /// Runs the app until it exits: the start (as `App.OnStartup` and `NookManager.Start`), then
 /// the message loop. `instance` is the single-instance lock, held until this returns.
 /// Runs the app until it's closed. `background`: started with `--background` (as Start with
-/// Windows will), so Welcome doesn't open just because there are no nooks.
+/// Windows will), so it opens no window: Welcome waits for a start someone asked for.
 pub fn run(
     instance: Instance,
     signals: Arc<Signals>,
@@ -550,6 +550,8 @@ pub fn run(
         drop(app);
     }
     SAVER.with(|s| s.borrow_mut().take());
+    // The nooks are gone: their renderer goes too, or the process takes seconds to end.
+    nook_window::release_renderer();
     unsafe { DestroyWindow(hwnd) };
     drop(instance);
     code
@@ -1193,9 +1195,13 @@ impl App {
     }
 
     /// `OnStartup`'s rule: Welcome when no one has been welcomed yet, or when there are no
-    /// nooks to show that Nookery runs (unless it started in the background).
+    /// nooks to show that Nookery runs. Never at a background start (sign-in): that start is
+    /// silent, and Welcome waits for a start someone asked for.
     fn welcome_at_start(&mut self, background: bool) {
-        if !self.settings.has_welcomed || (self.engine.layout().nooks.is_empty() && !background) {
+        if background {
+            return;
+        }
+        if !self.settings.has_welcomed || self.engine.layout().nooks.is_empty() {
             self.open_window(WindowRequest::Welcome);
         }
     }

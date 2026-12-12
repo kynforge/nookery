@@ -5,7 +5,7 @@
 //!   Also `nookery-<d>.png`, its 256 px image, for the UI's windows.
 //! - `tray-<d>-dark.ico` (white, for a dark taskbar) and `tray-<d>-light.ico` (`#1C1C1C`, for a
 //!   light one) at [`TRAY_SIZES`]: 16 px from the pixel-fitted `tray-<d>-px16.svg`, the rest
-//!   from `tray-<d>.svg`.
+//!   from `tray-<d>.svg`. Uncompressed (DIB) images, so loading them needs no imaging codec.
 //! - With `--sheet <png>`, the contact sheet for picking one: each candidate on dark and light
 //!   backgrounds at several sizes, as a Start menu tile and a taskbar button, and the tray
 //!   glyphs at 100%, 150% and 200% on dark and light taskbars.
@@ -59,7 +59,7 @@ fn png(pixmap: &Pixmap) -> Vec<u8> {
     pixmap.encode_png().expect("a pixmap encodes as PNG")
 }
 
-/// An `.ico` holding one PNG-compressed image per `(size, png)`: the header, one directory
+/// An `.ico` holding one image per `(size, data)` (PNG or DIB): the header, one directory
 /// entry each, then the images.
 pub fn ico(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -143,6 +143,46 @@ fn as_ico(images: &[(u32, Pixmap)]) -> Vec<u8> {
     ico(&pngs)
 }
 
+/// One `.ico` image as an uncompressed 32-bit DIB: the header, the colour rows (bottom row
+/// first, straight alpha) and the AND mask (set where a pixel is clear).
+pub fn dib(pixmap: &Pixmap) -> Vec<u8> {
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let mask_stride = w.div_ceil(32) * 4;
+    let mut out = Vec::new();
+    out.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(2 * h as i32).to_le_bytes()); // the colour rows and the mask
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(w * h * 4 + mask_stride * h).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]); // resolution, palette
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let c = pixmap.pixel(x, y).expect("inside").demultiply();
+            out.extend_from_slice(&[c.blue(), c.green(), c.red(), c.alpha()]);
+        }
+    }
+    for y in (0..h).rev() {
+        let mut row = vec![0u8; mask_stride as usize];
+        for x in 0..w {
+            if pixmap.pixel(x, y).expect("inside").alpha() == 0 {
+                row[(x / 8) as usize] |= 0x80 >> (x % 8);
+            }
+        }
+        out.extend_from_slice(&row);
+    }
+    out
+}
+
+/// An `.ico` of uncompressed images, for the tray: Windows reads a PNG image in an icon with
+/// the Windows Imaging Component, which would load two more DLLs into the main process for
+/// four small glyphs.
+fn as_dib_ico(images: &[(u32, Pixmap)]) -> Vec<u8> {
+    let dibs: Vec<(u32, Vec<u8>)> = images.iter().map(|(s, p)| (*s, dib(p))).collect();
+    ico(&dibs)
+}
+
 /// Writes the shipped candidate's `.ico` files into `dir`.
 pub fn write_icons(dir: &Path) -> Result<(), String> {
     let d = SHIPPED;
@@ -156,11 +196,11 @@ pub fn write_icons(dir: &Path) -> Result<(), String> {
     write(format!("nookery-{d}.png"), png(largest))?;
     write(
         format!("tray-{d}-dark.ico"),
-        as_ico(&tray_icon(dir, d, false)?),
+        as_dib_ico(&tray_icon(dir, d, false)?),
     )?;
     write(
         format!("tray-{d}-light.ico"),
-        as_ico(&tray_icon(dir, d, true)?),
+        as_dib_ico(&tray_icon(dir, d, true)?),
     )?;
     Ok(())
 }
@@ -368,6 +408,50 @@ mod tests {
             let at = 6 + 16 * i;
             let offset = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap()) as usize;
             assert_eq!(&bytes[offset..offset + 4], b"\x89PNG");
+        }
+    }
+
+    #[test]
+    fn a_tray_ico_holds_uncompressed_images() {
+        let tree = parse(TEST_SVG, false).unwrap();
+        let images = renders(&tree, None, &TRAY_SIZES);
+        let bytes = as_dib_ico(&images);
+        assert_eq!(sizes_in(&bytes), TRAY_SIZES);
+        for (i, (size, _)) in images.iter().enumerate() {
+            let at = 6 + 16 * i;
+            let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
+            let offset = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap()) as usize;
+            let image = &bytes[offset..offset + len];
+            assert_eq!(
+                &image[..4],
+                &40u32.to_le_bytes(),
+                "a BITMAPINFOHEADER, not PNG"
+            );
+            assert_eq!(&image[4..8], &(*size as i32).to_le_bytes());
+            assert_eq!(&image[8..12], &(2 * *size as i32).to_le_bytes());
+            assert_eq!(
+                len,
+                40 + (size * size * 4 + size.div_ceil(32) * 4 * size) as usize
+            );
+        }
+    }
+
+    #[test]
+    fn the_shipped_tray_icons_are_uncompressed() {
+        for light in ["dark", "light"] {
+            let bytes =
+                std::fs::read(assets().join(format!("tray-{SHIPPED}-{light}.ico"))).unwrap();
+            let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+            for i in 0..count {
+                let at = 6 + 16 * i;
+                let offset =
+                    u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap()) as usize;
+                assert_ne!(
+                    &bytes[offset..offset + 4],
+                    b"\x89PNG",
+                    "tray-{SHIPPED}-{light}.ico"
+                );
+            }
         }
     }
 
