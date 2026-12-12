@@ -1102,6 +1102,13 @@ impl State {
         None
     }
 
+    /// Whether the left mouse button is down now. A test that sets the pointer
+    /// (`set_pointer_for_tests`) has it up: otherwise this reads the real
+    /// button, which someone using the computer while the tests run may be holding.
+    fn left_button_down(&self) -> bool {
+        self.pointer_for_tests().is_none() && unsafe { GetKeyState(i32::from(VK_LBUTTON)) } < 0
+    }
+
     fn cursor(&self) -> POINT {
         if let Some(p) = self.pointer_for_tests() {
             return p;
@@ -1381,8 +1388,7 @@ impl State {
     fn on_peek_timer(&mut self) {
         unsafe { KillTimer(self.hwnd, PEEK_TIMER) };
         self.peek_timer = false;
-        let left_down = unsafe { GetKeyState(i32::from(VK_LBUTTON)) } < 0;
-        if let Some(open) = self.peek.poll(Instant::now(), left_down) {
+        if let Some(open) = self.peek.poll(Instant::now(), self.left_button_down()) {
             let to = if open {
                 self.open_height_dips()
             } else {
