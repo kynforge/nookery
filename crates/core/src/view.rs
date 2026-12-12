@@ -106,7 +106,7 @@ pub struct ViewItem {
 /// What is under a point of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
-    /// Drag to move, double-click to roll up, right-click for the nook's menu.
+    /// Click to roll up or open (as the chevron), drag to move, right-click for the nook's menu.
     Title,
     Chevron,
     Item(usize),

@@ -1106,6 +1106,75 @@ fn the_chevron_toggles_the_roll_and_the_banner_button_hides_shared_items() {
     );
 }
 
+/// Presses the left button on the title at (`x`, `y`) in the window's DIPs, as Windows sends
+/// it there: a non-client press on the caption, in screen pixels.
+fn press_title(f: &Fixture, x: f64, y: f64, double: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN};
+    let p = f.screen(x, y);
+    let msg = if double {
+        WM_NCLBUTTONDBLCLK
+    } else {
+        WM_NCLBUTTONDOWN
+    };
+    f.send(msg, HTCAPTION as WPARAM, lparam(p.x, p.y));
+}
+
+const MK_LBUTTON: WPARAM = 0x0001;
+
+#[test]
+fn a_click_anywhere_on_the_title_toggles_the_roll_on_the_release() {
+    for rolled_up in [false, true] {
+        let f = window_with(6, rolled_up, false);
+        press_title(&f, 60.0, 15.0, false);
+        assert!(f.calls().is_empty(), "on the release, not the press");
+        f.send(WM_LBUTTONUP, 0, f.client(61.0, 16.0));
+        assert_eq!(f.calls(), vec![Call::Toggle("nook-1".into())]);
+    }
+}
+
+#[test]
+fn dragging_the_title_past_the_drag_distance_moves_without_toggling() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG};
+    let f = window();
+    press_title(&f, 60.0, 15.0, false);
+    let s = f.dpi_scale();
+    let (x, y) = ((60.0 * s).round() as i32, (15.0 * s).round() as i32);
+    let cx = unsafe { GetSystemMetrics(SM_CXDRAG) };
+    // Within the drag distance: still a click.
+    f.send(WM_MOUSEMOVE, MK_LBUTTON, lparam(x + cx - 1, y));
+    // Past it: a move (the system's loop only runs while the button is really down).
+    f.send(WM_MOUSEMOVE, MK_LBUTTON, lparam(x + cx + 10, y));
+    f.send(WM_LBUTTONUP, 0, lparam(x, y));
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
+
+#[test]
+fn a_double_click_on_the_title_toggles_once() {
+    let f = window();
+    press_title(&f, 60.0, 15.0, false);
+    f.send(WM_LBUTTONUP, 0, f.client(60.0, 15.0));
+    press_title(&f, 60.0, 15.0, true);
+    f.send(WM_LBUTTONUP, 0, f.client(60.0, 15.0));
+    assert_eq!(f.calls(), vec![Call::Toggle("nook-1".into())]);
+    // The next click is a click again.
+    press_title(&f, 60.0, 15.0, false);
+    f.send(WM_LBUTTONUP, 0, f.client(60.0, 15.0));
+    assert_eq!(
+        f.calls(),
+        vec![Call::Toggle("nook-1".into()), Call::Toggle("nook-1".into())]
+    );
+}
+
+#[test]
+fn a_title_press_that_loses_the_mouse_does_not_toggle() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED;
+    let f = window();
+    press_title(&f, 60.0, 15.0, false);
+    f.send(WM_CAPTURECHANGED, 0, 0);
+    f.send(WM_LBUTTONUP, 0, f.client(60.0, 15.0));
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
+
 #[test]
 fn a_double_click_on_an_item_opens_it_and_enter_opens_the_selection() {
     let f = window();
@@ -1706,15 +1775,14 @@ fn clicks_keys_and_the_wheel_on_the_list_do_nothing_while_a_notice_shows() {
     f.send(WM_KEYDOWN, VK_DELETE, 0);
     f.send(WM_KEYDOWN, VK_APPS, 0);
     f.send(WM_MOUSEWHEEL, (-120i16 as u16 as WPARAM) << 16, 0);
-    // The chevron doesn't roll the nook, nor does a double-click on the title.
+    // The chevron doesn't roll the nook, nor does a click or double-click on the title.
     let w = START.width * f.scale / f.dpi_scale();
     f.send(WM_LBUTTONDOWN, 0, f.client(w - 1.0 - 8.0 - 11.0, 18.0));
     f.send(WM_LBUTTONUP, 0, f.client(w - 1.0 - 8.0 - 11.0, 18.0));
-    f.send(
-        windows_sys::Win32::UI::WindowsAndMessaging::WM_NCLBUTTONDBLCLK,
-        HTCAPTION as WPARAM,
-        0,
-    );
+    press_title(&f, 60.0, 15.0, false);
+    f.send(WM_LBUTTONUP, 0, f.client(60.0, 15.0));
+    press_title(&f, 60.0, 15.0, true);
+    f.send(WM_LBUTTONUP, 0, f.client(60.0, 15.0));
     assert_eq!(f.calls(), []);
     let p = f.window.probe();
     assert!(p.selected.is_empty() && !p.menu_open && p.notice);

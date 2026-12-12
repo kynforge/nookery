@@ -24,6 +24,12 @@
 //! [`Peek::deadline`] is set, the tooltip and hover timers only while the pointer rests on an
 //! item.
 //!
+//! A click anywhere on the title rolls the nook up or opens it, as the chevron does, on the
+//! button-up. The window takes the title's press itself ([`TitlePress`]): only once the
+//! pointer passes the system's drag distance does it hand over to the system's move loop
+//! (`SC_MOVE`), so a drag moves the nook without toggling it. The second press of a
+//! double-click doesn't toggle again, so a double-click still rolls the nook once.
+//!
 //! A right-click on an item (or the menu key) asks the host for the item menu
 //! ([`NookHost::item_menu`]), which returns at once; the window counts the menu as open, so a
 //! peek stays open and no hover warm-up fires, until the host calls
@@ -71,6 +77,7 @@ use crate::displays::{from_px, monitor_dpi, system_scale, to_px};
 use crate::dragdrop::{self, DropData, DropHandler, Registration};
 use crate::render::{IconPixels, Icons, Renderer, Surface};
 use nookery_core::appearance::{self, AccentMode};
+use nookery_core::clicks::TitlePress;
 use nookery_core::drops::DropEffect;
 use nookery_core::model::{Nook, Rect};
 use nookery_core::placements::{MIN_HEIGHT, MIN_WIDTH};
@@ -102,17 +109,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GetAncestor, GetCursorPos,
     GetSystemMetrics, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
     HTLEFT, HTNOWHERE, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW,
-    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG,
-    SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA,
-    UpdateLayeredWindow, WINDOWPOS, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP,
-    WM_RBUTTONUP, WM_SETFOCUS, WM_SIZING, WM_SYSKEYDOWN, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
-    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
-    WindowFromPoint,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SC_MOVE, SM_CXDRAG,
+    SM_CYDRAG, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WINDOWPOS, WM_CAPTURECHANGED,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZING, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WMSZ_BOTTOM,
+    WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
+    WMSZ_TOPRIGHT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 use windows_sys::core::w;
 
@@ -518,6 +525,7 @@ impl NookWindow {
             pointer_from: (0.0, 0.0),
             pressed: None,
             press_at: None,
+            title_press: None,
             drag: None,
             drops: VecDeque::new(),
             focused: false,
@@ -883,6 +891,8 @@ struct Anim {
 enum Effect {
     Commit(Rect),
     Toggle,
+    /// The title was dragged: the system's move loop takes over (while the button is down).
+    Move,
     Open(Vec<String>),
     HideShared,
     Menu(POINT),
@@ -985,6 +995,8 @@ struct State {
     pressed: Option<Hit>,
     /// Where (client pixels) it went down on an item, to tell a drag from a click.
     press_at: Option<(i32, i32)>,
+    /// A press on the title, until its release (a click toggles the roll) or a drag.
+    title_press: Option<TitlePress>,
     /// What is being dragged over the nook, from `DragEnter` until it leaves or drops.
     drag: Option<DropData>,
     /// Drops waiting for `WM_NOOK_DROP`: (data, index, ctrl).
@@ -1854,22 +1866,21 @@ impl State {
                 let (x, y) = self.screen_to_dips(x_of(lparam), y_of(lparam));
                 Handled::with(hit_code(self.view.hit(x, y)) as LRESULT)
             }
-            WM_NCLBUTTONDOWN if wparam == HTCAPTION as WPARAM => {
-                // Pressing the title is for dragging or double-clicking, not hovering.
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam == HTCAPTION as WPARAM => {
+                // Pressing the title is for clicking or dragging, not hovering. A click rolls
+                // the nook up or opens it on the release; a drag past the system's distance
+                // hands over to the system's move loop (see `TitlePress`).
                 self.peek.title_pressed();
                 self.arm_peek();
                 self.set_tip_target(None);
-                None // the system's move loop
-            }
-            WM_NCLBUTTONDBLCLK if wparam == HTCAPTION as WPARAM => {
-                self.peek.title_pressed();
-                self.arm_peek();
-                // A notice holds the nook open until it is answered.
-                if self.view.notice().is_some() {
-                    return Handled::with(0);
-                }
-                self.finish_editor(true);
-                Handled::effect(0, Effect::Toggle)
+                let p = point_of(lparam);
+                let r = window_rect(self.hwnd);
+                let drag = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+                let second = msg == WM_NCLBUTTONDBLCLK;
+                self.title_press = Some(TitlePress::new(p.x - r.left, p.y - r.top, drag, second));
+                // The button-up comes here even if the pointer leaves the nook first.
+                unsafe { SetCapture(self.hwnd) };
+                Handled::with(0)
             }
             // While a notice shows, no menu: it's answered first.
             WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM && self.view.notice().is_some() => {
@@ -1888,6 +1899,15 @@ impl State {
                 None
             }
             WM_MOUSEMOVE => {
+                if wparam & MK_LBUTTON_DOWN != 0
+                    && let Some(press) = &mut self.title_press
+                    && press.moved(x_of(lparam), y_of(lparam))
+                {
+                    self.title_press = None;
+                    // The system's move loop takes the mouse from here.
+                    unsafe { ReleaseCapture() };
+                    return Handled::effect(0, Effect::Move);
+                }
                 if wparam & MK_LBUTTON_DOWN != 0
                     && let Some(drag) = self.maybe_drag_out(x_of(lparam), y_of(lparam))
                 {
@@ -1912,6 +1932,22 @@ impl State {
                 let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
                 Some(self.left_down(x, y, msg == WM_LBUTTONDBLCLK))
             }
+            WM_LBUTTONUP if self.title_press.is_some() => {
+                let click = self
+                    .title_press
+                    .take()
+                    .is_some_and(|p| p.released(x_of(lparam), y_of(lparam)));
+                unsafe { ReleaseCapture() };
+                // A notice holds the nook open until it is answered.
+                if !click || self.view.notice().is_some() {
+                    return Handled::with(0);
+                }
+                // As the chevron does.
+                self.finish_editor(true);
+                self.peek.chevron_clicked();
+                self.arm_peek();
+                Handled::effect(0, Effect::Toggle)
+            }
             WM_LBUTTONUP => {
                 let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
                 self.press_at = None;
@@ -1932,6 +1968,7 @@ impl State {
             WM_CAPTURECHANGED => {
                 // The press is over without a release here (another window took the mouse).
                 self.press_at = None;
+                self.title_press = None;
                 if self.pressed.take().is_some() {
                     self.view.drag_started();
                 }
@@ -2483,6 +2520,21 @@ fn run_effects(state: &Rc<RefCell<State>>, effects: Vec<Effect>) {
         match effect {
             Effect::Commit(r) => h.commit(&id, r),
             Effect::Toggle => h.toggle_rolled_up(&id),
+            Effect::Move => {
+                drop(h);
+                // Neither the window nor the host is borrowed: the move loop sends
+                // WM_MOVING and friends. Only while the button is still down: without it
+                // the loop would wait for the keyboard.
+                if unsafe { GetKeyState(i32::from(VK_LBUTTON)) } < 0 {
+                    unsafe {
+                        SendMessageW(hwnd, WM_SYSCOMMAND, (SC_MOVE | HTCAPTION) as WPARAM, 0)
+                    };
+                }
+                // The move loop took the pointer's messages.
+                if let Ok(mut s) = state.try_borrow_mut() {
+                    per_monitor_v2(|| s.maybe_left());
+                }
+            }
             Effect::Open(paths) => h.open(&paths),
             Effect::HideShared => h.hide_shared_now(),
             Effect::ItemMenu {
