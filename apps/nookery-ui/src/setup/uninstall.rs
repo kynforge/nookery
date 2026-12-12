@@ -22,8 +22,10 @@
 //!
 //! `--silent`: the same with no window, and settings kept. 0 when complete; 1 with nothing
 //! removed; 2 when shared shortcuts stay hidden and everything but the data folder is removed.
-//! (The first process's own exit code is only whether the copy started: it has to exit for its
-//! folder to go.)
+//! The first process waits for the copy and exits with its code, so Installed apps and scripts
+//! see the real result. Its exe is running from the install folder meanwhile, so before the
+//! folder goes the copy moves that exe into its own folder in `%TEMP%` (a running exe can be
+//! moved, not deleted), where it goes with the rest; on a failure it's moved back.
 
 use super::dev_rules;
 use nookery_win::child;
@@ -125,7 +127,13 @@ pub struct Removed {
 pub struct Uninstall {
     /// `NOOKERY_SANDBOX` under the development rules.
     pub sandbox: Option<PathBuf>,
+    /// Where the installed `nookery-ui.exe` is moved before the install folder is removed:
+    /// the temp copy's own folder. None leaves it to [`install::remove`].
+    pub park: Option<PathBuf>,
 }
+
+/// The installed `nookery-ui.exe`'s name once moved into the temp copy's folder.
+const PARKED_UI: &str = "installed-nookery-ui.exe";
 
 impl Uninstall {
     /// For this process. `from` is the install folder the first process ran from: it must be
@@ -141,7 +149,10 @@ impl Uninstall {
         } else {
             None
         };
-        let uninstall = Uninstall { sandbox };
+        let park = std::env::current_exe()
+            .ok()
+            .and_then(|me| me.parent().map(Path::to_owned));
+        let uninstall = Uninstall { sandbox, park };
         let dir = uninstall.places().map_err(|_| exit::FAILED)?.dir();
         if !same_folder(from, &dir) {
             eprintln!("The uninstaller only removes Nookery's own install folder.");
@@ -201,7 +212,13 @@ impl Uninstall {
             return Err("8.0".into());
         }
         let places = self.places().map_err(|e| format!("8.{}", os_code(&e)))?;
-        install::remove(&places, &mut |_| {}).map_err(|e| format!("8.{}", os_code(&e)))?;
+        let parked = self.park_installed_ui(&places);
+        if let Err(e) = install::remove(&places, &mut |_| {}) {
+            if let Some((from, to)) = parked {
+                let _ = std::fs::rename(to, from);
+            }
+            return Err(format!("8.{}", os_code(&e)));
+        }
         let settings = settings
             && released.outcome == Outcome::Everything
             && released.journal_empty
@@ -209,6 +226,24 @@ impl Uninstall {
                 .data_dir()
                 .is_ok_and(|data| !data.exists() || std::fs::remove_dir_all(&data).is_ok());
         Ok(Removed { settings })
+    }
+}
+
+impl Uninstall {
+    /// Moves the installed `nookery-ui.exe` into [`Uninstall::park`], when there is one: the
+    /// silent first process is still running from it. Returns (where it was, where it is). If
+    /// it can't be moved (another drive, say), it stays, and the removal fails only if that
+    /// exe is still running.
+    fn park_installed_ui(&self, places: &Places) -> Option<(PathBuf, PathBuf)> {
+        let park = self.park.as_ref()?;
+        let from = places.dir().join(NOOKERY_UI_EXE);
+        if !from.is_file() {
+            return None;
+        }
+        let to = park.join(PARKED_UI);
+        let _ = std::fs::remove_file(&to);
+        std::fs::rename(&from, &to).ok()?;
+        Some((from, to))
     }
 }
 
@@ -242,10 +277,11 @@ pub fn run_silent(uninstall: &Uninstall) -> i32 {
 }
 
 /// Step 1: copies this exe to `%TEMP%\Nookery-uninstall-<pid>\nookery-ui.exe`, starts it with
-/// `--uninstall [--silent] --from "<this exe's folder>"`, lets it take the foreground, and
-/// returns: 0 when it started, 1 when it couldn't (nothing was changed).
+/// `--uninstall [--silent] --from "<this exe's folder>"`, and lets it take the foreground.
+/// With its window, returns 0 at once; `--silent`, waits for it and returns its exit code. 1
+/// when it couldn't start (nothing was changed).
 pub fn hop(silent: bool) -> i32 {
-    let started = (|| -> io::Result<()> {
+    let started = (|| -> io::Result<std::process::Child> {
         let me = std::env::current_exe()?;
         let from = me
             .parent()
@@ -265,10 +301,15 @@ pub fn hop(silent: bool) -> i32 {
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id())
         };
-        Ok(())
+        Ok(child)
     })();
     match started {
-        Ok(()) => exit::OK,
+        Ok(mut child) if silent => child
+            .wait()
+            .ok()
+            .and_then(|status| status.code())
+            .unwrap_or(exit::FAILED),
+        Ok(_) => exit::OK,
         Err(_) => {
             eprintln!("The uninstaller couldn't start its copy in %TEMP%, so nothing was changed.");
             exit::FAILED

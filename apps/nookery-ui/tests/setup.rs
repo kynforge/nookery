@@ -212,8 +212,8 @@ fn main() {
             ("keep_nookery_changes_nothing", keep_nookery_changes_nothing),
             ("silent_uninstall_exit_codes", silent_uninstall_exit_codes),
             (
-                "the_uninstaller_runs_from_a_temp_copy_that_cleans_up",
-                the_uninstaller_runs_from_a_temp_copy_that_cleans_up,
+                "silent_uninstall_from_the_install_folder_returns_the_real_result",
+                silent_uninstall_from_the_install_folder_returns_the_real_result,
             ),
         ]);
     }
@@ -822,6 +822,7 @@ fn enter_and_esc_work_at_open_and_tab_reaches_the_licence_link() {
     let flow = UninstallFlow::new(
         Arc::new(Uninstall {
             sandbox: Some(sb.path().to_owned()),
+            park: None,
         }),
         || {},
     )
@@ -1241,6 +1242,7 @@ fn open_uninstall(desk: &Desk) -> UninstallFlow {
     let flow = UninstallFlow::new(
         Arc::new(Uninstall {
             sandbox: Some(desk.sb.path().to_owned()),
+            park: None,
         }),
         || {},
     )
@@ -1527,54 +1529,81 @@ fn silent_uninstall_exit_codes() {
     }
 }
 
-fn the_uninstaller_runs_from_a_temp_copy_that_cleans_up() {
-    let ui = std::fs::read(env!("CARGO_BIN_EXE_nookery-ui")).unwrap();
-    let desk = Desk::new(2, 0, &ui);
+/// The installed `nookery-ui.exe --uninstall --silent`, run for real with `TEMP` in the
+/// sandbox: the first process hops to its copy there and waits for it.
+fn installed_silent_uninstall(desk: &Desk) -> std::process::Output {
     let temp = desk.sb.path().join("temp");
     std::fs::create_dir_all(&temp).unwrap();
-    let out = Command::new(desk.sb.dir().join(install::NOOKERY_UI_EXE))
+    Command::new(desk.sb.dir().join(install::NOOKERY_UI_EXE))
         .args(["--uninstall", "--silent"])
         .env("NOOKERY_SANDBOX", desk.sb.path())
         .env("TEMP", &temp)
         .env("TMP", &temp)
         .output()
-        .expect("run the installed uninstaller");
-    assert_eq!(out.status.code(), Some(0), "the copy started: {out:?}");
+        .expect("run the installed uninstaller")
+}
 
-    // The copy does the work, from %TEMP%, after the first process has gone.
-    let deadline = Instant::now() + Duration::from_secs(40);
-    while install::installed(&desk.sb.places()).is_some() || desk.sb.dir().exists() {
-        assert!(Instant::now() < deadline, "the copy didn't uninstall");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+fn temp_copies(desk: &Desk) -> usize {
+    std::fs::read_dir(desk.sb.path().join("temp"))
+        .map(|d| {
+            d.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("Nookery-uninstall-")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn silent_uninstall_from_the_install_folder_returns_the_real_result() {
+    let ui = std::fs::read(env!("CARGO_BIN_EXE_nookery-ui")).unwrap();
+
+    // Complete: 0, and everything is already gone when it returns, the folder its first
+    // process ran from included.
+    let desk = Desk::new(2, 0, &ui);
+    let out = installed_silent_uninstall(&desk);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     desk.assert_removed();
     for item in desk.all() {
         assert!(!hider::is_hidden(item));
     }
-
-    // Soft: its folder should be gone within 10 s of its exit.
-    let copies = || {
-        std::fs::read_dir(&temp)
-            .map(|d| {
-                d.flatten()
-                    .filter(|e| {
-                        e.file_name()
-                            .to_string_lossy()
-                            .starts_with("Nookery-uninstall-")
-                    })
-                    .count()
-            })
-            .unwrap_or(0)
-    };
+    // Soft: the temp copy's folder should be gone within 10 s of its exit.
     let deadline = Instant::now() + Duration::from_secs(12);
-    while copies() > 0 && Instant::now() < deadline {
+    while temp_copies(&desk) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
-    if copies() == 0 {
+    if temp_copies(&desk) == 0 {
         eprint!("(the temp copy's folder is gone) ");
     } else {
         eprint!("(soft check: the temp copy's folder is still there after 12 s) ");
     }
+    drop(desk);
+
+    // Shared shortcuts left hidden: 2.
+    let desk = Desk::new(2, 1, &ui);
+    desk.decline_shared(true);
+    let out = installed_silent_uninstall(&desk);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    desk.assert_removed();
+    drop(desk);
+
+    // A release that fails: 1, and the install is as it was, its nookery-ui.exe included.
+    let desk = Desk::new(2, 0, &ui);
+    let before = desk.install_snapshot();
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(desk.data().join("hidden.json"))
+            .unwrap()
+    };
+    let out = installed_silent_uninstall(&desk);
+    drop(held);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(desk.install_snapshot() == before, "nothing removed");
 }
 
 // ---- the screens ---------------------------------------------------------------------------
