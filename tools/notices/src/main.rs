@@ -22,8 +22,7 @@ use std::path::{Path, PathBuf};
 
 /// The licences allowed, best first: an `OR` takes the earliest. Slint's royalty-free licence
 /// is how Nookery uses Slint (its About page keeps `AboutSlint`, which that licence requires).
-/// CDLA-Permissive-2.0 is webpki-roots' (the root certificates' data), through Velopack.
-pub const ALLOWED: [&str; 10] = [
+pub const ALLOWED: [&str; 9] = [
     "MIT",
     "Apache-2.0",
     "BSD-3-Clause",
@@ -33,7 +32,6 @@ pub const ALLOWED: [&str; 10] = [
     "Unicode-3.0",
     "BSL-1.0",
     "LicenseRef-Slint-Royalty-free-2.0",
-    "CDLA-Permissive-2.0",
 ];
 
 /// The executables whose packages are listed.
@@ -187,7 +185,6 @@ fn signs(id: &str) -> (&'static [&'static str], &'static str) {
         "Unicode-3.0" => (&["unicode"], "UNICODE LICENSE V3"),
         "BSL-1.0" => (&["bsl", "boost"], "Boost Software License"),
         "LicenseRef-Slint-Royalty-free-2.0" => (&["slint-royalty-free"], "Royalty-free"),
-        "CDLA-Permissive-2.0" => (&["cdla"], "Community Data License Agreement"),
         _ => (&[], "\u{0}"),
     }
 }

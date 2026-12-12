@@ -23,11 +23,11 @@ const FLUSH_WAIT: Duration = Duration::from_millis(500);
 static LINKED: AtomicBool = AtomicBool::new(false);
 
 fn main() {
-    install_panic_hook();
     std::process::exit(run());
 }
 
-/// A panic tells the main process where it happened, as `<file> line <n>` (the file's name
+/// The window modes' panic hook (the setup modes keep the default, and unwind, so an install
+/// a panic interrupts rolls back): a panic tells the main process where it happened, as `<file> line <n>` (the file's name
 /// only, never the message, which could hold a path), then the process exits with
 /// [`exit::PANICKED`]. Exiting here, rather than unwinding, also covers a panic inside one of
 /// winit's window procedures, which can't unwind. The main process survives a UI that's gone.
@@ -77,6 +77,7 @@ fn run() -> i32 {
         Some(setup::Mode::Uninstall { silent, from }) => return run_uninstall(silent, from),
         None => {}
     }
+    install_panic_hook();
 
     let Ok(args) = Args::parse(raw) else {
         return exit::BAD_ARGUMENTS;

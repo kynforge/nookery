@@ -533,3 +533,24 @@ fn an_entry_that_points_elsewhere_isnt_ours() {
         sb.install_dir()
     );
 }
+
+#[test]
+fn a_panic_mid_install_rolls_back_as_it_unwinds() {
+    let sb = Sandbox::new();
+    sb.install(&payload("a"), "1.0.0").unwrap();
+    let before = snapshot(&sb);
+
+    // Once the files are in place, before the shortcut and the entry.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = install::install(&sb.places, &payload("bigger b"), &v("1.0.1"), &mut |step| {
+            if step == Step::AddingToStart {
+                panic!("a panic mid-install (test)");
+            }
+        });
+    }));
+
+    assert!(unwound.is_err());
+    assert_eq!(snapshot(&sb), before);
+    assert!(!sb.install_dir().join(".new").exists());
+    assert_eq!(install::installed(&sb.places).unwrap().version, v("1.0.0"));
+}

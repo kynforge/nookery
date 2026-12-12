@@ -8,6 +8,8 @@
 //!    removed ([`Swap::roll_back`]).
 //! 4. The `.old` files are deleted last ([`Swap::finish`]). One still locked (a running exe)
 //!    stays, and is removed at the next setup or update ([`clear_leftovers`]).
+//!
+//! A swap dropped without either (a panic unwinding through the install) rolls back.
 
 use super::motw;
 use std::cell::Cell;
@@ -145,6 +147,10 @@ impl Swap {
 
     /// Undoes every [`place`](Swap::place), newest first, and removes what was staged.
     pub fn roll_back(mut self) {
+        self.undo();
+    }
+
+    fn undo(&mut self) {
         for placed in self.placed.drain(..).rev() {
             let _ = fs::remove_file(&placed.target);
             if let Some(old) = &placed.old {
@@ -172,6 +178,13 @@ impl Swap {
         for folder in self.folders.drain(..) {
             let _ = fs::remove_dir_all(folder);
         }
+    }
+}
+
+/// Neither finished nor rolled back (a panic unwound through the install): rolls back.
+impl Drop for Swap {
+    fn drop(&mut self) {
+        self.undo();
     }
 }
 

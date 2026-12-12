@@ -142,6 +142,18 @@ fn main() {
                 an_older_version_updates_closing_and_restarting_nookery,
             ),
             (
+                "an_install_closes_a_running_nookery_too_and_restarts_it_in_the_background",
+                an_install_closes_a_running_nookery_too_and_restarts_it_in_the_background,
+            ),
+            (
+                "in_guard_mode_an_update_restarts_nookery_plainly",
+                in_guard_mode_an_update_restarts_nookery_plainly,
+            ),
+            (
+                "enter_and_esc_work_at_open_and_tab_reaches_the_licence_link",
+                enter_and_esc_work_at_open_and_tab_reaches_the_licence_link,
+            ),
+            (
                 "a_newer_version_offers_no_install",
                 a_newer_version_offers_no_install,
             ),
@@ -548,7 +560,12 @@ fn setup_mode_comes_from_the_arguments_and_the_name() {
     assert_eq!(setup::mode(&[], "Nookery-UI.EXE"), None);
     // The window modes, and anything else, aren't setup.
     assert_eq!(setup::mode(&args(&["--parent", "12"]), named), None);
-    assert_eq!(setup::mode(&args(&["--silent"]), named), None);
+    // The setup file run silently, by its name alone.
+    assert_eq!(
+        setup::mode(&args(&["--silent"]), named),
+        Some(Mode::Setup { silent: true })
+    );
+    assert_eq!(setup::mode(&args(&["--silent"]), ui), None);
     assert_eq!(setup::mode(&args(&["--setup", "--other"]), ui), None);
 }
 
@@ -671,7 +688,7 @@ fn an_older_version_updates_closing_and_restarting_nookery() {
     let log = sb.wait_for_starts(2);
     assert_eq!(
         log.lines().collect::<Vec<_>>()[..3],
-        ["start []", "exit", "start []"],
+        ["start []", "exit", "start [--background]"],
         "{log}"
     );
     assert_eq!(sb.installed_version(), Some("1.0.0-rc.1".parse().unwrap()));
@@ -708,6 +725,112 @@ fn an_older_version_updates_closing_and_restarting_nookery() {
         .unwrap()
         .expect("the restarted stub closes");
     drop(lock);
+}
+
+/// The installed stub, started holding the sandbox's lock as a running Nookery does.
+fn run_installed_stub(sb: &Sandbox) -> std::process::Child {
+    let name = instance::sandbox_name(sb.path());
+    let running = Command::new(sb.dir().join(install::NOOKERY_EXE))
+        .env("NOOKERY_STUB_HOLD", "1")
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !instance::is_running(&name) {
+        assert!(Instant::now() < deadline, "the stub never took the lock");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    running
+}
+
+fn an_install_closes_a_running_nookery_too_and_restarts_it_in_the_background() {
+    let sb = Sandbox::new();
+    // Installed files and a running copy, but no Installed apps entry: an Install.
+    sb.install("1.0.0-rc.1");
+    let places = sb.places();
+    places.registry.delete_key(install::UNINSTALL_KEY).unwrap();
+    let mut running = run_installed_stub(&sb);
+
+    let flow = open(sb.setup("1.0.0-rc.1"));
+    assert_eq!(flow.screen(), SetupScreen::Welcome);
+    click(&flow, "Install");
+    wait_for(&flow, SetupScreen::Finished);
+    running.wait().unwrap();
+    let log = sb.wait_for_starts(2);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>()[..3],
+        ["start []", "exit", "start [--background]"],
+        "{log}"
+    );
+}
+
+fn in_guard_mode_an_update_restarts_nookery_plainly() {
+    let sb = Sandbox::new();
+    sb.install("0.9.0");
+    let mut running = run_installed_stub(&sb);
+    let mut setup = sb.setup("1.0.0-rc.1");
+    setup.old_nooks = true;
+    let flow = open(setup);
+    click(&flow, "Update");
+    wait_for(&flow, SetupScreen::Updated);
+    running.wait().unwrap();
+    let log = sb.wait_for_starts(2);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>()[..3],
+        ["start []", "exit", "start []"],
+        "{log}"
+    );
+}
+
+fn key(flow_window: &SetupWindow, text: slint::SharedString) {
+    flow_window
+        .window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    flow_window
+        .window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+    tick(10);
+}
+
+fn enter_and_esc_work_at_open_and_tab_reaches_the_licence_link() {
+    use slint::platform::Key;
+    // Enter, with no click first: Install.
+    let sb = Sandbox::new();
+    let flow = open(sb.setup("1.0.0-rc.1"));
+    key(flow.window(), Key::Return.into());
+    assert_eq!(flow.screen(), SetupScreen::Installing);
+    wait_for(&flow, SetupScreen::Finished);
+    // And on the next screen too: Esc closes.
+    key(flow.window(), Key::Escape.into());
+    assert!(flow.is_closed());
+
+    // Esc at open: Cancel.
+    let sb = Sandbox::new();
+    let flow = open(sb.setup("1.0.0-rc.1"));
+    key(flow.window(), Key::Escape.into());
+    assert!(flow.is_closed());
+    assert!(!sb.path().join("install").exists());
+
+    // Tab reaches the link (it comes first, left of the buttons); Space opens it.
+    let flow = open(sb.setup("1.0.0-rc.1"));
+    key(flow.window(), Key::Tab.into());
+    key(flow.window(), " ".into());
+    assert_eq!(flow.screen(), SetupScreen::Licence);
+    key(flow.window(), Key::Escape.into());
+    assert_eq!(flow.screen(), SetupScreen::Welcome);
+
+    // The uninstaller: Enter is Keep Nookery.
+    let flow = UninstallFlow::new(
+        Arc::new(Uninstall {
+            sandbox: Some(sb.path().to_owned()),
+        }),
+        || {},
+    )
+    .unwrap();
+    flow.window().show().unwrap();
+    tick(10);
+    key(flow.window(), Key::Return.into());
+    assert!(flow.is_closed());
+    assert_eq!(flow.exit_code(), 0);
 }
 
 fn a_newer_version_offers_no_install() {

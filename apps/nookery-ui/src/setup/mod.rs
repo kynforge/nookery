@@ -66,16 +66,17 @@ pub enum Mode {
 
 /// The setup mode the command line (the arguments after the exe's name) and the exe's file
 /// name ask for, or None for the window modes. `--setup` with `--silent` or nothing else; or
-/// no arguments at all under any name but `nookery-ui.exe`; or `--uninstall`, with
+/// under any name but `nookery-ui.exe`, no arguments at all, or just `--silent` (the setup
+/// file run silently); or `--uninstall`, with
 /// `--silent` and `--from <folder>` or neither, in any order.
 pub fn mode(args: &[String], exe_name: &str) -> Option<Mode> {
     if args.iter().any(|a| a == "--uninstall") {
         return uninstall_mode(args);
     }
+    let setup_file = !exe_name.eq_ignore_ascii_case("nookery-ui.exe");
     match args {
-        [] if !exe_name.eq_ignore_ascii_case("nookery-ui.exe") => {
-            Some(Mode::Setup { silent: false })
-        }
+        [] if setup_file => Some(Mode::Setup { silent: false }),
+        [a] if a == "--silent" && setup_file => Some(Mode::Setup { silent: true }),
         [a] if a == "--setup" => Some(Mode::Setup { silent: false }),
         [a, b] if (a == "--setup" && b == "--silent") || (a == "--silent" && b == "--setup") => {
             Some(Mode::Setup { silent: true })
@@ -193,12 +194,6 @@ pub enum Job {
     Update,
 }
 
-impl Job {
-    fn closes_nookery(self) -> bool {
-        !matches!(self, Job::Install)
-    }
-}
-
 /// How a job is getting on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
@@ -296,17 +291,18 @@ impl Setup {
         ))
     }
 
-    /// Does `job`, reporting progress. Update and Reinstall close a running Nookery first,
-    /// holding its lock until the files are in place, and start it again afterwards (also
-    /// after a failure, which changed nothing). Runs on any thread.
+    /// Does `job`, reporting progress. A running Nookery is closed first (one can run before
+    /// an install, too: an install left without its entry, say), its lock held until the files
+    /// are in place, and it's started again afterwards (also after a failure, which changed
+    /// nothing): in the background, so it comes back as it was, not at Welcome. Runs on any
+    /// thread.
     pub fn run(&self, job: Job, progress: &mut dyn FnMut(Progress)) -> Result<Done, Failure> {
         let places = self
             .places()
             .map_err(|e| Failure::Failed(code(Stage::Copying, &e)))?;
-        let mut was_running = false;
-        let lock = if job.closes_nookery() {
+        let was_running = instance::is_running(&self.instance);
+        let lock = if job != Job::Install || was_running {
             progress(Progress::Closing);
-            was_running = instance::is_running(&self.instance);
             match instance::close_running(&self.instance, CLOSE_WAIT) {
                 Ok(Some(lock)) => Some(lock),
                 Ok(None) => return Err(Failure::NotClosed),
@@ -339,11 +335,25 @@ impl Setup {
         // Let go of the lock before starting Nookery again, or the new copy would find it held
         // and exit.
         drop(lock);
-        let restarted = was_running && launch(&places.dir().join(install::NOOKERY_EXE)).is_ok();
+        let restarted = was_running
+            && launch_with(
+                &places.dir().join(install::NOOKERY_EXE),
+                self.restart_args(),
+            )
+            .is_ok();
         match installed {
             Ok(_) => Ok(Done { restarted }),
             Err(e) => Err(Failure::Failed(code(stage.get(), &e))),
         }
+    }
+}
+
+impl Setup {
+    /// What a restarted Nookery is given: `--background`, so it comes back without Welcome.
+    /// In guard mode (0.1.4 installed) nothing: a background start exits at once there, and
+    /// guard mode's Welcome is what was showing.
+    fn restart_args(&self) -> &'static str {
+        if self.old_nooks { "" } else { "--background" }
     }
 }
 
@@ -410,6 +420,11 @@ pub fn is_elevated() -> bool {
 /// Starts `exe` with no arguments, detached, through the shell (as a double-click would), and
 /// lets it take the foreground, so its Welcome comes to the front.
 pub fn launch(exe: &Path) -> io::Result<()> {
+    launch_with(exe, "")
+}
+
+/// As [`launch`], with `args` as its command line's arguments.
+pub fn launch_with(exe: &Path, args: &str) -> io::Result<()> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -428,6 +443,7 @@ pub fn launch(exe: &Path) -> io::Result<()> {
     let file = wide(exe.as_os_str());
     let dir = wide(exe.parent().unwrap_or(exe).as_os_str());
     let verb = wide("open".as_ref());
+    let params = wide(args.as_ref());
     // SAFETY: all zeros is a valid SHELLEXECUTEINFOW; the fields set below point at live
     // NUL-terminated strings for the call.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
@@ -436,6 +452,11 @@ pub fn launch(exe: &Path) -> io::Result<()> {
     info.lpVerb = verb.as_ptr();
     info.lpFile = file.as_ptr();
     info.lpDirectory = dir.as_ptr();
+    info.lpParameters = if args.is_empty() {
+        std::ptr::null()
+    } else {
+        params.as_ptr()
+    };
     info.nShow = SW_SHOWNORMAL;
     // SAFETY: no reserved pointer; balanced below when it succeeded.
     let com = unsafe {

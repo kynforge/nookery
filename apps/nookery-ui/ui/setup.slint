@@ -656,6 +656,23 @@ component Link inherits Text {
             root.clicked();
         }
     }
+    // Reached with Tab, like the buttons.
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if focus.has-focus: FocusRing {
+        x: -4px;
+        y: -2px;
+        width: parent.width + 8px;
+        height: parent.height + 4px;
+        radius: 6px;
+    }
 }
 
 // The neon pill: the ember gradient with a glow and a lit top edge; or a glass outline.
@@ -1003,6 +1020,7 @@ component TitleBar inherits Rectangle {
 
 export component SetupWindow inherits NookeryWindow {
     window-title: "Nookery Setup";
+    forward-focus: keys;
     natural-width: 720px;
     natural-height: 480px;
     width: 720px;
@@ -1058,6 +1076,8 @@ export component SetupWindow inherits NookeryWindow {
         intro-timer.restart();
     }
     function screen-changed() {
+        // Enter and Esc work at once on every screen, with no click first.
+        keys.focus();
         root.shown = animation-tick();
         root.settled = false;
         settle-timer.restart();
