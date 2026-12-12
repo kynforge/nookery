@@ -381,10 +381,10 @@ pub fn start_apply(exe: &Path, args: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The first check's delay: a minute, or in a development build's sandbox,
+/// The first check's delay: a minute, or in a development (or `measure`) build's sandbox,
 /// `NOOKERY_TEST_UPDATE_DELAY_MS`.
 fn first_check() -> Duration {
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "measure"))]
     if crate::places::is_sandbox()
         && let Some(ms) = std::env::var("NOOKERY_TEST_UPDATE_DELAY_MS")
             .ok()

@@ -92,18 +92,20 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// This build's: loopback http only in a development (debug) build.
+    /// This build's: loopback http only under the development rules (a debug build, or a
+    /// `measure` build, never shipped).
     pub fn for_build() -> Rules {
         Rules {
-            loopback_http: cfg!(debug_assertions),
+            loopback_http: cfg!(any(debug_assertions, feature = "measure")),
         }
     }
 }
 
-/// The feed's address: the one packed in ([`nookery_core::release::FEED_URL`]), or, in a
-/// development build, `NOOKERY_FEED_URL` when it is set. Empty means updates are off.
+/// The feed's address: the one packed in ([`nookery_core::release::FEED_URL`]), or, under the
+/// development rules (debug or `measure`), `NOOKERY_FEED_URL` when it is set. Empty means
+/// updates are off.
 pub fn feed_url() -> String {
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "measure"))]
     if let Some(url) = std::env::var_os("NOOKERY_FEED_URL") {
         return url.to_string_lossy().into_owned();
     }

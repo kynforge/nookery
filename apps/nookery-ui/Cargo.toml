@@ -14,7 +14,7 @@ path = "src/lib.rs"
 
 [features]
 # A release build for measuring only, never shipped: it keeps `--measure-ui`.
-measure = []
+measure = ["nookery-win/measure"]
 # The setup file (`tools/pack.ps1`): `nookery.exe` from NOOKERY_PAYLOAD (a path) is embedded,
 # so `--setup` can install it. Without it, `--setup` says there's no payload and exits 3
 # (a development build can name the payload at run time instead, with NOOKERY_PAYLOAD).
