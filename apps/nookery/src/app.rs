@@ -2466,6 +2466,12 @@ impl App {
             TrayCommand::NewFolderView => Command::NewFolderView,
             TrayCommand::Tidy => Command::OpenTidy,
             TrayCommand::ToggleHidden => Command::ToggleHidden,
+            TrayCommand::RollAll => {
+                if let Some(all) = self.all_rolled_up() {
+                    self.roll_all(!all);
+                }
+                return;
+            }
             TrayCommand::Settings => {
                 self.open_window(WindowRequest::Settings { nook: None });
                 return;
@@ -3129,6 +3135,26 @@ impl App {
         self.set(id, |n| n.rolled_up = !n.rolled_up);
     }
 
+    /// Whether every nook is rolled up; `None` with no nooks.
+    fn all_rolled_up(&self) -> Option<bool> {
+        let nooks = &self.engine.layout().nooks;
+        (!nooks.is_empty()).then(|| nooks.iter().all(|n| n.rolled_up))
+    }
+
+    /// Rolls every nook up, or opens every one (the tray's "Roll up all nooks").
+    fn roll_all(&mut self, rolled: bool) {
+        self.change(
+            |l| {
+                let mut next = l.clone();
+                for n in &mut next.nooks {
+                    n.rolled_up = rolled;
+                }
+                next
+            },
+            false,
+        );
+    }
+
     /// For tests: some nook counts a menu as open (development builds only; false otherwise).
     #[cfg(any(debug_assertions, feature = "measure"))]
     fn any_menu_open(&self) -> bool {
@@ -3434,13 +3460,14 @@ fn show_tray_menu(hwnd: HWND) {
     let Some(app) = app() else {
         return;
     };
-    let (hidden, update_ready) = match app.try_borrow() {
-        Ok(a) if !a.closed => (a.hidden, a.updates.ready().is_some()),
+    let (hidden, update_ready, rolled) = match app.try_borrow() {
+        Ok(a) if !a.closed => (a.hidden, a.updates.ready().is_some(), a.all_rolled_up()),
         _ => return,
     };
     let mut at = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut at) };
-    let Some(command) = menus::show(&menus::tray_menu(hidden, update_ready), hwnd, at) else {
+    let Some(command) = menus::show(&menus::tray_menu(hidden, update_ready, rolled), hwnd, at)
+    else {
         return;
     };
     if let Ok(mut a) = app.try_borrow_mut()
@@ -3612,7 +3639,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         }
         #[cfg(debug_assertions)]
         test_messages::TRAY_MENU => {
-            let menu = menus::tray_menu(a.hidden, a.updates.ready().is_some());
+            let menu = menus::tray_menu(a.hidden, a.updates.ready().is_some(), a.all_rolled_up());
             let labels: Vec<String> = menu
                 .iter()
                 .map(|e| match e {
