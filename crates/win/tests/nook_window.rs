@@ -153,6 +153,7 @@ fn nook(n: usize, rolled_up: bool) -> Nook {
         icon_size: IconSize::Medium,
         sort: SortOrder::Manual,
         collects: None,
+        sort_rules: Vec::new(),
         look: Default::default(),
         gradient: None,
         transparency: 0,

@@ -419,6 +419,7 @@ fn hello_opens_the_window_asked_for() {
             Kind::Settings => WindowRequest::Settings { nook: None },
             Kind::Welcome => WindowRequest::Welcome,
             Kind::Tidy => WindowRequest::Tidy,
+            Kind::Find => WindowRequest::Find { items: Vec::new() },
         };
         session.on_message(ToUi::Open { window: request });
         assert_eq!(windows.made(kind), 1);

@@ -385,6 +385,7 @@ pub fn nook(id: &str, collects: Option<Category>, items: &[&str]) -> Nook {
         icon_size: Default::default(),
         sort: Default::default(),
         collects,
+        sort_rules: Vec::new(),
         look: Default::default(),
         gradient: None,
         transparency: 0,

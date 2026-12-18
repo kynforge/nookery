@@ -7,10 +7,11 @@
 
 use crate::present::{self, GENERAL};
 use crate::ui::{
-    self, SettingsModel, SettingsWindow, Shell, Theme, TidyModel, TidyWindow, WelcomeWindow,
+    self, FindModel, FindWindow, SettingsModel, SettingsWindow, Shell, Theme, TidyModel,
+    TidyWindow, WelcomeWindow,
 };
-use nookery_ipc::WindowRequest;
 use nookery_ipc::{Command, NookChange, Outcome, SettingChange, Status};
+use nookery_ipc::{FindItem, WindowRequest};
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, PhysicalSize,
     PlatformError, SharedString, VecModel,
@@ -25,10 +26,14 @@ pub enum Kind {
     Settings,
     Welcome,
     Tidy,
+    Find,
 }
 
+/// How many kinds of window there are.
+const KINDS: usize = 4;
+
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Settings, Kind::Welcome, Kind::Tidy];
+    pub const ALL: [Kind; KINDS] = [Kind::Settings, Kind::Welcome, Kind::Tidy, Kind::Find];
 
     fn index(self) -> usize {
         self as usize
@@ -41,6 +46,7 @@ impl Kind {
             WindowRequest::Settings { nook } => Some((Kind::Settings, nook.clone())),
             WindowRequest::Welcome => Some((Kind::Welcome, None)),
             WindowRequest::Tidy => Some((Kind::Tidy, None)),
+            WindowRequest::Find { .. } => Some((Kind::Find, None)),
             WindowRequest::Unknown => None,
         }
     }
@@ -50,6 +56,7 @@ enum Slot {
     Settings(SettingsWindow),
     Welcome(WelcomeWindow),
     Tidy(TidyWindow),
+    Find(FindWindow),
 }
 
 impl Slot {
@@ -58,6 +65,7 @@ impl Slot {
             Slot::Settings(w) => w.window(),
             Slot::Welcome(w) => w.window(),
             Slot::Tidy(w) => w.window(),
+            Slot::Find(w) => w.window(),
         }
     }
 
@@ -66,6 +74,7 @@ impl Slot {
             Slot::Settings(w) => w.hide(),
             Slot::Welcome(w) => w.hide(),
             Slot::Tidy(w) => w.hide(),
+            Slot::Find(w) => w.hide(),
         }
     }
 
@@ -74,6 +83,7 @@ impl Slot {
             Slot::Settings(w) => w.show(),
             Slot::Welcome(w) => w.show(),
             Slot::Tidy(w) => w.show(),
+            Slot::Find(w) => w.show(),
         }
     }
 
@@ -83,6 +93,7 @@ impl Slot {
             Slot::Settings(w) => f(&w.global::<Shell>()),
             Slot::Welcome(w) => f(&w.global::<Shell>()),
             Slot::Tidy(w) => f(&w.global::<Shell>()),
+            Slot::Find(w) => f(&w.global::<Shell>()),
         }
     }
 
@@ -100,6 +111,7 @@ impl Slot {
             Slot::Settings(w) => w.global::<Theme>().set_font_family(family.into()),
             Slot::Welcome(w) => w.global::<Theme>().set_font_family(family.into()),
             Slot::Tidy(w) => w.global::<Theme>().set_font_family(family.into()),
+            Slot::Find(w) => w.global::<Theme>().set_font_family(family.into()),
         }
     }
 
@@ -108,6 +120,7 @@ impl Slot {
             Slot::Settings(w) => w.global::<Theme>().get_font_family().into(),
             Slot::Welcome(w) => w.global::<Theme>().get_font_family().into(),
             Slot::Tidy(w) => w.global::<Theme>().get_font_family().into(),
+            Slot::Find(w) => w.global::<Theme>().get_font_family().into(),
         }
     }
 }
@@ -117,11 +130,11 @@ pub struct Windows {
     sandbox: bool,
     /// Each kind's component, once made. A closed window is hidden and kept, and shown again
     /// by the next request for its kind.
-    slots: RefCell<[Option<Slot>; 3]>,
-    open: Cell<[bool; 3]>,
-    made: Cell<[u32; 3]>,
+    slots: RefCell<[Option<Slot>; KINDS]>,
+    open: Cell<[bool; KINDS]>,
+    made: Cell<[u32; KINDS]>,
     /// Each kind has been shown once: later opens keep the size the user left it at.
-    shown: Cell<[bool; 3]>,
+    shown: Cell<[bool; KINDS]>,
     on_empty: Box<dyn Fn()>,
     /// Sends a command to the main process.
     send: Box<dyn Fn(Command)>,
@@ -143,17 +156,19 @@ pub struct Windows {
     /// answers them in order): the Tidy or Welcome window that sent a `Tidy`, else `None`.
     unanswered: Rc<RefCell<VecDeque<Option<Kind>>>>,
     /// Tidy and Welcome show "All tidy": their Tidy ran.
-    tidy_done: Cell<[bool; 3]>,
+    tidy_done: Cell<[bool; KINDS]>,
     /// Tidy and Welcome wait for their Tidy's outcome: no second Tidy meanwhile.
-    tidy_busy: Cell<[bool; 3]>,
+    tidy_busy: Cell<[bool; KINDS]>,
     /// The main process refused their Tidy because the desktop changed: they say so above
     /// the new plan.
-    tidy_replanned: Cell<[bool; 3]>,
+    tidy_replanned: Cell<[bool; KINDS]>,
     /// A title typed and not saved yet: (nook id, text).
     title_draft: RefCell<Option<(String, String)>>,
     /// A page asked for that Settings can't show yet (it isn't made, or the nook isn't in a
     /// `Status` yet): shown as soon as it can be.
     pending_page: RefCell<Option<String>>,
+    /// What "Find in nooks" searches: every nook's items, as the main process last sent them.
+    found: RefCell<Vec<FindItem>>,
     me: Weak<Windows>,
 }
 
@@ -169,10 +184,10 @@ impl Windows {
         let counted = unanswered.clone();
         Rc::new_cyclic(|me| Windows {
             sandbox,
-            slots: RefCell::new([None, None, None]),
-            open: Cell::new([false; 3]),
-            made: Cell::new([0; 3]),
-            shown: Cell::new([false; 3]),
+            slots: RefCell::new([None, None, None, None]),
+            open: Cell::new([false; KINDS]),
+            made: Cell::new([0; KINDS]),
+            shown: Cell::new([false; KINDS]),
             on_empty: Box::new(on_empty),
             send: Box::new(move |command| {
                 counted.borrow_mut().push_back(None);
@@ -187,19 +202,30 @@ impl Windows {
             colour_keys: Rc::new(Throttle::default()),
             ahead: RefCell::new(HashMap::new()),
             unanswered,
-            tidy_done: Cell::new([false; 3]),
-            tidy_busy: Cell::new([false; 3]),
-            tidy_replanned: Cell::new([false; 3]),
+            tidy_done: Cell::new([false; KINDS]),
+            tidy_busy: Cell::new([false; KINDS]),
+            tidy_replanned: Cell::new([false; KINDS]),
             title_draft: RefCell::new(None),
             pending_page: RefCell::new(None),
+            found: RefCell::new(Vec::new()),
             me: me.clone(),
         })
     }
 
     /// Shows a new `Status` in every window made (and keeps it for those made later).
     pub fn show_status(&self, status: Status) {
+        // The Wallpaper gradient's colours, as the main process picked them.
+        let colors = status
+            .settings
+            .wallpaper_colors
+            .unwrap_or(nookery_core::wallpaper::DEFAULT_COLORS);
+        let repaint = nookery_core::wallpaper::colors() != colors;
+        nookery_core::wallpaper::set_colors(colors);
         *self.status.borrow_mut() = Some(status);
         if let Some(Slot::Settings(w)) = &self.slots.borrow()[Kind::Settings.index()] {
+            if repaint {
+                set_swatches(&w.global::<SettingsModel>());
+            }
             self.fill_settings(w);
         }
         self.fill_tidy(Kind::Tidy);
@@ -437,10 +463,7 @@ impl Windows {
         let m = w.global::<SettingsModel>();
         m.set_nooks(ModelRc::from(self.nook_rows.clone()));
         m.set_nook_pages(ModelRc::from(self.nook_pages.clone()));
-        let swatches = present::colour_swatches();
-        let (tints, gradients) = swatches.split_at(nookery_core::model::NookTint::ALL.len());
-        m.set_swatch_tints(ModelRc::new(VecModel::from(tints.to_vec())));
-        m.set_swatch_gradients(ModelRc::new(VecModel::from(gradients.to_vec())));
+        set_swatches(&m);
         m.set_icon_sizes(present::icon_size_names());
         m.set_collects_names(present::collects_names());
         let cards = |dark| {
@@ -679,6 +702,13 @@ impl Windows {
                 s(&id, NookChange::Collects(c));
             }
         });
+        let me = self.me.clone();
+        m.on_save_nook_rules(move |id, text| {
+            me.upgrade()
+                .map(|w| w.save_rules(&id, &text))
+                .unwrap_or_default()
+                .into()
+        });
         let s = set.clone();
         m.on_set_nook_rolled_up(move |id, on| s(&id, NookChange::RolledUp(on)));
         let me = self.me.clone();
@@ -730,6 +760,28 @@ impl Windows {
             });
         }
         title
+    }
+
+    /// Saves a nook's auto-sort rules as typed, asked for only if they changed. Returns what
+    /// the rules box shows: the rules tidied.
+    fn save_rules(&self, id: &str, text: &str) -> String {
+        let rules = nookery_core::rules::parse_rules(text);
+        let shown = nookery_core::rules::rules_text(&rules);
+        let current = self
+            .last_pages
+            .borrow()
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.rules.clone());
+        if current.is_some_and(|c| c != shown) {
+            let change = NookChange::SortRules(rules);
+            self.show_ahead(id, &change);
+            self.send(Command::SetNook {
+                id: id.into(),
+                change,
+            });
+        }
+        shown
     }
 
     /// A title typed and not saved (its page went, or the window is closing): saved now.
@@ -791,6 +843,7 @@ impl Windows {
                     .position(|(x, _)| x == c)
                     .unwrap_or(page.collects)
             }
+            NookChange::SortRules(rules) => page.rules = nookery_core::rules::rules_text(rules),
             NookChange::RolledUp(on) => page.rolled_up = *on,
             _ => return,
         }
@@ -816,7 +869,11 @@ impl Windows {
         }
         // Each time it opens, Tidy (and Welcome) starts at its plan; asked for again while
         // open, it stays as it is ("All tidy" keeps its Undo).
-        if kind != Kind::Settings {
+        if kind == Kind::Find {
+            if let Some(Slot::Find(w)) = &self.slots.borrow()[i] {
+                w.invoke_focus_content();
+            }
+        } else if kind != Kind::Settings {
             if !self.is_open(kind) {
                 set(&self.tidy_done, kind, false);
                 set(&self.tidy_replanned, kind, false);
@@ -886,6 +943,11 @@ impl Windows {
                 self.setup_tidy(kind, &w.global::<TidyModel>());
                 Slot::Tidy(w)
             }
+            Kind::Find => {
+                let w = FindWindow::new()?;
+                self.setup_find(&w.global::<FindModel>());
+                Slot::Find(w)
+            }
         };
         slot.shell(|s| {
             s.set_sandbox(self.sandbox);
@@ -908,6 +970,58 @@ impl Windows {
             CloseRequestResponse::HideWindow
         });
         Ok(slot)
+    }
+
+    /// The items "Find in nooks" searches, from the main process's request to open it.
+    /// An open Find window (opened from the command line, before the items came) starts
+    /// again with them.
+    pub fn set_found(&self, items: Vec<FindItem>) {
+        *self.found.borrow_mut() = items;
+        if self.is_open(Kind::Find)
+            && let Some(Slot::Find(w)) = &self.slots.borrow()[Kind::Find.index()]
+        {
+            w.invoke_focus_content();
+        }
+    }
+
+    fn setup_find(&self, m: &FindModel<'_>) {
+        let me = self.me.clone();
+        m.on_search(move |text| {
+            let Some(w) = me.upgrade() else {
+                return;
+            };
+            let found = w.found.borrow();
+            let rows: Vec<ui::FoundRow> = present::find(&found, &text)
+                .into_iter()
+                .map(|i| ui::FoundRow {
+                    name: found[i].name.as_str().into(),
+                    nook: found[i].nook.as_str().into(),
+                    index: i as i32,
+                })
+                .collect();
+            let empty = present::find_empty_text(found.len(), &text);
+            drop(found);
+            if let Some(Slot::Find(win)) = &w.slots.borrow()[Kind::Find.index()] {
+                let m = win.global::<FindModel>();
+                m.set_rows(ModelRc::new(VecModel::from(rows)));
+                m.set_empty_text(empty.into());
+            }
+        });
+        let me = self.me.clone();
+        m.on_open(move |index| {
+            if let Some(w) = me.upgrade()
+                && let Ok(index) = u32::try_from(index)
+            {
+                w.send(Command::OpenFound { index });
+                w.close(Kind::Find);
+            }
+        });
+        let me = self.me.clone();
+        m.on_close(move || {
+            if let Some(w) = me.upgrade() {
+                w.close(Kind::Find);
+            }
+        });
     }
 
     /// Closes the window of `kind`, as its close button would.
@@ -952,7 +1066,7 @@ impl Windows {
         for slot in self.slots.borrow().iter().flatten() {
             let _ = slot.hide();
         }
-        self.open.set([false; 3]);
+        self.open.set([false; KINDS]);
         (self.on_empty)();
     }
 
@@ -985,8 +1099,16 @@ impl Windows {
     }
 }
 
+/// The colour swatches: the tints, then the gradients.
+fn set_swatches(m: &SettingsModel<'_>) {
+    let swatches = present::colour_swatches();
+    let (tints, gradients) = swatches.split_at(nookery_core::model::NookTint::ALL.len());
+    m.set_swatch_tints(ModelRc::new(VecModel::from(tints.to_vec())));
+    m.set_swatch_gradients(ModelRc::new(VecModel::from(gradients.to_vec())));
+}
+
 /// Sets `kind`'s flag in `flags`.
-fn set(flags: &Cell<[bool; 3]>, kind: Kind, value: bool) {
+fn set(flags: &Cell<[bool; KINDS]>, kind: Kind, value: bool) {
     let mut all = flags.get();
     all[kind.index()] = value;
     flags.set(all);

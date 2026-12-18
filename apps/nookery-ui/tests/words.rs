@@ -58,6 +58,7 @@ fn a_group_nooks_detail() {
     assert_eq!(words::nook_detail(&nook("A", 12)), "12 items");
     let collects = NookSummary {
         collects: Some(Category::Documents),
+        sort_rules: Vec::new(),
         ..nook("A", 12)
     };
     assert_eq!(
@@ -66,6 +67,7 @@ fn a_group_nooks_detail() {
     );
     let apps = NookSummary {
         collects: Some(Category::Apps),
+        sort_rules: Vec::new(),
         ..nook("A", 0)
     };
     assert_eq!(

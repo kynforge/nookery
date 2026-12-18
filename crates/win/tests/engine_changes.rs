@@ -223,6 +223,24 @@ fn keep_tidy_sorts_a_finished_download_but_never_its_temporary_file() {
 }
 
 #[test]
+fn an_auto_sort_rule_comes_before_keep_tidys_kind() {
+    let h = Harness::new();
+    let mut shots = nook("shots", None, &[]);
+    shots.sort_rules = vec!["Screenshot*".to_owned()];
+    let mut engine = h.started(vec![nook("pics", Some(Category::Pictures), &[]), shots]);
+    let shot = h.new_file("Screenshot 2026-12-18.png", None);
+    let photo = h.new_file("beach.png", None);
+    engine.on_desktop_change(change(DesktopChangeKind::Created, &shot, None));
+    engine.on_desktop_change(change(DesktopChangeKind::Created, &photo, None));
+
+    h.later(9.0);
+    engine.tick();
+
+    assert_eq!(items(&engine, "shots"), v(&shot));
+    assert_eq!(items(&engine, "pics"), v(&photo));
+}
+
+#[test]
 fn a_dragged_item_stays_visible_until_the_drag_ends() {
     let h = Harness::new();
     let a = h.new_file("a.txt", None);

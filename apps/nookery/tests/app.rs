@@ -21,8 +21,8 @@ use tempfile::TempDir;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, SendMessageW, WM_APP,
-    WM_ENDSESSION, WM_KEYDOWN, WM_QUERYENDSESSION,
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+    SendMessageW, WM_APP, WM_ENDSESSION, WM_KEYDOWN, WM_QUERYENDSESSION,
 };
 use windows_sys::core::BOOL;
 
@@ -87,6 +87,7 @@ fn nook(id: &str, rect: Rect) -> Nook {
         icon_size: Default::default(),
         sort: Default::default(),
         collects: None,
+        sort_rules: Vec::new(),
         look: Default::default(),
         gradient: None,
         transparency: 0,
@@ -489,6 +490,20 @@ fn hide_nooks_in_a_sandbox_leaves_the_desktops_icons_alone() {
     ask(hwnd, TEST_TOGGLE_HIDDEN);
 
     assert_eq!(state(hwnd) & 2, 2, "nooks hidden");
+    // The nooks fade out, then their windows go; shown again, they come straight back.
+    let visible = |pid| {
+        windows_of(pid, NOOK_CLASS)
+            .into_iter()
+            .filter(|&w| unsafe { IsWindowVisible(w) } != 0)
+            .count()
+    };
+    assert!(
+        eventually(Duration::from_secs(2), || visible(app.pid()) == 0),
+        "faded out"
+    );
+    ask(hwnd, TEST_TOGGLE_HIDDEN);
+    assert_eq!(visible(app.pid()), 2, "shown at once, fading in");
+    ask(hwnd, TEST_TOGGLE_HIDDEN);
     let log = log_text(&sb);
     assert!(
         log.contains("Nooks hidden (sandbox: the desktop's icons are left alone)."),

@@ -74,7 +74,8 @@ impl Args {
                         "settings" => windows::Kind::Settings,
                         "welcome" => windows::Kind::Welcome,
                         "tidy" => windows::Kind::Tidy,
-                        _ => return Err("--window is settings, welcome or tidy".into()),
+                        "find" => windows::Kind::Find,
+                        _ => return Err("--window is settings, welcome, tidy or find".into()),
                     });
                 }
                 "--nook" => parsed.nook = Some(args.next().ok_or("--nook needs an id")?),

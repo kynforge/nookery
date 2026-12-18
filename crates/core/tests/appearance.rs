@@ -500,6 +500,13 @@ fn names_read_as_the_settings_page_shows_them() {
     );
     assert_eq!(
         Gradient::ALL.map(gradient_name),
-        ["Aurora", "Cyber", "Ember", "Deep space", "Matrix"]
+        [
+            "Aurora",
+            "Cyber",
+            "Ember",
+            "Deep space",
+            "Matrix",
+            "Wallpaper"
+        ]
     );
 }

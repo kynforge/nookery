@@ -52,6 +52,7 @@ fn nook(kind: NookKind, tint: NookTint, n: usize) -> Nook {
         icon_size: IconSize::Medium,
         sort: SortOrder::Manual,
         collects: None,
+        sort_rules: Vec::new(),
         look: Default::default(),
         gradient: None,
         transparency: 0,

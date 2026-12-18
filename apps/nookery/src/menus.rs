@@ -10,6 +10,7 @@ use nookery_core::model::{
 };
 use nookery_core::tidy;
 use nookery_core::view::Notice;
+use nookery_win::desktop_folders::UserFolder;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
@@ -302,8 +303,12 @@ pub fn item_menu(paths: &[String], is_dir: bool) -> Vec<Entry<ItemCommand>> {
 pub enum TrayCommand {
     NewNook,
     NewFolderView,
+    /// A folder view of one of the user's folders, with no picker.
+    FolderViewOf(UserFolder),
     Tidy,
     ToggleHidden,
+    /// Rolls every nook up, or opens them all when every one is rolled up already.
+    RollAll,
     /// Settings, in the UI process. Also what a left-click on the icon does.
     Settings,
     /// Settings' About page (Slint's licence asks for an About screen reached from here).
@@ -315,10 +320,24 @@ pub enum TrayCommand {
 
 /// `TrayIcon`'s menu. Settings is drawn bold: a left-click on the icon opens it.
 /// `update_ready`: an update waits, so "Restart to update" shows above Exit.
-pub fn tray_menu(nooks_hidden: bool, update_ready: bool) -> Vec<Entry<TrayCommand>> {
+/// `all_rolled_up`: whether every nook is rolled up, or `None` with no nooks (then there is
+/// nothing to roll, and no item for it).
+pub fn tray_menu(
+    nooks_hidden: bool,
+    update_ready: bool,
+    all_rolled_up: Option<bool>,
+) -> Vec<Entry<TrayCommand>> {
     let mut menu = vec![
         item("New nook", TrayCommand::NewNook, false),
-        item("New folder view…", TrayCommand::NewFolderView, false),
+        sub("New folder view", {
+            let mut places: Vec<Entry<TrayCommand>> = UserFolder::ALL
+                .into_iter()
+                .map(|f| item(f.name(), TrayCommand::FolderViewOf(f), false))
+                .collect();
+            places.push(Entry::Separator);
+            places.push(item("Choose a folder…", TrayCommand::NewFolderView, false));
+            places
+        }),
         item("Tidy my desktop…", TrayCommand::Tidy, false),
         Entry::Separator,
         item(
@@ -330,6 +349,19 @@ pub fn tray_menu(nooks_hidden: bool, update_ready: bool) -> Vec<Entry<TrayComman
             TrayCommand::ToggleHidden,
             false,
         ),
+    ];
+    if let Some(all) = all_rolled_up {
+        menu.push(item(
+            if all {
+                "Open all nooks"
+            } else {
+                "Roll up all nooks"
+            },
+            TrayCommand::RollAll,
+            false,
+        ));
+    }
+    menu.extend([
         Entry::Item {
             label: "Settings".to_owned(),
             command: TrayCommand::Settings,
@@ -338,7 +370,7 @@ pub fn tray_menu(nooks_hidden: bool, update_ready: bool) -> Vec<Entry<TrayComman
         },
         item("About Nookery", TrayCommand::About, false),
         Entry::Separator,
-    ];
+    ]);
     if update_ready {
         menu.push(item(
             "Restart to update",
@@ -473,6 +505,7 @@ mod tests {
             icon_size: IconSize::Large,
             sort: SortOrder::Manual,
             collects: Some(Category::Pictures),
+            sort_rules: Vec::new(),
             look: Default::default(),
             gradient: None,
             transparency: 0,
@@ -562,7 +595,8 @@ mod tests {
                 "Cyber",
                 "Ember",
                 "Deep space",
-                "Matrix"
+                "Matrix",
+                "Wallpaper"
             ]
         );
         assert_eq!(
@@ -712,10 +746,10 @@ mod tests {
     #[test]
     fn the_tray_menu_names_hide_or_show() {
         assert_eq!(
-            labels(&tray_menu(false, false)),
+            labels(&tray_menu(false, false, None)),
             [
                 "New nook",
-                "New folder view…",
+                "New folder view",
                 "Tidy my desktop…",
                 "-",
                 "Hide nooks",
@@ -725,15 +759,42 @@ mod tests {
                 "Exit"
             ]
         );
-        assert_eq!(bold(&tray_menu(false, false)), ["Settings"]);
-        assert_eq!(labels(&tray_menu(true, false))[4], "Show nooks");
+        assert_eq!(bold(&tray_menu(false, false, None)), ["Settings"]);
+        assert_eq!(labels(&tray_menu(true, false, None))[4], "Show nooks");
+    }
+
+    #[test]
+    fn the_tray_offers_folder_views_of_the_users_folders() {
+        let menu = tray_menu(false, false, None);
+        assert_eq!(
+            labels(submenu(&menu, "New folder view")),
+            [
+                "Downloads",
+                "Documents",
+                "Pictures",
+                "-",
+                "Choose a folder…"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tray_menu_rolls_up_all_or_opens_all() {
+        assert_eq!(
+            labels(&tray_menu(false, false, Some(false)))[5],
+            "Roll up all nooks"
+        );
+        assert_eq!(
+            labels(&tray_menu(false, false, Some(true)))[5],
+            "Open all nooks"
+        );
     }
 
     #[test]
     fn restart_to_update_shows_above_exit_only_while_an_update_waits() {
-        let menu = labels(&tray_menu(false, true));
+        let menu = labels(&tray_menu(false, true, None));
         assert_eq!(menu[menu.len() - 2..], ["Restart to update", "Exit"]);
-        assert!(!labels(&tray_menu(false, false)).contains(&"Restart to update".to_owned()));
+        assert!(!labels(&tray_menu(false, false, None)).contains(&"Restart to update".to_owned()));
     }
 
     #[test]

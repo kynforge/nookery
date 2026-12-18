@@ -114,9 +114,32 @@ pub enum WindowRequest {
     },
     Welcome,
     Tidy,
+    /// "Find in nooks" (the hotkey), with every nook's items at the time.
+    Find {
+        items: Vec<FindItem>,
+    },
     /// A window this build doesn't know: nothing opens.
     #[serde(other)]
     Unknown,
+}
+
+/// One item "Find in nooks" can find: its name as the nook shows it, and the nook's title.
+/// The main process keeps the paths; [`Command::OpenFound`] names an item by its place in
+/// the list.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct FindItem {
+    pub name: String,
+    pub nook: String,
+}
+
+impl fmt::Debug for FindItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FindItem")
+            .field("name", &Redacted(&self.name))
+            .field("nook", &Redacted(&self.nook))
+            .finish()
+    }
 }
 
 /// What a person can ask the app for.
@@ -182,6 +205,10 @@ pub enum Command {
     /// "Restart now" (About) or "Restart to update" (the tray): the waiting update is installed
     /// and Nookery starts again. Waits through drags, menus, notices and the folder picker.
     RestartToUpdate,
+    /// Opens the item at `index` in the list the last "Find in nooks" was sent.
+    OpenFound {
+        index: u32,
+    },
     /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Refused.
     BringNooksOver,
     /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Refused.
@@ -216,6 +243,7 @@ impl Command {
             Command::SetStartWithWindows(_) => "SetStartWithWindows",
             Command::CheckForUpdatesNow => "CheckForUpdatesNow",
             Command::RestartToUpdate => "RestartToUpdate",
+            Command::OpenFound { .. } => "OpenFound",
             Command::BringNooksOver => "BringNooksOver",
             Command::ShowLeftovers => "ShowLeftovers",
             Command::Unknown => "Unknown",
@@ -280,6 +308,8 @@ pub enum NookChange {
     IconSize(IconSize),
     Sort(SortOrder),
     Collects(Option<Category>),
+    /// Auto-sort rules; the main process normalises them.
+    SortRules(Vec<String>),
     RolledUp(bool),
     /// A change this build doesn't know: refused.
     #[serde(other)]
@@ -296,6 +326,7 @@ impl fmt::Debug for NookChange {
             NookChange::IconSize(v) => f.debug_tuple("IconSize").field(v).finish(),
             NookChange::Sort(v) => f.debug_tuple("Sort").field(v).finish(),
             NookChange::Collects(v) => f.debug_tuple("Collects").field(v).finish(),
+            NookChange::SortRules(v) => f.debug_tuple("SortRules").field(&v.len()).finish(),
             NookChange::RolledUp(v) => f.debug_tuple("RolledUp").field(v).finish(),
             NookChange::Unknown => f.write_str("Unknown"),
         }
@@ -366,6 +397,8 @@ pub struct NookSummary {
     /// A folder view's folder, for its page. Shown, never logged, and never sent back.
     pub folder: Option<String>,
     pub collects: Option<Category>,
+    /// Auto-sort rules. Shown, never logged.
+    pub sort_rules: Vec<String>,
     pub rolled_up: bool,
     #[serde(deserialize_with = "lenient_look")]
     pub look: Look,
@@ -385,6 +418,7 @@ impl fmt::Debug for NookSummary {
             .field("items", &self.items)
             .field("folder", &self.folder.as_deref().map(Redacted))
             .field("collects", &self.collects)
+            .field("sort_rules", &self.sort_rules.len())
             .field("rolled_up", &self.rolled_up)
             .field("look", &self.look)
             .field("colour", &self.colour)

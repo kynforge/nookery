@@ -85,6 +85,9 @@ impl Session {
                 *self.status.borrow_mut() = Some(status);
             }
             ToUi::Open { window } => {
+                if let nookery_ipc::WindowRequest::Find { items } = &window {
+                    self.windows.set_found(items.clone());
+                }
                 if let Some((kind, nook)) = Kind::of(&window) {
                     if let Some(page) = &nook {
                         self.windows.set_settings_page(page);

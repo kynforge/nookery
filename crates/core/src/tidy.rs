@@ -170,6 +170,7 @@ pub fn tidy(
             icon_size: IconSize::Medium,
             sort: Default::default(),
             collects: Some(category),
+            sort_rules: Vec::new(),
             look: Default::default(),
             gradient: None,
             transparency: 0,

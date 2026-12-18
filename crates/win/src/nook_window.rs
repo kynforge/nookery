@@ -505,6 +505,7 @@ impl NookWindow {
             renderer,
             surface: None,
             drawn: None,
+            opacity: 255,
             icons: Icons::new(),
             pixels: HashMap::new(),
             view,
@@ -672,6 +673,40 @@ impl NookWindow {
                 s.tip.hide(s.hwnd);
                 unsafe { ShowWindow(s.hwnd, SW_HIDE) };
             }
+        });
+    }
+
+    /// Sets the whole window's opacity (0 clear, 255 as drawn), for quick-hide's fade. Only
+    /// the window's alpha changes: nothing is drawn again.
+    pub fn set_opacity(&mut self, opacity: u8) {
+        self.with(|s| {
+            if s.opacity == opacity {
+                return;
+            }
+            s.opacity = opacity;
+            if s.draws == 0 {
+                return;
+            }
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: opacity,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            // No source: the window keeps its pixels, position and size.
+            unsafe {
+                UpdateLayeredWindow(
+                    s.hwnd,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                )
+            };
         });
     }
 
@@ -962,6 +997,8 @@ struct State {
     /// The (width, height, dpi) of the surface the last draw used, for tests.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     drawn: Option<(u32, u32, u32)>,
+    /// The whole window's opacity, 0 to 255: quick-hide fades every nook with it.
+    opacity: u8,
     /// Bitmaps bound to `surface`'s target: dropped with it.
     icons: Icons,
     /// The pixels of the icons on show, kept across a release (they're shared with the host's
@@ -1282,7 +1319,7 @@ impl State {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: self.opacity,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let ok = unsafe {

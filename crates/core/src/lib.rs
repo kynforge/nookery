@@ -10,9 +10,12 @@ pub mod model;
 pub mod paths;
 pub mod placements;
 pub mod release;
+pub mod rules;
+pub mod setups;
 pub mod snapping;
 pub mod tidy;
 pub mod view;
+pub mod wallpaper;
 pub mod words;
 
 pub const APP_NAME: &str = "Nookery";

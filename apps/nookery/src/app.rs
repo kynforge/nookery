@@ -69,6 +69,7 @@ use nookery_core::model::{
 };
 use nookery_core::paths::{PathKey, PathSet, fold};
 use nookery_core::placements;
+use nookery_core::setups::{Setups, setup_key};
 use nookery_core::tidy;
 use nookery_core::view::{Notice, ViewItem};
 use nookery_win::autostart::AutoStart;
@@ -99,7 +100,7 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EndMenu, GetCursorPos, GetWindowRect,
     IsWindowVisible, KillTimer, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetTimer, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    RegisterClassExW, SetTimer, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
     WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
@@ -168,6 +169,14 @@ const TEST_MENU_CLOSE_TIMER: usize = 5;
 /// builds one status. Runs only while a change waits to be told.
 const STATUS_TIMER: usize = 7;
 const STATUS_MS: u32 = 50;
+/// The "Find in nooks" hotkey's id, and its keys: Ctrl+Alt+F.
+const FIND_HOTKEY: i32 = 1;
+
+/// Quick-hide fades the nooks out and in: one opacity step this often.
+const FADE_TIMER: usize = 10;
+const FADE_MS: u32 = 15;
+/// Opacity per step: about 120 ms from clear to solid.
+const FADE_STEP: u8 = 32;
 /// Tidy's refusal when the desktop changed since its plan was told (the UI shows the new plan).
 pub const DESKTOP_CHANGED: &str = "the desktop changed";
 /// The longest nook title, in characters.
@@ -372,6 +381,8 @@ struct Inbox {
     ui: Cell<bool>,
     /// A left-click on the tray icon: Settings.
     tray_click: Cell<bool>,
+    /// The "Find in nooks" hotkey was pressed.
+    find: Cell<bool>,
     /// The update fetch process answered.
     updates: Cell<bool>,
     /// The tray's notification was clicked.
@@ -706,6 +717,9 @@ pub struct App {
     layout_path: PathBuf,
     settings: Settings,
     settings_path: PathBuf,
+    /// Where the nooks sat on each arrangement of monitors (`setups.json`).
+    setups: Setups,
+    setups_path: PathBuf,
     /// Keep tidy, as the engine reads it (afresh each time, so a change applies at once).
     keep_tidy: Rc<Cell<bool>>,
     /// Quick-hide's watcher: runs while the setting is on.
@@ -735,6 +749,13 @@ pub struct App {
     hide_extensions: bool,
     /// "Hide nooks" is on.
     hidden: bool,
+    /// Quick-hide's fade: every nook's opacity while it runs.
+    fade: Option<u8>,
+    /// The paths the last "Find in nooks" listed, in its order.
+    found: Vec<String>,
+    /// The wallpaper whose small copy was asked of the shell helper, and when it last
+    /// changed, so the Wallpaper gradient's colours are picked again only for a new one.
+    wallpaper: Option<(String, u64)>,
     /// Put every window where the layout says on the next sync (monitors changed).
     force_place: bool,
     /// The housekeeping timer runs.
@@ -822,6 +843,11 @@ impl App {
         let journal = json_file::load(&journal_path, HiddenJournal::empty, &log_line)?;
         let settings =
             json_file::load(&settings_path, Settings::default, &log_line).unwrap_or_default();
+        if let Some(colors) = settings.wallpaper_colors {
+            nookery_core::wallpaper::set_colors(colors);
+        }
+        let setups_path = data.join("setups.json");
+        let setups = json_file::load(&setups_path, Setups::default, &log_line).unwrap_or_default();
         log::line(&format!(
             "Nookery starting: {} nooks, {} journal entries.",
             layout.nooks.len(),
@@ -930,6 +956,8 @@ impl App {
                 layout_path,
                 settings,
                 settings_path,
+                setups,
+                setups_path,
                 keep_tidy,
                 quick_hide: None,
                 quick_hide_log: mpsc::channel(),
@@ -949,6 +977,9 @@ impl App {
                 dark: read_is_dark(),
                 hide_extensions: read_hide_extensions(),
                 hidden: false,
+                fade: None,
+                found: Vec::new(),
+                wallpaper: None,
                 force_place: false,
                 ticking: false,
                 before_tidy: None,
@@ -983,9 +1014,14 @@ impl App {
         self.watch_desktop();
         self.engine.start();
         self.after_engine();
+        // Started on other monitors than last time: the nooks go where they were on these.
+        let last = self.setups.last.clone();
+        self.switch_setup(&last);
         self.save_now();
         self.sync_windows();
         self.apply_quick_hide();
+        self.register_find_hotkey();
+        self.read_wallpaper();
         self.repair_start_with_windows();
         self.turn_on_start_with_windows_once();
         self.start_updates(update_failed);
@@ -1367,11 +1403,13 @@ impl App {
             log::line("Woke from sleep: checking the desktop again.");
             self.engine.recheck();
             self.after_engine();
+            self.displays_changed();
             self.force_place = true;
             self.sync_windows();
             self.updates.on_resume();
         }
         if inbox(|i| &i.displays) {
+            self.displays_changed();
             self.force_place = true;
             self.sync_windows();
         }
@@ -1424,6 +1462,9 @@ impl App {
         }
         if inbox(|i| &i.tray_click) {
             self.run_tray_command(TrayCommand::Settings);
+        }
+        if inbox(|i| &i.find) {
+            self.open_find();
         }
         if self.signals.show.swap(false, Ordering::SeqCst) {
             // Started again while running (`OnOpenedAgain`): bring the nooks back if they're
@@ -1542,6 +1583,7 @@ impl App {
                 self.sync_windows();
             }
             STATUS_TIMER => self.tell_status(),
+            FADE_TIMER => self.fade_step(),
             ui_host::HELLO_TIMER => self.ui.hello_overdue(),
             updates::UPDATE_TIMER => {
                 self.updates.on_timer();
@@ -1645,6 +1687,49 @@ impl App {
             self.hide_extensions = hide;
             self.sync_windows();
         }
+        self.read_wallpaper();
+    }
+
+    /// Asks the shell helper for a small copy of the wallpaper, if it is a new one: its
+    /// colours become the Wallpaper gradient's when the copy arrives ([`App::take_icons`]).
+    /// The helper decodes it, so no image codec loads here.
+    fn read_wallpaper(&mut self) {
+        let Some(path) = wallpaper_path() else {
+            return;
+        };
+        let stamp = IconCache::stamp(&path);
+        if self
+            .wallpaper
+            .as_ref()
+            .is_some_and(|(p, s)| *p == path && *s == stamp)
+        {
+            return;
+        }
+        self.shell.request_icon(&path, WALLPAPER_PX);
+        self.wallpaper = Some((path, stamp));
+    }
+
+    /// The wallpaper's small copy arrived: its colours are the Wallpaper gradient's now.
+    fn wallpaper_arrived(&mut self, icon: &IconPixels) {
+        let colors = nookery_core::wallpaper::palette(&icon.pixels, icon.width, icon.height);
+        if self.settings.wallpaper_colors == Some(colors) {
+            return;
+        }
+        log::line("The wallpaper changed: the Wallpaper gradient takes its colors.");
+        nookery_core::wallpaper::set_colors(colors);
+        self.settings.wallpaper_colors = Some(colors);
+        if let Err(e) = json_file::save(&self.settings_path, &self.settings) {
+            log::report(
+                "Couldn't save settings.json.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+        }
+        for shown in self.windows.values_mut() {
+            if shown.nook.gradient == Some(Gradient::Wallpaper) {
+                shown.window.redraw();
+            }
+        }
+        self.status_changed();
     }
 
     // ---- the windows ----------------------------------------------------------------------------
@@ -1834,9 +1919,15 @@ impl App {
             return;
         }
         let mut arrived: HashSet<String> = HashSet::new();
+        let wallpaper = self.wallpaper.as_ref().map(|(p, _)| fold(p));
+        let mut wallpaper_icon = None;
         {
             let mut icons = self.icons.borrow_mut();
             for reply in replies {
+                if reply.px == WALLPAPER_PX && Some(fold(&reply.path)) == wallpaper {
+                    wallpaper_icon = reply.icon;
+                    continue;
+                }
                 let key = (fold(&reply.path), reply.px);
                 let stamp = icons
                     .asked
@@ -1854,6 +1945,9 @@ impl App {
                     }
                 }
             }
+        }
+        if let Some(icon) = wallpaper_icon {
+            self.wallpaper_arrived(&icon);
         }
         if arrived.is_empty() {
             return;
@@ -2048,6 +2142,7 @@ impl App {
             icon_size: Default::default(),
             sort: Default::default(),
             collects: None,
+            sort_rules: Vec::new(),
             look: self.settings.default_look,
             gradient: None,
             transparency: 0,
@@ -2066,8 +2161,19 @@ impl App {
     /// real desktop.
     fn toggle_hidden(&mut self) {
         self.hidden = !self.hidden;
-        for shown in self.windows.values_mut() {
-            shown.window.show(!self.hidden);
+        let from = self.fade.unwrap_or(if self.hidden { 255 } else { 0 });
+        if !self.hidden {
+            for shown in self.windows.values_mut() {
+                shown.window.set_opacity(from);
+                shown.window.show(true);
+            }
+        }
+        if animations_on() {
+            self.fade = Some(from);
+            unsafe { SetTimer(self.hwnd, FADE_TIMER, FADE_MS, None) };
+        } else {
+            self.fade = Some(if self.hidden { 0 } else { 255 });
+            self.fade_step();
         }
         if self.sandbox {
             log::line(if self.hidden {
@@ -2085,6 +2191,102 @@ impl App {
             });
         }
         self.status_changed();
+    }
+
+    /// One step of quick-hide's fade, toward clear while hidden and solid while shown. At the
+    /// end a hidden nook's window goes, at full opacity again for when it comes back.
+    fn fade_step(&mut self) {
+        let Some(now) = self.fade else {
+            unsafe { KillTimer(self.hwnd, FADE_TIMER) };
+            return;
+        };
+        let next = if self.hidden {
+            now.saturating_sub(FADE_STEP)
+        } else {
+            now.saturating_add(FADE_STEP)
+        };
+        let done = next == 0 || next == 255;
+        for shown in self.windows.values_mut() {
+            if done && self.hidden {
+                shown.window.show(false);
+                shown.window.set_opacity(255);
+            } else {
+                shown.window.set_opacity(next);
+            }
+        }
+        if done {
+            self.fade = None;
+            unsafe { KillTimer(self.hwnd, FADE_TIMER) };
+        } else {
+            self.fade = Some(next);
+        }
+    }
+
+    /// Ctrl+Alt+F opens "Find in nooks". Another app may hold those keys already: then it's
+    /// logged, and the hotkey isn't there.
+    fn register_find_hotkey(&self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey,
+        };
+        let ok = unsafe {
+            RegisterHotKey(
+                self.hwnd,
+                FIND_HOTKEY,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(b'F'),
+            )
+        };
+        if ok == 0 {
+            log::report(
+                "Couldn't register the Find hotkey (Ctrl+Alt+F); another app may use it.",
+                Some(unsafe { windows_sys::Win32::Foundation::GetLastError() }),
+            );
+        }
+    }
+
+    /// "Find in nooks": every nook's items, in layout order as each nook shows them, go to the
+    /// UI process's Find window. Their paths stay here for [`Command::OpenFound`].
+    fn open_find(&mut self) {
+        let mut paths = Vec::new();
+        let mut items = Vec::new();
+        for nook in &self.engine.layout().nooks {
+            let Some(shown) = self.windows.get(&nook.id) else {
+                continue;
+            };
+            for item in &shown.items {
+                paths.push(item.info.path.clone());
+                items.push(nookery_ipc::FindItem {
+                    name: item.info.name.clone(),
+                    nook: nook.title.clone(),
+                });
+            }
+        }
+        self.found = paths;
+        self.open_window(WindowRequest::Find { items });
+    }
+
+    /// The monitors changed: the nooks go where they were the last time the monitors were
+    /// like this (a setup seen before), and where they were on the old setup is remembered.
+    fn displays_changed(&mut self) {
+        let from = self.setups.last.clone();
+        self.switch_setup(&from);
+    }
+
+    fn switch_setup(&mut self, from: &str) {
+        let to = setup_key(&current_displays());
+        let before = self.setups.clone();
+        if let Some(next) = self.setups.switch(from, &to, self.engine.layout()) {
+            log::line("Monitors changed to a setup seen before: nooks back where they were.");
+            self.change(|_| next, false);
+        }
+        if self.setups != before
+            && let Err(e) = json_file::save(&self.setups_path, &self.setups)
+        {
+            log::report(
+                "Couldn't save setups.json.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+        }
     }
 
     fn run_nook_command(&mut self, id: &str, command: NookCommand) {
@@ -2463,8 +2665,24 @@ impl App {
         self.run_command(match command {
             TrayCommand::NewNook => Command::NewNook,
             TrayCommand::NewFolderView => Command::NewFolderView,
+            TrayCommand::FolderViewOf(folder) => {
+                match folder.path() {
+                    Ok(path) => self.create_folder_view(&path),
+                    Err(e) => log::report(
+                        "Couldn't find a folder of the user's.",
+                        e.raw_os_error().map(|c| c as u32),
+                    ),
+                }
+                return;
+            }
             TrayCommand::Tidy => Command::OpenTidy,
             TrayCommand::ToggleHidden => Command::ToggleHidden,
+            TrayCommand::RollAll => {
+                if let Some(all) = self.all_rolled_up() {
+                    self.roll_all(!all);
+                }
+                return;
+            }
             TrayCommand::Settings => {
                 self.open_window(WindowRequest::Settings { nook: None });
                 return;
@@ -2498,6 +2716,17 @@ impl App {
             Command::NewNook => {
                 self.create_nook();
                 Outcome::Done
+            }
+            Command::OpenFound { index } => {
+                let Some(path) = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| self.found.get(i))
+                    .cloned()
+                else {
+                    return refused("there's no such item");
+                };
+                self.open_paths(&[path]);
+                Outcome::Started
             }
             Command::NewFolderView => {
                 let ticket = self.shell.pick_folder("Choose a folder to show in a nook");
@@ -2683,6 +2912,18 @@ impl App {
                     c => self.run_nook_command(id, NookCommand::KeepTidy(c)),
                 }
             }
+            NookChange::SortRules(rules) => {
+                let group = self
+                    .engine
+                    .layout()
+                    .find(id)
+                    .is_some_and(|n| n.kind == NookKind::Group);
+                let rules = nookery_core::rules::normalize_rules(rules.iter().map(String::as_str));
+                if !group && !rules.is_empty() {
+                    return Outcome::Refused("a folder view can't keep things tidy".to_owned());
+                }
+                self.set(id, |n| n.sort_rules = rules);
+            }
             NookChange::RolledUp(rolled) => {
                 if self
                     .engine
@@ -2738,6 +2979,7 @@ impl App {
                     },
                     folder: n.folder_path.clone(),
                     collects: n.collects,
+                    sort_rules: n.sort_rules.clone(),
                     rolled_up: n.rolled_up,
                     look: looks.look,
                     colour: looks.colour(),
@@ -2923,6 +3165,7 @@ impl App {
             icon_size: Default::default(),
             sort: SortOrder::Name,
             collects: None,
+            sort_rules: Vec::new(),
             look: self.settings.default_look,
             gradient: None,
             transparency: 0,
@@ -3112,6 +3355,26 @@ impl App {
 
     fn toggle_rolled_up(&mut self, id: &str) {
         self.set(id, |n| n.rolled_up = !n.rolled_up);
+    }
+
+    /// Whether every nook is rolled up; `None` with no nooks.
+    fn all_rolled_up(&self) -> Option<bool> {
+        let nooks = &self.engine.layout().nooks;
+        (!nooks.is_empty()).then(|| nooks.iter().all(|n| n.rolled_up))
+    }
+
+    /// Rolls every nook up, or opens every one (the tray's "Roll up all nooks").
+    fn roll_all(&mut self, rolled: bool) {
+        self.change(
+            |l| {
+                let mut next = l.clone();
+                for n in &mut next.nooks {
+                    n.rolled_up = rolled;
+                }
+                next
+            },
+            false,
+        );
     }
 
     /// For tests: some nook counts a menu as open (development builds only; false otherwise).
@@ -3419,13 +3682,14 @@ fn show_tray_menu(hwnd: HWND) {
     let Some(app) = app() else {
         return;
     };
-    let (hidden, update_ready) = match app.try_borrow() {
-        Ok(a) if !a.closed => (a.hidden, a.updates.ready().is_some()),
+    let (hidden, update_ready, rolled) = match app.try_borrow() {
+        Ok(a) if !a.closed => (a.hidden, a.updates.ready().is_some(), a.all_rolled_up()),
         _ => return,
     };
     let mut at = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut at) };
-    let Some(command) = menus::show(&menus::tray_menu(hidden, update_ready), hwnd, at) else {
+    let Some(command) = menus::show(&menus::tray_menu(hidden, update_ready, rolled), hwnd, at)
+    else {
         return;
     };
     if let Ok(mut a) = app.try_borrow_mut()
@@ -3506,6 +3770,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 flag(|i| &i.balloon_click);
                 pump(hwnd);
             }
+        }
+        WM_HOTKEY if wparam == FIND_HOTKEY as WPARAM => {
+            flag(|i| &i.find);
+            pump(hwnd);
         }
         WM_DISPLAYCHANGE => {
             flag(|i| &i.displays);
@@ -3597,7 +3865,7 @@ fn on_test_message(msg: u32, wparam: WPARAM) -> LRESULT {
         }
         #[cfg(debug_assertions)]
         test_messages::TRAY_MENU => {
-            let menu = menus::tray_menu(a.hidden, a.updates.ready().is_some());
+            let menu = menus::tray_menu(a.hidden, a.updates.ready().is_some(), a.all_rolled_up());
             let labels: Vec<String> = menu
                 .iter()
                 .map(|e| match e {
@@ -4061,6 +4329,10 @@ fn couldnt_open(window: &WindowRequest) -> (&'static str, &'static str) {
             "Nookery couldn't open Tidy my desktop",
             "Choose Tidy my desktop… from the tray icon to try again.",
         ),
+        WindowRequest::Find { .. } => (
+            "Nookery couldn't open Find in nooks",
+            "Press Ctrl+Alt+F to try again.",
+        ),
         _ => (
             "Nookery couldn't open its settings",
             "Choose Settings from the tray icon to try again.",
@@ -4203,6 +4475,46 @@ fn icons_visible() -> bool {
     list.is_null() || unsafe { IsWindowVisible(list) } != 0
 }
 
+/// The wallpaper's small copy, in pixels: enough to pick its colours.
+const WALLPAPER_PX: u32 = 97;
+
+/// The desktop's wallpaper file, if it has one (a solid colour has none).
+fn wallpaper_path() -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETDESKWALLPAPER, SystemParametersInfoW,
+    };
+    let mut buf = [0u16; 1024];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            buf.as_mut_ptr().cast(),
+            0,
+        )
+    };
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]);
+    (ok != 0 && !path.is_empty() && Path::new(&path).is_file()).then_some(path)
+}
+
+/// Windows' "Animation effects" is on (Settings > Accessibility > Visual effects). Off, the
+/// nooks hide and show at once.
+fn animations_on() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut on: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut on as *mut i32).cast(),
+            0,
+        )
+    };
+    ok == 0 || on != 0
+}
+
 /// Apps use the dark theme. Development builds can preview the other with
 /// `NOOKERY_THEME=Light` or `Dark` (0.1.4's `NOOKS_THEME`).
 fn read_is_dark() -> bool {
@@ -4288,6 +4600,7 @@ mod tests {
                     icon_size: Default::default(),
                     sort: Default::default(),
                     collects: None,
+                    sort_rules: Vec::new(),
                     look: Default::default(),
                     gradient: None,
                     transparency: 0,
