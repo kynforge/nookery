@@ -69,6 +69,7 @@ use nookery_core::model::{
 };
 use nookery_core::paths::{PathKey, PathSet, fold};
 use nookery_core::placements;
+use nookery_core::setups::{Setups, setup_key};
 use nookery_core::tidy;
 use nookery_core::view::{Notice, ViewItem};
 use nookery_win::autostart::AutoStart;
@@ -711,6 +712,9 @@ pub struct App {
     layout_path: PathBuf,
     settings: Settings,
     settings_path: PathBuf,
+    /// Where the nooks sat on each arrangement of monitors (`setups.json`).
+    setups: Setups,
+    setups_path: PathBuf,
     /// Keep tidy, as the engine reads it (afresh each time, so a change applies at once).
     keep_tidy: Rc<Cell<bool>>,
     /// Quick-hide's watcher: runs while the setting is on.
@@ -829,6 +833,8 @@ impl App {
         let journal = json_file::load(&journal_path, HiddenJournal::empty, &log_line)?;
         let settings =
             json_file::load(&settings_path, Settings::default, &log_line).unwrap_or_default();
+        let setups_path = data.join("setups.json");
+        let setups = json_file::load(&setups_path, Setups::default, &log_line).unwrap_or_default();
         log::line(&format!(
             "Nookery starting: {} nooks, {} journal entries.",
             layout.nooks.len(),
@@ -937,6 +943,8 @@ impl App {
                 layout_path,
                 settings,
                 settings_path,
+                setups,
+                setups_path,
                 keep_tidy,
                 quick_hide: None,
                 quick_hide_log: mpsc::channel(),
@@ -991,6 +999,9 @@ impl App {
         self.watch_desktop();
         self.engine.start();
         self.after_engine();
+        // Started on other monitors than last time: the nooks go where they were on these.
+        let last = self.setups.last.clone();
+        self.switch_setup(&last);
         self.save_now();
         self.sync_windows();
         self.apply_quick_hide();
@@ -1375,11 +1386,13 @@ impl App {
             log::line("Woke from sleep: checking the desktop again.");
             self.engine.recheck();
             self.after_engine();
+            self.displays_changed();
             self.force_place = true;
             self.sync_windows();
             self.updates.on_resume();
         }
         if inbox(|i| &i.displays) {
+            self.displays_changed();
             self.force_place = true;
             self.sync_windows();
         }
@@ -2134,6 +2147,30 @@ impl App {
             unsafe { KillTimer(self.hwnd, FADE_TIMER) };
         } else {
             self.fade = Some(next);
+        }
+    }
+
+    /// The monitors changed: the nooks go where they were the last time the monitors were
+    /// like this (a setup seen before), and where they were on the old setup is remembered.
+    fn displays_changed(&mut self) {
+        let from = self.setups.last.clone();
+        self.switch_setup(&from);
+    }
+
+    fn switch_setup(&mut self, from: &str) {
+        let to = setup_key(&current_displays());
+        let before = self.setups.clone();
+        if let Some(next) = self.setups.switch(from, &to, self.engine.layout()) {
+            log::line("Monitors changed to a setup seen before: nooks back where they were.");
+            self.change(|_| next, false);
+        }
+        if self.setups != before
+            && let Err(e) = json_file::save(&self.setups_path, &self.setups)
+        {
+            log::report(
+                "Couldn't save setups.json.",
+                e.raw_os_error().map(|c| c as u32),
+            );
         }
     }
 

@@ -11,6 +11,7 @@ pub mod paths;
 pub mod placements;
 pub mod release;
 pub mod rules;
+pub mod setups;
 pub mod snapping;
 pub mod tidy;
 pub mod view;
