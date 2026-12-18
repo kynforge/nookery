@@ -458,6 +458,7 @@ fn faded(s: NookStyle, transparency: u8) -> NookStyle {
 /// darker than the plan's first table, so white text reads on them over a white wallpaper.
 pub fn gradient_stops(g: Gradient, dark: bool) -> (Argb, Argb) {
     let (from, to) = match (g, dark) {
+        (Gradient::Wallpaper, dark) => crate::wallpaper::stops(dark),
         (Gradient::Aurora, true) => (0x134E4A, 0x4C1D95),
         (Gradient::Aurora, false) => (0xCCFBF1, 0xEDE9FE),
         (Gradient::Cyber, true) => (0x164E63, 0x831843),
@@ -480,6 +481,7 @@ pub fn gradient_vivid(g: Gradient) -> (Argb, Argb) {
         Gradient::Ember => (0xF59E0B, 0xF43F5E),
         Gradient::DeepSpace => (0x6366F1, 0x0EA5E9),
         Gradient::Matrix => (0x22C55E, 0x14B8A6),
+        Gradient::Wallpaper => crate::wallpaper::vivid(),
     };
     (argb(0xFF00_0000 | from), argb(0xFF00_0000 | to))
 }
@@ -500,5 +502,6 @@ pub fn gradient_name(g: Gradient) -> &'static str {
         Gradient::Ember => "Ember",
         Gradient::DeepSpace => "Deep space",
         Gradient::Matrix => "Matrix",
+        Gradient::Wallpaper => "Wallpaper",
     }
 }

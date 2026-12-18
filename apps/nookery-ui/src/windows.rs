@@ -214,8 +214,18 @@ impl Windows {
 
     /// Shows a new `Status` in every window made (and keeps it for those made later).
     pub fn show_status(&self, status: Status) {
+        // The Wallpaper gradient's colours, as the main process picked them.
+        let colors = status
+            .settings
+            .wallpaper_colors
+            .unwrap_or(nookery_core::wallpaper::DEFAULT_COLORS);
+        let repaint = nookery_core::wallpaper::colors() != colors;
+        nookery_core::wallpaper::set_colors(colors);
         *self.status.borrow_mut() = Some(status);
         if let Some(Slot::Settings(w)) = &self.slots.borrow()[Kind::Settings.index()] {
+            if repaint {
+                set_swatches(&w.global::<SettingsModel>());
+            }
             self.fill_settings(w);
         }
         self.fill_tidy(Kind::Tidy);
@@ -453,10 +463,7 @@ impl Windows {
         let m = w.global::<SettingsModel>();
         m.set_nooks(ModelRc::from(self.nook_rows.clone()));
         m.set_nook_pages(ModelRc::from(self.nook_pages.clone()));
-        let swatches = present::colour_swatches();
-        let (tints, gradients) = swatches.split_at(nookery_core::model::NookTint::ALL.len());
-        m.set_swatch_tints(ModelRc::new(VecModel::from(tints.to_vec())));
-        m.set_swatch_gradients(ModelRc::new(VecModel::from(gradients.to_vec())));
+        set_swatches(&m);
         m.set_icon_sizes(present::icon_size_names());
         m.set_collects_names(present::collects_names());
         let cards = |dark| {
@@ -1083,6 +1090,14 @@ impl Windows {
             .as_ref()
             .map(|s| f(s.window()))
     }
+}
+
+/// The colour swatches: the tints, then the gradients.
+fn set_swatches(m: &SettingsModel<'_>) {
+    let swatches = present::colour_swatches();
+    let (tints, gradients) = swatches.split_at(nookery_core::model::NookTint::ALL.len());
+    m.set_swatch_tints(ModelRc::new(VecModel::from(tints.to_vec())));
+    m.set_swatch_gradients(ModelRc::new(VecModel::from(gradients.to_vec())));
 }
 
 /// Sets `kind`'s flag in `flags`.

@@ -753,6 +753,9 @@ pub struct App {
     fade: Option<u8>,
     /// The paths the last "Find in nooks" listed, in its order.
     found: Vec<String>,
+    /// The wallpaper whose small copy was asked of the shell helper, and when it last
+    /// changed, so the Wallpaper gradient's colours are picked again only for a new one.
+    wallpaper: Option<(String, u64)>,
     /// Put every window where the layout says on the next sync (monitors changed).
     force_place: bool,
     /// The housekeeping timer runs.
@@ -840,6 +843,9 @@ impl App {
         let journal = json_file::load(&journal_path, HiddenJournal::empty, &log_line)?;
         let settings =
             json_file::load(&settings_path, Settings::default, &log_line).unwrap_or_default();
+        if let Some(colors) = settings.wallpaper_colors {
+            nookery_core::wallpaper::set_colors(colors);
+        }
         let setups_path = data.join("setups.json");
         let setups = json_file::load(&setups_path, Setups::default, &log_line).unwrap_or_default();
         log::line(&format!(
@@ -973,6 +979,7 @@ impl App {
                 hidden: false,
                 fade: None,
                 found: Vec::new(),
+                wallpaper: None,
                 force_place: false,
                 ticking: false,
                 before_tidy: None,
@@ -1014,6 +1021,7 @@ impl App {
         self.sync_windows();
         self.apply_quick_hide();
         self.register_find_hotkey();
+        self.read_wallpaper();
         self.repair_start_with_windows();
         self.turn_on_start_with_windows_once();
         self.start_updates(update_failed);
@@ -1679,6 +1687,49 @@ impl App {
             self.hide_extensions = hide;
             self.sync_windows();
         }
+        self.read_wallpaper();
+    }
+
+    /// Asks the shell helper for a small copy of the wallpaper, if it is a new one: its
+    /// colours become the Wallpaper gradient's when the copy arrives ([`App::take_icons`]).
+    /// The helper decodes it, so no image codec loads here.
+    fn read_wallpaper(&mut self) {
+        let Some(path) = wallpaper_path() else {
+            return;
+        };
+        let stamp = IconCache::stamp(&path);
+        if self
+            .wallpaper
+            .as_ref()
+            .is_some_and(|(p, s)| *p == path && *s == stamp)
+        {
+            return;
+        }
+        self.shell.request_icon(&path, WALLPAPER_PX);
+        self.wallpaper = Some((path, stamp));
+    }
+
+    /// The wallpaper's small copy arrived: its colours are the Wallpaper gradient's now.
+    fn wallpaper_arrived(&mut self, icon: &IconPixels) {
+        let colors = nookery_core::wallpaper::palette(&icon.pixels, icon.width, icon.height);
+        if self.settings.wallpaper_colors == Some(colors) {
+            return;
+        }
+        log::line("The wallpaper changed: the Wallpaper gradient takes its colors.");
+        nookery_core::wallpaper::set_colors(colors);
+        self.settings.wallpaper_colors = Some(colors);
+        if let Err(e) = json_file::save(&self.settings_path, &self.settings) {
+            log::report(
+                "Couldn't save settings.json.",
+                e.raw_os_error().map(|c| c as u32),
+            );
+        }
+        for shown in self.windows.values_mut() {
+            if shown.nook.gradient == Some(Gradient::Wallpaper) {
+                shown.window.redraw();
+            }
+        }
+        self.status_changed();
     }
 
     // ---- the windows ----------------------------------------------------------------------------
@@ -1868,9 +1919,15 @@ impl App {
             return;
         }
         let mut arrived: HashSet<String> = HashSet::new();
+        let wallpaper = self.wallpaper.as_ref().map(|(p, _)| fold(p));
+        let mut wallpaper_icon = None;
         {
             let mut icons = self.icons.borrow_mut();
             for reply in replies {
+                if reply.px == WALLPAPER_PX && Some(fold(&reply.path)) == wallpaper {
+                    wallpaper_icon = reply.icon;
+                    continue;
+                }
                 let key = (fold(&reply.path), reply.px);
                 let stamp = icons
                     .asked
@@ -1888,6 +1945,9 @@ impl App {
                     }
                 }
             }
+        }
+        if let Some(icon) = wallpaper_icon {
+            self.wallpaper_arrived(&icon);
         }
         if arrived.is_empty() {
             return;
@@ -4413,6 +4473,28 @@ fn new_id() -> String {
 fn icons_visible() -> bool {
     let list = desktop_layer::icon_list();
     list.is_null() || unsafe { IsWindowVisible(list) } != 0
+}
+
+/// The wallpaper's small copy, in pixels: enough to pick its colours.
+const WALLPAPER_PX: u32 = 97;
+
+/// The desktop's wallpaper file, if it has one (a solid colour has none).
+fn wallpaper_path() -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETDESKWALLPAPER, SystemParametersInfoW,
+    };
+    let mut buf = [0u16; 1024];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            buf.as_mut_ptr().cast(),
+            0,
+        )
+    };
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]);
+    (ok != 0 && !path.is_empty() && Path::new(&path).is_file()).then_some(path)
 }
 
 /// Windows' "Animation effects" is on (Settings > Accessibility > Visual effects). Off, the

@@ -148,15 +148,18 @@ pub enum Gradient {
     Ember,
     DeepSpace,
     Matrix,
+    /// Two colours picked from the desktop's wallpaper (see [`crate::wallpaper`]).
+    Wallpaper,
 }
 
 impl Gradient {
-    pub const ALL: [Gradient; 5] = [
+    pub const ALL: [Gradient; 6] = [
         Gradient::Aurora,
         Gradient::Cyber,
         Gradient::Ember,
         Gradient::DeepSpace,
         Gradient::Matrix,
+        Gradient::Wallpaper,
     ];
 }
 
@@ -436,6 +439,13 @@ pub struct Settings {
         skip_serializing_if = "Option::is_none"
     )]
     pub tried_update: Option<String>,
+    /// The Wallpaper gradient's two colours (`0xRRGGBB`), as last picked from the wallpaper.
+    #[serde(
+        default,
+        deserialize_with = "lenient_struct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub wallpaper_colors: Option<(u32, u32)>,
 }
 
 /// A waiting update's setup file: its version, SHA-256 (64 hex digits) and size in bytes.
@@ -464,6 +474,7 @@ impl Default for Settings {
             update_failures: 0,
             pending_update: None,
             tried_update: None,
+            wallpaper_colors: None,
         }
     }
 }

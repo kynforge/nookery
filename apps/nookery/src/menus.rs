@@ -595,7 +595,8 @@ mod tests {
                 "Cyber",
                 "Ember",
                 "Deep space",
-                "Matrix"
+                "Matrix",
+                "Wallpaper"
             ]
         );
         assert_eq!(

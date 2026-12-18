@@ -181,7 +181,8 @@ fn a_nooks_page() {
             "Cyber",
             "Ember",
             "Deep space",
-            "Matrix"
+            "Matrix",
+            "Wallpaper"
         ]
     );
     assert_eq!(present::transparency_words(45), "45% see-through");
