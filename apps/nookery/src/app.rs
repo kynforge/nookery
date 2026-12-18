@@ -3703,9 +3703,11 @@ fn show_tray_menu(hwnd: HWND) {
     };
     let mut at = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut at) };
-    let Some(command) =
-        menus::show(&menus::tray_menu(hidden, stats_on, update_ready, rolled), hwnd, at)
-    else {
+    let Some(command) = menus::show(
+        &menus::tray_menu(hidden, stats_on, update_ready, rolled),
+        hwnd,
+        at,
+    ) else {
         return;
     };
     if let Ok(mut a) = app.try_borrow_mut()

@@ -771,7 +771,10 @@ mod tests {
             ]
         );
         assert_eq!(bold(&tray_menu(false, false, false, None)), ["Settings"]);
-        assert_eq!(labels(&tray_menu(true, false, false, None))[4], "Show nooks");
+        assert_eq!(
+            labels(&tray_menu(true, false, false, None))[4],
+            "Show nooks"
+        );
     }
 
     #[test]
@@ -814,7 +817,10 @@ mod tests {
     fn restart_to_update_shows_above_exit_only_while_an_update_waits() {
         let menu = labels(&tray_menu(false, false, true, None));
         assert_eq!(menu[menu.len() - 2..], ["Restart to update", "Exit"]);
-        assert!(!labels(&tray_menu(false, false, false, None)).contains(&"Restart to update".to_owned()));
+        assert!(
+            !labels(&tray_menu(false, false, false, None))
+                .contains(&"Restart to update".to_owned())
+        );
     }
 
     #[test]
