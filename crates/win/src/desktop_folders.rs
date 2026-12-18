@@ -15,8 +15,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_PublicDesktop, GetUserProfileDirectoryW, KF_FLAG_DEFAULT,
-    SHGetKnownFolderPath,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures,
+    FOLDERID_PublicDesktop, GetUserProfileDirectoryW, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows_sys::core::{GUID, PWSTR};
 
@@ -168,6 +168,39 @@ fn token_profile_folder() -> io::Result<String> {
     // SAFETY: the token was opened above and is closed once.
     unsafe { CloseHandle(token) };
     result
+}
+
+/// A folder of the user's that a folder view can show in one click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserFolder {
+    Downloads,
+    Documents,
+    Pictures,
+}
+
+impl UserFolder {
+    pub const ALL: [UserFolder; 3] = [
+        UserFolder::Downloads,
+        UserFolder::Documents,
+        UserFolder::Pictures,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            UserFolder::Downloads => "Downloads",
+            UserFolder::Documents => "Documents",
+            UserFolder::Pictures => "Pictures",
+        }
+    }
+
+    /// Where the folder is (Windows can move it, to OneDrive say).
+    pub fn path(self) -> io::Result<String> {
+        known_folder(match self {
+            UserFolder::Downloads => &FOLDERID_Downloads,
+            UserFolder::Documents => &FOLDERID_Documents,
+            UserFolder::Pictures => &FOLDERID_Pictures,
+        })
+    }
 }
 
 fn known_folder(id: &GUID) -> io::Result<String> {

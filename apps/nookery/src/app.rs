@@ -2550,6 +2550,16 @@ impl App {
         self.run_command(match command {
             TrayCommand::NewNook => Command::NewNook,
             TrayCommand::NewFolderView => Command::NewFolderView,
+            TrayCommand::FolderViewOf(folder) => {
+                match folder.path() {
+                    Ok(path) => self.create_folder_view(&path),
+                    Err(e) => log::report(
+                        "Couldn't find a folder of the user's.",
+                        e.raw_os_error().map(|c| c as u32),
+                    ),
+                }
+                return;
+            }
             TrayCommand::Tidy => Command::OpenTidy,
             TrayCommand::ToggleHidden => Command::ToggleHidden,
             TrayCommand::RollAll => {

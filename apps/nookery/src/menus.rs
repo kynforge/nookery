@@ -10,6 +10,7 @@ use nookery_core::model::{
 };
 use nookery_core::tidy;
 use nookery_core::view::Notice;
+use nookery_win::desktop_folders::UserFolder;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
@@ -302,6 +303,8 @@ pub fn item_menu(paths: &[String], is_dir: bool) -> Vec<Entry<ItemCommand>> {
 pub enum TrayCommand {
     NewNook,
     NewFolderView,
+    /// A folder view of one of the user's folders, with no picker.
+    FolderViewOf(UserFolder),
     Tidy,
     ToggleHidden,
     /// Rolls every nook up, or opens them all when every one is rolled up already.
@@ -326,7 +329,15 @@ pub fn tray_menu(
 ) -> Vec<Entry<TrayCommand>> {
     let mut menu = vec![
         item("New nook", TrayCommand::NewNook, false),
-        item("New folder view…", TrayCommand::NewFolderView, false),
+        sub("New folder view", {
+            let mut places: Vec<Entry<TrayCommand>> = UserFolder::ALL
+                .into_iter()
+                .map(|f| item(f.name(), TrayCommand::FolderViewOf(f), false))
+                .collect();
+            places.push(Entry::Separator);
+            places.push(item("Choose a folder…", TrayCommand::NewFolderView, false));
+            places
+        }),
         item("Tidy my desktop…", TrayCommand::Tidy, false),
         Entry::Separator,
         item(
@@ -737,7 +748,7 @@ mod tests {
             labels(&tray_menu(false, false, None)),
             [
                 "New nook",
-                "New folder view…",
+                "New folder view",
                 "Tidy my desktop…",
                 "-",
                 "Hide nooks",
@@ -749,6 +760,21 @@ mod tests {
         );
         assert_eq!(bold(&tray_menu(false, false, None)), ["Settings"]);
         assert_eq!(labels(&tray_menu(true, false, None))[4], "Show nooks");
+    }
+
+    #[test]
+    fn the_tray_offers_folder_views_of_the_users_folders() {
+        let menu = tray_menu(false, false, None);
+        assert_eq!(
+            labels(submenu(&menu, "New folder view")),
+            [
+                "Downloads",
+                "Documents",
+                "Pictures",
+                "-",
+                "Choose a folder…"
+            ]
+        );
     }
 
     #[test]
