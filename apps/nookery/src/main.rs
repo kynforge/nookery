@@ -64,12 +64,6 @@ fn main() -> ExitCode {
         let path = dir.join(nookery_core::stats::FILE_NAME);
         return exit_code(nookery_win::stats::run(&path, &|m| log::line(m)));
     }
-    // Prints which processes present how often, to check the frame rate (needs admin or
-    // Performance Log Users, and a console: run from a terminal).
-    if args.first().map(String::as_str) == Some(nookery_win::stats::PROBE_VERB) {
-        let secs = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
-        return exit_code(nookery_win::stats::probe(secs));
-    }
 
     let code = match args.first().map(String::as_str) {
         Some("--release-all") => {

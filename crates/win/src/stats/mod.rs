@@ -1,22 +1,20 @@
-//! The stats nook: an always-on-top nook showing the frame rate and how hard the PC works.
-//! It runs in its own process (`nookery.exe --stats`), so its event session and sensor
-//! libraries never sit in the main process.
+//! The stats nook: an always-on-top nook showing how hard the PC works (CPU, GPU, VRAM,
+//! RAM). It runs in its own process (`nookery.exe --stats`), so its sensor libraries never
+//! sit in the main process. It reads no frame rates, so it never needs admin rights.
 //!
 //! The window is a layered, topmost tool window that never takes focus: games keep the
 //! keyboard. Unlocked, it moves by dragging and has a right-click menu; locked, clicks pass
 //! through it. It hides while an exclusive fullscreen Direct3D app runs (nothing can draw
 //! over one) and shows over borderless and windowed games.
 
-pub mod etw;
 mod paint;
-pub mod permission;
 pub mod sensors;
 
 use crate::desktop_layer::{apply_glass, corner_for};
 use nookery_core::appearance::AccentMode;
 use nookery_core::json_file;
 use nookery_core::model::Look;
-use nookery_core::stats::{FpsState, Readings, Row, Spot, StatsSettings, rows};
+use nookery_core::stats::{Readings, Row, Spot, StatsSettings, rows};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -30,10 +28,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW,
-    MB_ICONINFORMATION, MB_OK, MB_TOPMOST, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-    MessageBoxW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    GWL_EXSTYLE, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCAPTION,
+    HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MSG, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_NCHITTEST, WM_NCRBUTTONUP, WM_TIMER,
@@ -42,13 +39,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::w;
 
-pub use etw::StartError;
-
 /// The command-line verb for the stats process.
 pub const VERB: &str = "--stats";
-/// Prints which processes present how often (development and support).
-pub const PROBE_VERB: &str = "--stats-probe";
-
 const CLASS: *const u16 = w!("NookeryStats");
 /// Readings and the frame rate refresh this often.
 const TICK_MS: u32 = 500;
@@ -63,7 +55,6 @@ enum Command {
     Look(Look),
     Row(u8),
     Transparency(u8),
-    TurnOnFps,
     Hide,
 }
 
@@ -73,7 +64,6 @@ struct State {
     settings: StatsSettings,
     painter: paint::Painter,
     sensors: sensors::Sensors,
-    presents: Result<etw::Presents, StartError>,
     last: Readings,
     ticks: u32,
     hidden_for_fullscreen: bool,
@@ -101,10 +91,6 @@ pub fn save(path: &Path, settings: &StatsSettings) -> std::io::Result<()> {
 /// the process is ended. Returns the exit code.
 pub fn run(path: &Path, log: &dyn Fn(&str)) -> i32 {
     let settings = load(path, log);
-    let presents = etw::Presents::start(false);
-    if let Err(e) = &presents {
-        log(&format!("Stats nook: frame rates are off ({e:?})."));
-    }
     let painter = match paint::Painter::new() {
         Ok(p) => p,
         Err(e) => {
@@ -147,7 +133,7 @@ pub fn run(path: &Path, log: &dyn Fn(&str)) -> i32 {
             return 1;
         }
         let mut sensors = sensors::Sensors::new();
-        let last = read(&mut sensors, &presents, true, None);
+        let last = read(&mut sensors);
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 hwnd,
@@ -155,7 +141,6 @@ pub fn run(path: &Path, log: &dyn Fn(&str)) -> i32 {
                 settings,
                 painter,
                 sensors,
-                presents,
                 last,
                 ticks: 0,
                 hidden_for_fullscreen: false,
@@ -176,46 +161,9 @@ pub fn run(path: &Path, log: &dyn Fn(&str)) -> i32 {
     0
 }
 
-/// The process whose window is in front.
-fn foreground_pid() -> Option<u32> {
-    // SAFETY: plain calls.
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() {
-            return None;
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(fg, &mut pid);
-        (pid != 0 && pid != std::process::id()).then_some(pid)
-    }
-}
-
-fn read(
-    sensors: &mut sensors::Sensors,
-    presents: &Result<etw::Presents, StartError>,
-    with_sensors: bool,
-    previous: Option<&Readings>,
-) -> Readings {
-    let fps = match presents {
-        Err(StartError::NeedsPermission) => FpsState::NeedsPermission,
-        Err(StartError::Failed(_)) => FpsState::Unavailable,
-        Ok(p) => {
-            let now = etw::now_secs();
-            match foreground_pid().and_then(|pid| p.rate(pid, now)) {
-                Some((fps, low_1pct)) => FpsState::Frames { fps, low_1pct },
-                None => FpsState::Idle,
-            }
-        }
-    };
-    if !with_sensors && let Some(prev) = previous {
-        return Readings {
-            fps,
-            ..prev.clone()
-        };
-    }
+fn read(sensors: &mut sensors::Sensors) -> Readings {
     let gpu = sensors.gpu();
     Readings {
-        fps,
         cpu: sensors.cpu(),
         gpu: gpu.load,
         gpu_temp: gpu.temp,
@@ -353,32 +301,36 @@ fn tick(st: &mut State) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
-    let with_sensors = st.ticks.is_multiple_of(SENSOR_EVERY);
-    st.last = read(&mut st.sensors, &st.presents, with_sensors, Some(&st.last));
-    place(st, false);
+    if !st.ticks.is_multiple_of(SENSOR_EVERY) {
+        return;
+    }
+    let next = read(&mut st.sensors);
+    if next != st.last {
+        st.last = next;
+        place(st, false);
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-const ROW_NAMES: [&str; 6] = ["FPS", "CPU", "GPU", "GPU temp", "VRAM", "RAM"];
+const ROW_NAMES: [&str; 5] = ["CPU", "GPU", "GPU temp", "VRAM", "RAM"];
 
 fn row_flag(s: &mut StatsSettings, i: u8) -> &mut bool {
     let r = &mut s.rows;
     match i {
-        0 => &mut r.fps,
-        1 => &mut r.cpu,
-        2 => &mut r.gpu,
-        3 => &mut r.gpu_temp,
-        4 => &mut r.vram,
+        0 => &mut r.cpu,
+        1 => &mut r.gpu,
+        2 => &mut r.gpu_temp,
+        3 => &mut r.vram,
         _ => &mut r.ram,
     }
 }
 
 /// Shows the menu and gives the command picked. Runs with no state borrowed: the menu's loop
 /// sends the window timer messages.
-fn menu(hwnd: HWND, settings: &StatsSettings, needs_permission: bool) -> Option<Command> {
+fn menu(hwnd: HWND, settings: &StatsSettings) -> Option<Command> {
     let mut commands = Vec::new();
     // SAFETY: menu calls; the menus are destroyed before returning.
     unsafe {
@@ -388,16 +340,6 @@ fn menu(hwnd: HWND, settings: &StatsSettings, needs_permission: bool) -> Option<
             let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
             AppendMenuW(m, flags, commands.len(), wide(label).as_ptr());
         };
-        if needs_permission {
-            add(
-                root,
-                "Turn on FPS…",
-                Command::TurnOnFps,
-                false,
-                &mut commands,
-            );
-            AppendMenuW(root, MF_SEPARATOR, 0, std::ptr::null());
-        }
         add(
             root,
             "Lock in place (clicks pass through)",
@@ -471,26 +413,6 @@ fn set_locked(hwnd: HWND, locked: bool) {
 }
 
 fn run_command(hwnd: HWND, c: Command) {
-    if c == Command::TurnOnFps {
-        let added = permission::add_me();
-        let text = match added {
-            Ok(true) => {
-                "Done. FPS turns on after you sign out of Windows and back in (or restart)."
-            }
-            Ok(false) => "FPS stays off: Windows' admin prompt was turned down.",
-            Err(_) => "Nookery couldn't turn on FPS.",
-        };
-        // SAFETY: a message box owned by our window.
-        unsafe {
-            MessageBoxW(
-                hwnd,
-                wide(text).as_ptr(),
-                w!("Nookery stats"),
-                MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
-            );
-        }
-        return;
-    }
     let hide = with_state(|st| {
         match c {
             Command::Lock => {
@@ -507,7 +429,6 @@ fn run_command(hwnd: HWND, c: Command) {
             }
             Command::Transparency(t) => st.settings.transparency = t,
             Command::Hide => st.settings.on = false,
-            Command::TurnOnFps => {}
         }
         save_logged(st);
         place(st, false);
@@ -543,14 +464,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0
             }
             WM_NCRBUTTONUP => {
-                let snapshot = with_state(|st| {
-                    (
-                        st.settings.clone(),
-                        matches!(st.presents, Err(StartError::NeedsPermission)),
-                    )
-                });
-                if let Some((settings, needs)) = snapshot
-                    && let Some(c) = menu(hwnd, &settings, needs)
+                if let Some(settings) = with_state(|st| st.settings.clone())
+                    && let Some(c) = menu(hwnd, &settings)
                 {
                     run_command(hwnd, c);
                 }
@@ -581,37 +496,4 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
-}
-
-/// `--stats-probe`: prints, every second for `seconds`, which processes logged present events
-/// and how many, so a game's frame rate can be checked against the counter.
-pub fn probe(seconds: u32) -> i32 {
-    // nookery.exe is a windowed program: print to the terminal it was started from.
-    // SAFETY: plain call; fails harmlessly when there is no such console.
-    unsafe {
-        windows_sys::Win32::System::Console::AttachConsole(
-            windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
-        )
-    };
-    let p = match etw::Presents::start(true) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("can't start the event session: {e:?}");
-            return 1;
-        }
-    };
-    for _ in 0..seconds {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let now = etw::now_secs();
-        let fg = foreground_pid();
-        println!(
-            "-- foreground {:?}: {:?}",
-            fg,
-            fg.and_then(|pid| p.rate(pid, now))
-        );
-        for ((pid, provider, id), n) in p.take_tally().into_iter().take(12) {
-            println!("{pid:>7} {provider} {id:>4} {n:>5}/s");
-        }
-    }
-    0
 }

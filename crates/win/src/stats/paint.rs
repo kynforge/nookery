@@ -38,7 +38,6 @@ use windows_sys::Win32::Graphics::Gdi::{
 pub const WIDTH: f32 = 228.0;
 const PAD: f32 = 12.0;
 const TITLE_H: f32 = 16.0;
-const HERO_H: f32 = 50.0;
 const ROW_H: f32 = 27.0;
 
 // Ice and ember.
@@ -74,10 +73,7 @@ fn io_err(e: windows::core::Error) -> io::Error {
 
 /// The nook's height in DIPs for these rows.
 pub fn height(rows: &[Row]) -> f32 {
-    let body: f32 = rows
-        .iter()
-        .map(|r| if r.hero { HERO_H } else { ROW_H })
-        .sum();
+    let body: f32 = rows.iter().map(|_| ROW_H).sum();
     PAD + TITLE_H + 6.0 + body + PAD - 4.0
 }
 
@@ -104,6 +100,8 @@ struct Dib {
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
+    #[cfg_attr(not(test), allow(dead_code))]
+    bits: *mut u8,
 }
 
 impl Dib {
@@ -141,7 +139,12 @@ impl Dib {
                 return Err(e);
             }
             let old = SelectObject(dc, bitmap);
-            Ok(Dib { dc, bitmap, old })
+            Ok(Dib {
+                dc,
+                bitmap,
+                old,
+                bits: bits.cast(),
+            })
         }
     }
 }
@@ -168,9 +171,6 @@ struct Target {
 pub struct Painter {
     factory: ID2D1Factory,
     title: IDWriteTextFormat,
-    hero: IDWriteTextFormat,
-    hero_unit: IDWriteTextFormat,
-    detail: IDWriteTextFormat,
     label: IDWriteTextFormat,
     value: IDWriteTextFormat,
     target: Option<Target>,
@@ -233,9 +233,6 @@ impl Painter {
             Ok(Painter {
                 factory,
                 title: make(mono, 10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead)?,
-                hero: make(mono, 30.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead)?,
-                hero_unit: make(mono, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead)?,
-                detail: make("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL, lead)?,
                 label: make("Segoe UI", 12.0, DWRITE_FONT_WEIGHT_NORMAL, lead)?,
                 value: make(mono, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, trail)?,
                 target: None,
@@ -299,9 +296,6 @@ impl Painter {
         let h_dip = height(rows);
         let (w, h) = ((WIDTH * scale).ceil() as u32, (h_dip * scale).ceil() as u32);
         let title = self.title.clone();
-        let hero = self.hero.clone();
-        let hero_unit = self.hero_unit.clone();
-        let detail = self.detail.clone();
         let label = self.label.clone();
         let value = self.value.clone();
         let t = self.target(w, h, dpi)?;
@@ -428,51 +422,6 @@ impl Painter {
 
             for row in rows {
                 let (hot_a, hot_b) = heat_colors(row.heat);
-                if row.hero {
-                    let fill = gradient(hot_a, hot_b, 1.0, PAD, PAD + 90.0);
-                    let value_brush = fill.as_ref().unwrap_or(&solid);
-                    brush.SetColor(&color(hot_a, 1.0));
-                    text(
-                        &row.value,
-                        &hero,
-                        D2D_RECT_F {
-                            left: PAD - 1.0,
-                            top: y - 2.0,
-                            right: WIDTH - PAD,
-                            bottom: y + 32.0,
-                        },
-                        value_brush,
-                    );
-                    // "FPS" after the number.
-                    let digits = row.value.chars().count() as f32;
-                    brush.SetColor(&color(MUTED, 1.0));
-                    text(
-                        row.label,
-                        &hero_unit,
-                        D2D_RECT_F {
-                            left: PAD + digits * 18.2 + 6.0,
-                            top: y + 10.0,
-                            right: WIDTH - PAD,
-                            bottom: y + 30.0,
-                        },
-                        &solid,
-                    );
-                    if let Some(d) = &row.detail {
-                        text(
-                            d,
-                            &detail,
-                            D2D_RECT_F {
-                                left: PAD,
-                                top: y + 31.0,
-                                right: WIDTH - PAD,
-                                bottom: y + 46.0,
-                            },
-                            &solid,
-                        );
-                    }
-                    y += HERO_H;
-                    continue;
-                }
                 brush.SetColor(&color(MUTED, 1.0));
                 text(
                     row.label,
@@ -538,5 +487,72 @@ impl Painter {
             GdiFlush();
         }
         Ok((t.dib.dc, w, h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nookery_core::stats::{Readings, Rows, Usage, rows};
+
+    /// Draws sample readings off-screen (no window). With `NOOKERY_STATS_BMP` set, writes the
+    /// picture there to look at.
+    #[test]
+    fn draws_the_four_looks_off_screen() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let r = Readings {
+            cpu: Some(0.23),
+            gpu: Some(0.97),
+            gpu_temp: Some(64.0),
+            vram: Some(Usage {
+                used: 5 * GB,
+                total: 16 * GB,
+            }),
+            ram: Some(Usage {
+                used: 26 * GB,
+                total: 32 * GB,
+            }),
+        };
+        let rows = rows(&r, &Rows::default());
+        let mut p = Painter::new().unwrap();
+        for look in Look::ALL {
+            let (_, w, h) = p.draw(&rows, look, 0.8, false, 144).unwrap();
+            let t = p.target.as_ref().unwrap();
+            // SAFETY: the DIB holds w*h*4 bytes while the target lives.
+            let px = unsafe { std::slice::from_raw_parts(t.dib.bits, (w * h * 4) as usize) };
+            let painted = px.chunks(4).filter(|c| c[3] > 0).count();
+            assert!(
+                painted > (w * h / 2) as usize,
+                "{look:?} drew {painted} of {}",
+                w * h
+            );
+            if look == Look::Neon
+                && let Ok(path) = std::env::var("NOOKERY_STATS_BMP")
+            {
+                write_bmp(&path, px, w, h);
+            }
+        }
+    }
+
+    fn write_bmp(path: &str, px: &[u8], w: u32, h: u32) {
+        // Over a dark backdrop, so the glass reads as it would on a dark desktop.
+        let mut out = Vec::new();
+        let size = 54 + px.len() as u32;
+        out.extend(b"BM");
+        out.extend(size.to_le_bytes());
+        out.extend([0u8; 4]);
+        out.extend(54u32.to_le_bytes());
+        out.extend(40u32.to_le_bytes());
+        out.extend((w as i32).to_le_bytes());
+        out.extend((-(h as i32)).to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(32u16.to_le_bytes());
+        out.extend([0u8; 24]);
+        for c in px.chunks(4) {
+            let a = u32::from(c[3]);
+            let bg = |v: u8, b: u32| (u32::from(v) + b * (255 - a) / 255) as u8;
+            out.extend([bg(c[0], 40), bg(c[1], 30), bg(c[2], 30), 255]);
+        }
+        std::fs::write(path, out).unwrap();
     }
 }
