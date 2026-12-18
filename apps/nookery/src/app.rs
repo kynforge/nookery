@@ -168,6 +168,11 @@ const TEST_MENU_CLOSE_TIMER: usize = 5;
 /// builds one status. Runs only while a change waits to be told.
 const STATUS_TIMER: usize = 7;
 const STATUS_MS: u32 = 50;
+/// Quick-hide fades the nooks out and in: one opacity step this often.
+const FADE_TIMER: usize = 10;
+const FADE_MS: u32 = 15;
+/// Opacity per step: about 120 ms from clear to solid.
+const FADE_STEP: u8 = 32;
 /// Tidy's refusal when the desktop changed since its plan was told (the UI shows the new plan).
 pub const DESKTOP_CHANGED: &str = "the desktop changed";
 /// The longest nook title, in characters.
@@ -735,6 +740,8 @@ pub struct App {
     hide_extensions: bool,
     /// "Hide nooks" is on.
     hidden: bool,
+    /// Quick-hide's fade: every nook's opacity while it runs.
+    fade: Option<u8>,
     /// Put every window where the layout says on the next sync (monitors changed).
     force_place: bool,
     /// The housekeeping timer runs.
@@ -949,6 +956,7 @@ impl App {
                 dark: read_is_dark(),
                 hide_extensions: read_hide_extensions(),
                 hidden: false,
+                fade: None,
                 force_place: false,
                 ticking: false,
                 before_tidy: None,
@@ -1542,6 +1550,7 @@ impl App {
                 self.sync_windows();
             }
             STATUS_TIMER => self.tell_status(),
+            FADE_TIMER => self.fade_step(),
             ui_host::HELLO_TIMER => self.ui.hello_overdue(),
             updates::UPDATE_TIMER => {
                 self.updates.on_timer();
@@ -2067,8 +2076,19 @@ impl App {
     /// real desktop.
     fn toggle_hidden(&mut self) {
         self.hidden = !self.hidden;
-        for shown in self.windows.values_mut() {
-            shown.window.show(!self.hidden);
+        let from = self.fade.unwrap_or(if self.hidden { 255 } else { 0 });
+        if !self.hidden {
+            for shown in self.windows.values_mut() {
+                shown.window.set_opacity(from);
+                shown.window.show(true);
+            }
+        }
+        if animations_on() {
+            self.fade = Some(from);
+            unsafe { SetTimer(self.hwnd, FADE_TIMER, FADE_MS, None) };
+        } else {
+            self.fade = Some(if self.hidden { 0 } else { 255 });
+            self.fade_step();
         }
         if self.sandbox {
             log::line(if self.hidden {
@@ -2086,6 +2106,35 @@ impl App {
             });
         }
         self.status_changed();
+    }
+
+    /// One step of quick-hide's fade, toward clear while hidden and solid while shown. At the
+    /// end a hidden nook's window goes, at full opacity again for when it comes back.
+    fn fade_step(&mut self) {
+        let Some(now) = self.fade else {
+            unsafe { KillTimer(self.hwnd, FADE_TIMER) };
+            return;
+        };
+        let next = if self.hidden {
+            now.saturating_sub(FADE_STEP)
+        } else {
+            now.saturating_add(FADE_STEP)
+        };
+        let done = next == 0 || next == 255;
+        for shown in self.windows.values_mut() {
+            if done && self.hidden {
+                shown.window.show(false);
+                shown.window.set_opacity(255);
+            } else {
+                shown.window.set_opacity(next);
+            }
+        }
+        if done {
+            self.fade = None;
+            unsafe { KillTimer(self.hwnd, FADE_TIMER) };
+        } else {
+            self.fade = Some(next);
+        }
     }
 
     fn run_nook_command(&mut self, id: &str, command: NookCommand) {
@@ -4243,6 +4292,24 @@ fn new_id() -> String {
 fn icons_visible() -> bool {
     let list = desktop_layer::icon_list();
     list.is_null() || unsafe { IsWindowVisible(list) } != 0
+}
+
+/// Windows' "Animation effects" is on (Settings > Accessibility > Visual effects). Off, the
+/// nooks hide and show at once.
+fn animations_on() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut on: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut on as *mut i32).cast(),
+            0,
+        )
+    };
+    ok == 0 || on != 0
 }
 
 /// Apps use the dark theme. Development builds can preview the other with
