@@ -182,6 +182,12 @@ fn a_nooks_page() {
             "Ember",
             "Deep space",
             "Matrix",
+            "Frostfire",
+            "Blaze",
+            "Citrus",
+            "Twilight",
+            "Tide",
+            "Graphite",
             "Wallpaper"
         ]
     );

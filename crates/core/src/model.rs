@@ -148,17 +148,29 @@ pub enum Gradient {
     Ember,
     DeepSpace,
     Matrix,
-    /// Two colours picked from the desktop's wallpaper (see [`crate::wallpaper`]).
+    Frostfire,
+    Blaze,
+    Citrus,
+    Twilight,
+    Tide,
+    Graphite,
+    /// Two colors picked from the desktop's wallpaper (see [`crate::wallpaper`]).
     Wallpaper,
 }
 
 impl Gradient {
-    pub const ALL: [Gradient; 6] = [
+    pub const ALL: [Gradient; 12] = [
         Gradient::Aurora,
         Gradient::Cyber,
         Gradient::Ember,
         Gradient::DeepSpace,
         Gradient::Matrix,
+        Gradient::Frostfire,
+        Gradient::Blaze,
+        Gradient::Citrus,
+        Gradient::Twilight,
+        Gradient::Tide,
+        Gradient::Graphite,
         Gradient::Wallpaper,
     ];
 }

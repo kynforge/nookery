@@ -215,7 +215,7 @@ pub fn looks_in(colour: NookColour, transparency: u8, dark: bool) -> Vec<LookCar
 
 // ---- a nook's page -----------------------------------------------------------------------------
 
-/// The colours a nook can take, in the page's order: None and the five tints, then the five
+/// The colours a nook can take, in the page's order: None and the five tints, then the
 /// gradients. A swatch's index is its place here.
 pub fn colours() -> Vec<NookColour> {
     NookTint::ALL

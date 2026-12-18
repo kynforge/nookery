@@ -600,6 +600,12 @@ mod tests {
                 "Ember",
                 "Deep space",
                 "Matrix",
+                "Frostfire",
+                "Blaze",
+                "Citrus",
+                "Twilight",
+                "Tide",
+                "Graphite",
                 "Wallpaper"
             ]
         );

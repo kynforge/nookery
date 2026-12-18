@@ -506,6 +506,12 @@ fn names_read_as_the_settings_page_shows_them() {
             "Ember",
             "Deep space",
             "Matrix",
+            "Frostfire",
+            "Blaze",
+            "Citrus",
+            "Twilight",
+            "Tide",
+            "Graphite",
             "Wallpaper"
         ]
     );

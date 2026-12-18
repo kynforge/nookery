@@ -251,8 +251,8 @@ component SwatchButton inherits Rectangle {
 }
 
 // The colours, as one stop for Tab: None and the tints on one row, the gradients on the
-// next. The arrow keys move the choice through all of them. The name of the colour under
-// the pointer, or else the chosen one, shows underneath.
+// rows below, six to a row. The arrow keys move the choice through all of them. The name of
+// the colour under the pointer, or else the chosen one, shows underneath.
 export component ColourRow inherits FocusScope {
     in property <[ColourSwatch]> tints;
     in property <[ColourSwatch]> gradients;
@@ -309,18 +309,19 @@ export component ColourRow inherits FocusScope {
                 }
             }
         }
-        HorizontalLayout {
+        // The gradients, six to a row so the rows stay as wide as the tints'.
+        for row in ceil(root.gradients.length / 6): HorizontalLayout {
             spacing: 6px;
             alignment: start;
-            for s in root.gradients: SwatchButton {
-                swatch: s;
-                selected: s.index == root.current;
+            for i in min(6, root.gradients.length - row * 6): SwatchButton {
+                swatch: root.gradients[row * 6 + i];
+                selected: self.swatch.index == root.current;
                 focused: root.has-focus && self.selected;
                 changed hovered => {
-                    root.hover(s.name, self.hovered);
+                    root.hover(self.swatch.name, self.hovered);
                 }
                 clicked => {
-                    root.chose(s.index);
+                    root.chose(self.swatch.index);
                 }
             }
         }
