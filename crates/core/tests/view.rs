@@ -375,12 +375,116 @@ fn shift_click_selects_a_range_from_the_anchor() {
 }
 
 #[test]
-fn clicking_empty_space_keeps_the_selection() {
+fn clicking_empty_space_clears_the_selection_unless_ctrl_or_shift_is_held() {
     let mut v = view(IconSize::Medium, 4, 368.0, 400.0);
     v.click(Some(1), false, false);
-    v.click(None, false, false);
+    v.click(None, true, false);
     v.release();
     assert_eq!(selected(&v), [1]);
+    v.click(None, false, true);
+    v.release();
+    assert_eq!(selected(&v), [1]);
+    v.click(None, false, false);
+    v.release();
+    assert_eq!(selected(&v), Vec::<usize>::new());
+}
+
+/// The middle of item `i`.
+fn centre(v: &NookView, i: usize) -> (f64, f64) {
+    let r = v.item_rect(i);
+    (r.x + r.width / 2.0, r.y + r.height / 2.0)
+}
+
+#[test]
+fn dragging_a_box_on_empty_space_selects_what_it_touches() {
+    // Medium at 368 wide: 4 columns; 6 items leave empty space on the second row.
+    let mut v = view(IconSize::Medium, 6, 368.0, 400.0);
+    v.click(Some(5), false, false);
+    v.release();
+    let (ex, ey) = centre(&v, 5);
+    let ex = ex + 2.0 * v.metrics().cell_width; // item 7's slot, which is empty
+    assert_eq!(v.hit(ex, ey), Hit::Empty);
+    v.marquee_start(ex, ey, false, false);
+    assert_eq!(selected(&v), Vec::<usize>::new(), "the press clears");
+    assert_eq!(v.marquee_rect(), None, "no box until it moves");
+    // Up and left to the middle of item 1: items 1, 2, 3, 5 are touched, not 0 or 4.
+    let (tx, ty) = centre(&v, 1);
+    v.marquee_to(tx, ty);
+    assert_eq!(selected(&v), [1, 2, 3, 5]);
+    let b = v.marquee_rect().unwrap();
+    assert_eq!((b.x, b.y), (tx, ty));
+    // Shrinking the box lets items go again.
+    let (tx, ty) = centre(&v, 3);
+    v.marquee_to(tx, ty);
+    assert_eq!(selected(&v), [3]);
+    v.release();
+    assert_eq!(v.marquee_rect(), None);
+    assert_eq!(selected(&v), [3], "the release keeps what the box selected");
+}
+
+#[test]
+fn a_box_with_ctrl_toggles_and_with_shift_adds() {
+    let mut v = view(IconSize::Medium, 6, 368.0, 400.0);
+    v.click(Some(0), false, false);
+    v.click(Some(1), true, false);
+    v.release();
+    let (ex, ey) = centre(&v, 3);
+    let (ex, ey) = (ex, ey + 200.0); // below the rows
+    assert_eq!(v.hit(ex, ey), Hit::Empty);
+    v.marquee_start(ex, ey, true, false);
+    let (tx, ty) = centre(&v, 1);
+    v.marquee_to(tx, ty);
+    assert_eq!(selected(&v), [0, 2, 3, 5], "1 was selected and toggles off");
+    v.release();
+
+    v.marquee_start(ex, ey, false, true);
+    let (tx, ty) = centre(&v, 4);
+    v.marquee_to(tx, ty);
+    assert_eq!(selected(&v), [0, 2, 3, 4, 5]);
+    v.release();
+}
+
+#[test]
+fn the_box_stays_put_in_the_list_as_it_scrolls() {
+    // 40 items, 4 columns, 10 rows: more than fits.
+    let mut v = view(IconSize::Medium, 40, 368.0, 300.0);
+    assert!(v.max_scroll() > 0.0);
+    let (x, y) = centre(&v, 0);
+    let vp = v.viewport();
+    // A press in the margin between items 0 and 1, near the top.
+    let gx = v.item_rect(0).right() + 1.0;
+    assert_eq!(v.hit(gx, vp.y + 1.0), Hit::Empty);
+    v.marquee_start(gx, vp.y + 1.0, false, false);
+    v.marquee_to(x, y);
+    assert_eq!(selected(&v), [0]);
+    let rows = v.metrics().cell_height;
+    v.scroll_by(rows);
+    // The pointer stays put, now over the second row: the box reaches back up to where it
+    // started, out of sight, so both rows are in it.
+    assert_eq!(selected(&v), [0, 4]);
+    v.release();
+}
+
+#[test]
+fn double_clicking_one_of_several_selected_items_opens_them_all() {
+    let mut v = view(IconSize::Medium, 5, 368.0, 400.0);
+    v.click(Some(1), false, false);
+    v.click(Some(3), true, false);
+    v.release();
+    // The first click of the double-click narrows the selection on its release...
+    v.click(Some(3), false, false);
+    v.release();
+    assert_eq!(selected(&v), [3]);
+    // ...and the second brings it back and opens it all.
+    assert_eq!(
+        v.double_click(3),
+        Some(Action::Open(vec![path(1), path(3)]))
+    );
+    assert_eq!(selected(&v), [1, 3]);
+    // A double-click on an item that wasn't the one kept opens only that item.
+    v.click(Some(1), false, false);
+    v.release();
+    assert_eq!(v.double_click(4), Some(Action::Open(vec![path(4)])));
 }
 
 #[test]
