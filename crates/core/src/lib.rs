@@ -13,6 +13,7 @@ pub mod release;
 pub mod rules;
 pub mod setups;
 pub mod snapping;
+pub mod stats;
 pub mod tidy;
 pub mod view;
 pub mod wallpaper;

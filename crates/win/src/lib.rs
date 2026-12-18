@@ -22,5 +22,6 @@ pub mod path;
 pub mod quick_hide;
 pub mod render;
 pub mod shell_host;
+pub mod stats;
 pub mod verify;
 pub mod watcher;

@@ -313,17 +313,20 @@ pub enum TrayCommand {
     Settings,
     /// Settings' About page (Slint's licence asks for an About screen reached from here).
     About,
+    /// Shows or hides the always-on-top stats nook.
+    StatsNook,
     /// Shown only while an update waits: installs it and starts Nookery again.
     RestartToUpdate,
     Exit,
 }
 
 /// `TrayIcon`'s menu. Settings is drawn bold: a left-click on the icon opens it.
-/// `update_ready`: an update waits, so "Restart to update" shows above Exit.
-/// `all_rolled_up`: whether every nook is rolled up, or `None` with no nooks (then there is
-/// nothing to roll, and no item for it).
+/// `stats_on`: the stats nook shows (checked). `update_ready`: an update waits, so "Restart
+/// to update" shows above Exit. `all_rolled_up`: whether every nook is rolled up, or `None`
+/// with no nooks (then there is nothing to roll, and no item for it).
 pub fn tray_menu(
     nooks_hidden: bool,
+    stats_on: bool,
     update_ready: bool,
     all_rolled_up: Option<bool>,
 ) -> Vec<Entry<TrayCommand>> {
@@ -362,6 +365,7 @@ pub fn tray_menu(
         ));
     }
     menu.extend([
+        item("Stats nook", TrayCommand::StatsNook, stats_on),
         Entry::Item {
             label: "Settings".to_owned(),
             command: TrayCommand::Settings,
@@ -746,26 +750,27 @@ mod tests {
     #[test]
     fn the_tray_menu_names_hide_or_show() {
         assert_eq!(
-            labels(&tray_menu(false, false, None)),
+            labels(&tray_menu(false, false, false, None)),
             [
                 "New nook",
                 "New folder view",
                 "Tidy my desktop…",
                 "-",
                 "Hide nooks",
+                "Stats nook",
                 "Settings",
                 "About Nookery",
                 "-",
                 "Exit"
             ]
         );
-        assert_eq!(bold(&tray_menu(false, false, None)), ["Settings"]);
-        assert_eq!(labels(&tray_menu(true, false, None))[4], "Show nooks");
+        assert_eq!(bold(&tray_menu(false, false, false, None)), ["Settings"]);
+        assert_eq!(labels(&tray_menu(true, false, false, None))[4], "Show nooks");
     }
 
     #[test]
     fn the_tray_offers_folder_views_of_the_users_folders() {
-        let menu = tray_menu(false, false, None);
+        let menu = tray_menu(false, false, false, None);
         assert_eq!(
             labels(submenu(&menu, "New folder view")),
             [
@@ -781,20 +786,29 @@ mod tests {
     #[test]
     fn the_tray_menu_rolls_up_all_or_opens_all() {
         assert_eq!(
-            labels(&tray_menu(false, false, Some(false)))[5],
+            labels(&tray_menu(false, false, false, Some(false)))[5],
             "Roll up all nooks"
         );
         assert_eq!(
-            labels(&tray_menu(false, false, Some(true)))[5],
+            labels(&tray_menu(false, false, false, Some(true)))[5],
             "Open all nooks"
         );
     }
 
     #[test]
+    fn the_tray_menu_checks_the_stats_nook() {
+        assert_eq!(
+            checked(&tray_menu(false, true, false, None)),
+            [TrayCommand::StatsNook]
+        );
+        assert!(checked(&tray_menu(false, false, false, None)).is_empty());
+    }
+
+    #[test]
     fn restart_to_update_shows_above_exit_only_while_an_update_waits() {
-        let menu = labels(&tray_menu(false, true, None));
+        let menu = labels(&tray_menu(false, false, true, None));
         assert_eq!(menu[menu.len() - 2..], ["Restart to update", "Exit"]);
-        assert!(!labels(&tray_menu(false, false, None)).contains(&"Restart to update".to_owned()));
+        assert!(!labels(&tray_menu(false, false, false, None)).contains(&"Restart to update".to_owned()));
     }
 
     #[test]
