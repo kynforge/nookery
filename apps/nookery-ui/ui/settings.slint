@@ -117,6 +117,7 @@ export global SettingsModel {
     callback set-nook-icon-size(string, int);
     callback set-nook-sort(string, int);
     callback set-nook-collects(string, int);
+    callback save-nook-rules(string, string) -> string;
     callback set-nook-rolled-up(string, bool);
     callback open-nook-folder(string);
     // "Use Glass on all 4 nooks?": the look's name and how many nooks there are.
@@ -439,7 +440,7 @@ component GeneralPage inherits ScrollView {
 
         SwitchCard {
             title: "Keep my desktop tidy";
-            words: "New files that land on your desktop go straight into the nook that collects their kind. Choose what a nook collects from its menu (Keep tidy).";
+            words: "New files that land on your desktop go straight into the nook that collects their kind. Choose what a nook collects from its menu (Keep tidy), or give it rules by name on its page.";
             checked <=> SettingsModel.keep-tidy;
             toggled(on) => {
                 SettingsModel.set-keep-tidy(on);
@@ -966,6 +967,9 @@ export component SettingsWindow inherits NookeryWindow {
                         }
                         chose-collects(i) => {
                             SettingsModel.set-nook-collects(d.id, i);
+                        }
+                        save-rules(text) => {
+                            SettingsModel.save-nook-rules(d.id, text)
                         }
                         set-rolled-up(on) => {
                             SettingsModel.set-nook-rolled-up(d.id, on);

@@ -280,6 +280,8 @@ pub enum NookChange {
     IconSize(IconSize),
     Sort(SortOrder),
     Collects(Option<Category>),
+    /// Auto-sort rules; the main process normalises them.
+    SortRules(Vec<String>),
     RolledUp(bool),
     /// A change this build doesn't know: refused.
     #[serde(other)]
@@ -296,6 +298,7 @@ impl fmt::Debug for NookChange {
             NookChange::IconSize(v) => f.debug_tuple("IconSize").field(v).finish(),
             NookChange::Sort(v) => f.debug_tuple("Sort").field(v).finish(),
             NookChange::Collects(v) => f.debug_tuple("Collects").field(v).finish(),
+            NookChange::SortRules(v) => f.debug_tuple("SortRules").field(&v.len()).finish(),
             NookChange::RolledUp(v) => f.debug_tuple("RolledUp").field(v).finish(),
             NookChange::Unknown => f.write_str("Unknown"),
         }
@@ -366,6 +369,8 @@ pub struct NookSummary {
     /// A folder view's folder, for its page. Shown, never logged, and never sent back.
     pub folder: Option<String>,
     pub collects: Option<Category>,
+    /// Auto-sort rules. Shown, never logged.
+    pub sort_rules: Vec<String>,
     pub rolled_up: bool,
     #[serde(deserialize_with = "lenient_look")]
     pub look: Look,
@@ -385,6 +390,7 @@ impl fmt::Debug for NookSummary {
             .field("items", &self.items)
             .field("folder", &self.folder.as_deref().map(Redacted))
             .field("collects", &self.collects)
+            .field("sort_rules", &self.sort_rules.len())
             .field("rolled_up", &self.rolled_up)
             .field("look", &self.look)
             .field("colour", &self.colour)

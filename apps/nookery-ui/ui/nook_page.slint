@@ -28,6 +28,8 @@ export struct NookDetail {
     sort: int,
     // Index into Keep tidy's choices (0 is Off).
     collects: int,
+    // Auto-sort rules as typed: "*.pdf, Screenshot*".
+    rules: string,
     rolled-up: bool,
     delete-title: string,
     delete-body: string,
@@ -71,6 +73,8 @@ export component NookPage inherits ScrollView {
     callback chose-icon-size(int);
     callback chose-sort(int);
     callback chose-collects(int);
+    // The rules typed, saved: the text to show back (tidied).
+    callback save-rules(string) -> string;
     callback set-rolled-up(bool);
     callback open-folder();
     callback delete();
@@ -288,6 +292,31 @@ export component NookPage inherits ScrollView {
                     current-index: root.nook.collects;
                     selected => {
                         root.chose-collects(self.current-index);
+                    }
+                }
+            }
+            property <string> saved-rules: root.nook.rules;
+            changed saved-rules => {
+                if !rules.has-focus {
+                    rules.text = self.saved-rules;
+                }
+            }
+            SecondaryText {
+                text: "Rules sort by name, ahead of the kind above. Separate them with commas: an extension (.pdf), a pattern (Screenshot*), or a word the name holds (invoice).";
+            }
+            Labelled {
+                label: "Rules";
+                rules := LineEdit {
+                    accessible-label: "Auto-sort rules";
+                    placeholder-text: "Screenshot*, .pdf, invoice";
+                    text: root.nook.rules;
+                    accepted => {
+                        self.text = root.save-rules(self.text);
+                    }
+                    changed has-focus => {
+                        if !self.has-focus {
+                            self.text = root.save-rules(self.text);
+                        }
                     }
                 }
             }

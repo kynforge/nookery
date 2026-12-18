@@ -251,6 +251,16 @@ fn lenient_count<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     })
 }
 
+/// A list of rules, normalised; anything else gives none.
+fn lenient_rules<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let texts: Vec<&str> = v
+        .as_array()
+        .map(|a| a.iter().filter_map(|r| r.as_str()).collect())
+        .unwrap_or_default();
+    Ok(crate::rules::normalize_rules(texts))
+}
+
 /// A number is clamped and rounded to a step; anything else gives 0.
 fn lenient_transparency<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     Ok(match Loose::deserialize(d)? {
@@ -324,6 +334,15 @@ pub struct Nook {
     /// "Keep tidy": new desktop files of this category go into this nook automatically.
     #[serde(default)]
     pub collects: Option<Category>,
+    /// Auto-sort rules (see [`crate::rules`]): new desktop files whose names match go into
+    /// this nook, ahead of Keep tidy's kinds. Not written while empty, so 0.1.4 can still
+    /// read the file.
+    #[serde(
+        default,
+        deserialize_with = "lenient_rules",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub sort_rules: Vec<String>,
 }
 
 impl Nook {

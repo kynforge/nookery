@@ -679,6 +679,13 @@ impl Windows {
                 s(&id, NookChange::Collects(c));
             }
         });
+        let me = self.me.clone();
+        m.on_save_nook_rules(move |id, text| {
+            me.upgrade()
+                .map(|w| w.save_rules(&id, &text))
+                .unwrap_or_default()
+                .into()
+        });
         let s = set.clone();
         m.on_set_nook_rolled_up(move |id, on| s(&id, NookChange::RolledUp(on)));
         let me = self.me.clone();
@@ -730,6 +737,28 @@ impl Windows {
             });
         }
         title
+    }
+
+    /// Saves a nook's auto-sort rules as typed, asked for only if they changed. Returns what
+    /// the rules box shows: the rules tidied.
+    fn save_rules(&self, id: &str, text: &str) -> String {
+        let rules = nookery_core::rules::parse_rules(text);
+        let shown = nookery_core::rules::rules_text(&rules);
+        let current = self
+            .last_pages
+            .borrow()
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.rules.clone());
+        if current.is_some_and(|c| c != shown) {
+            let change = NookChange::SortRules(rules);
+            self.show_ahead(id, &change);
+            self.send(Command::SetNook {
+                id: id.into(),
+                change,
+            });
+        }
+        shown
     }
 
     /// A title typed and not saved (its page went, or the window is closing): saved now.
@@ -791,6 +820,7 @@ impl Windows {
                     .position(|(x, _)| x == c)
                     .unwrap_or(page.collects)
             }
+            NookChange::SortRules(rules) => page.rules = nookery_core::rules::rules_text(rules),
             NookChange::RolledUp(on) => page.rolled_up = *on,
             _ => return,
         }

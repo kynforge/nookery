@@ -473,6 +473,7 @@ mod tests {
             icon_size: IconSize::Large,
             sort: SortOrder::Manual,
             collects: Some(Category::Pictures),
+            sort_rules: Vec::new(),
             look: Default::default(),
             gradient: None,
             transparency: 0,

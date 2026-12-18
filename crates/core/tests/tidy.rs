@@ -86,6 +86,7 @@ fn tidy_adds_to_a_nook_that_already_collects_that_category() {
     let existing = Nook {
         title: "My pictures".into(),
         collects: Some(Category::Pictures),
+        sort_rules: Vec::new(),
         items: s(&[r"C:\Desk\old.png"]),
         placement: at(500.0, 500.0),
         ..common::group("pics", &[])

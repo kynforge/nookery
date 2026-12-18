@@ -34,6 +34,7 @@ fn nook(id: &str, title: &str) -> Nook {
         icon_size: IconSize::Medium,
         sort: SortOrder::Manual,
         collects: None,
+        sort_rules: Vec::new(),
         look: Look::Fluent,
         gradient: None,
         transparency: 0,
@@ -60,6 +61,7 @@ fn a_layout_round_trips_and_creates_its_folder() {
                 rolled_up: true,
                 tint: NookTint::Rose,
                 collects: Some(Category::Documents),
+                sort_rules: Vec::new(),
                 ..nook("a", "Work")
             },
             Nook {

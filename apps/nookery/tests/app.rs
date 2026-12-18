@@ -87,6 +87,7 @@ fn nook(id: &str, rect: Rect) -> Nook {
         icon_size: Default::default(),
         sort: Default::default(),
         collects: None,
+        sort_rules: Vec::new(),
         look: Default::default(),
         gradient: None,
         transparency: 0,

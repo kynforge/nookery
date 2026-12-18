@@ -17,7 +17,7 @@ use nookery_core::claims::{self, PendingClaims, SortQueue, is_temporary};
 use nookery_core::journal::HiddenJournal;
 use nookery_core::model::{Layout, NookKind};
 use nookery_core::paths::{PathKey, PathMap, PathSet, same};
-use nookery_core::tidy::{DesktopEntry, category_of};
+use nookery_core::tidy::DesktopEntry;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -846,13 +846,9 @@ impl DesktopEngine {
         if !hider::exists(path) || hider::is_hidden(path) {
             return;
         }
-        let category = category_of(path, Path::new(path).is_dir());
-        let Some(nook) = self
-            .layout
-            .nooks
-            .iter()
-            .find(|n| n.kind == NookKind::Group && n.collects == Some(category))
-            .map(|n| n.id.clone())
+        let Some(nook) =
+            nookery_core::rules::nook_for(&self.layout, path, Path::new(path).is_dir())
+                .map(|n| n.id.clone())
         else {
             return;
         };

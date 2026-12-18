@@ -130,6 +130,7 @@ fn a_nooks_page() {
     use nookery_core::model::{Category, IconSize, NookKind, SortOrder};
     let group = NookSummary {
         collects: Some(Category::Documents),
+        sort_rules: Vec::new(),
         icon_size: IconSize::Large,
         sort: SortOrder::Type,
         transparency: 45,

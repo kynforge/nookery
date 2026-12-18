@@ -2048,6 +2048,7 @@ impl App {
             icon_size: Default::default(),
             sort: Default::default(),
             collects: None,
+            sort_rules: Vec::new(),
             look: self.settings.default_look,
             gradient: None,
             transparency: 0,
@@ -2683,6 +2684,18 @@ impl App {
                     c => self.run_nook_command(id, NookCommand::KeepTidy(c)),
                 }
             }
+            NookChange::SortRules(rules) => {
+                let group = self
+                    .engine
+                    .layout()
+                    .find(id)
+                    .is_some_and(|n| n.kind == NookKind::Group);
+                let rules = nookery_core::rules::normalize_rules(rules.iter().map(String::as_str));
+                if !group && !rules.is_empty() {
+                    return Outcome::Refused("a folder view can't keep things tidy".to_owned());
+                }
+                self.set(id, |n| n.sort_rules = rules);
+            }
             NookChange::RolledUp(rolled) => {
                 if self
                     .engine
@@ -2738,6 +2751,7 @@ impl App {
                     },
                     folder: n.folder_path.clone(),
                     collects: n.collects,
+                    sort_rules: n.sort_rules.clone(),
                     rolled_up: n.rolled_up,
                     look: looks.look,
                     colour: looks.colour(),
@@ -2923,6 +2937,7 @@ impl App {
             icon_size: Default::default(),
             sort: SortOrder::Name,
             collects: None,
+            sort_rules: Vec::new(),
             look: self.settings.default_look,
             gradient: None,
             transparency: 0,
@@ -4288,6 +4303,7 @@ mod tests {
                     icon_size: Default::default(),
                     sort: Default::default(),
                     collects: None,
+                    sort_rules: Vec::new(),
                     look: Default::default(),
                     gradient: None,
                     transparency: 0,

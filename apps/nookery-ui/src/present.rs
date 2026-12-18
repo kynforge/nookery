@@ -319,6 +319,8 @@ pub struct NookPage {
     pub sort: usize,
     /// Index into [`collects`].
     pub collects: usize,
+    /// Auto-sort rules as the page shows them ("" for a folder view).
+    pub rules: String,
     pub rolled_up: bool,
     pub delete_title: String,
     pub delete_body: String,
@@ -359,6 +361,11 @@ pub fn nook_page(n: &NookSummary) -> NookPage {
                 .unwrap_or(0)
         } else {
             0
+        },
+        rules: if group {
+            nookery_core::rules::rules_text(&n.sort_rules)
+        } else {
+            String::new()
         },
         rolled_up: n.rolled_up,
         delete_title: nookery_core::words::delete_title(&n.title),
@@ -518,6 +525,7 @@ impl From<&NookPage> for ui::NookDetail {
             sorts: strings(sorts(p.group).into_iter().map(|(_, l)| l)),
             sort: p.sort as i32,
             collects: p.collects as i32,
+            rules: p.rules.as_str().into(),
             rolled_up: p.rolled_up,
             delete_title: p.delete_title.as_str().into(),
             delete_body: p.delete_body.as_str().into(),

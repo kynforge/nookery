@@ -113,6 +113,7 @@ fn summary(kind: NookKind) -> NookSummary {
         items: usize::MAX,
         folder: (kind == NookKind::Folder).then(|| "C:\\Users\\Ünï\\Desktop\\Stuff".into()),
         collects: Some(Category::Pictures),
+        sort_rules: Vec::new(),
         rolled_up: true,
         look: Look::Neon,
         colour: NookColour::Gradient(Gradient::DeepSpace),
