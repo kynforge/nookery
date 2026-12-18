@@ -27,7 +27,7 @@ fn all_looks() -> [Look; 4] {
     Look::ALL
 }
 
-fn all_gradients() -> [Gradient; 5] {
+fn all_gradients() -> [Gradient; 11] {
     Gradient::ALL
 }
 

@@ -148,15 +148,27 @@ pub enum Gradient {
     Ember,
     DeepSpace,
     Matrix,
+    Frostfire,
+    Blaze,
+    Citrus,
+    Twilight,
+    Tide,
+    Graphite,
 }
 
 impl Gradient {
-    pub const ALL: [Gradient; 5] = [
+    pub const ALL: [Gradient; 11] = [
         Gradient::Aurora,
         Gradient::Cyber,
         Gradient::Ember,
         Gradient::DeepSpace,
         Gradient::Matrix,
+        Gradient::Frostfire,
+        Gradient::Blaze,
+        Gradient::Citrus,
+        Gradient::Twilight,
+        Gradient::Tide,
+        Gradient::Graphite,
     ];
 }
 

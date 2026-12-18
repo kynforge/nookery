@@ -562,7 +562,13 @@ mod tests {
                 "Cyber",
                 "Ember",
                 "Deep space",
-                "Matrix"
+                "Matrix",
+                "Frostfire",
+                "Blaze",
+                "Citrus",
+                "Twilight",
+                "Tide",
+                "Graphite"
             ]
         );
         assert_eq!(

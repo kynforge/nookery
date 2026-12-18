@@ -180,7 +180,13 @@ fn a_nooks_page() {
             "Cyber",
             "Ember",
             "Deep space",
-            "Matrix"
+            "Matrix",
+            "Frostfire",
+            "Blaze",
+            "Citrus",
+            "Twilight",
+            "Tide",
+            "Graphite"
         ]
     );
     assert_eq!(present::transparency_words(45), "45% see-through");

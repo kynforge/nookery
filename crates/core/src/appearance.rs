@@ -468,6 +468,18 @@ pub fn gradient_stops(g: Gradient, dark: bool) -> (Argb, Argb) {
         (Gradient::DeepSpace, false) => (0xE0E7FF, 0xE0F2FE),
         (Gradient::Matrix, true) => (0x052E16, 0x042F2E),
         (Gradient::Matrix, false) => (0xDCFCE7, 0xCCFBF1),
+        (Gradient::Frostfire, true) => (0x164E63, 0x7C2D12),
+        (Gradient::Frostfire, false) => (0xCFFAFE, 0xFFEDD5),
+        (Gradient::Blaze, true) => (0x7C2D12, 0x7F1D1D),
+        (Gradient::Blaze, false) => (0xFFF7ED, 0xFED7AA),
+        (Gradient::Citrus, true) => (0x365314, 0x713F12),
+        (Gradient::Citrus, false) => (0xECFCCB, 0xFEF9C3),
+        (Gradient::Twilight, true) => (0x4C1D95, 0x1E3A8A),
+        (Gradient::Twilight, false) => (0xEDE9FE, 0xDBEAFE),
+        (Gradient::Tide, true) => (0x1E3A8A, 0x134E4A),
+        (Gradient::Tide, false) => (0xDBEAFE, 0xCCFBF1),
+        (Gradient::Graphite, true) => (0x27272A, 0x0F172A),
+        (Gradient::Graphite, false) => (0xF4F4F5, 0xE0F2FE),
     };
     (argb(0xFF00_0000 | from), argb(0xFF00_0000 | to))
 }
@@ -480,6 +492,12 @@ pub fn gradient_vivid(g: Gradient) -> (Argb, Argb) {
         Gradient::Ember => (0xF59E0B, 0xF43F5E),
         Gradient::DeepSpace => (0x6366F1, 0x0EA5E9),
         Gradient::Matrix => (0x22C55E, 0x14B8A6),
+        Gradient::Frostfire => (0x22D3EE, 0xF97316),
+        Gradient::Blaze => (0xF97316, 0xDC2626),
+        Gradient::Citrus => (0xA3E635, 0xFACC15),
+        Gradient::Twilight => (0x8B5CF6, 0x3B82F6),
+        Gradient::Tide => (0x3B82F6, 0x2DD4BF),
+        Gradient::Graphite => (0xA1A1AA, 0x38BDF8),
     };
     (argb(0xFF00_0000 | from), argb(0xFF00_0000 | to))
 }
@@ -500,5 +518,11 @@ pub fn gradient_name(g: Gradient) -> &'static str {
         Gradient::Ember => "Ember",
         Gradient::DeepSpace => "Deep space",
         Gradient::Matrix => "Matrix",
+        Gradient::Frostfire => "Frostfire",
+        Gradient::Blaze => "Blaze",
+        Gradient::Citrus => "Citrus",
+        Gradient::Twilight => "Twilight",
+        Gradient::Tide => "Tide",
+        Gradient::Graphite => "Graphite",
     }
 }
