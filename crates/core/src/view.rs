@@ -182,6 +182,18 @@ pub struct Notice {
     pub cancel: Option<usize>,
 }
 
+/// A drag-to-select box. It starts where the press was in the content (so it stays put
+/// when the list scrolls) and ends at the pointer, in the window.
+#[derive(Debug, Clone)]
+struct Marquee {
+    from: (f64, f64),
+    to: Option<(f64, f64)>,
+    /// The selection when the box started.
+    base: Vec<bool>,
+    /// Ctrl was held: touched items toggle instead of joining.
+    toggle: bool,
+}
+
 /// One nook window's state, as both the renderer and the input code see it.
 #[derive(Debug, Clone)]
 pub struct NookView {
@@ -199,6 +211,11 @@ pub struct NookView {
     anchor: Option<usize>,
     /// A press on one of several selected items, which selects it alone on release.
     deferred: Option<usize>,
+    /// The selection a deferred select replaced, with the item it kept: a double-click on
+    /// that item opens all of them, as Explorer does.
+    before_release: Option<(usize, Vec<bool>)>,
+    /// A drag-to-select box from a press on empty space.
+    marquee: Option<Marquee>,
     /// The renderer's measurement of the banner text: (text, width, height).
     banner_measured: Option<(String, f64, f64)>,
     /// Where the pointer was last seen over the window, so hover follows layout changes.
@@ -221,6 +238,8 @@ impl NookView {
             focus: None,
             anchor: None,
             deferred: None,
+            before_release: None,
+            marquee: None,
             banner_measured: None,
             pointer: None,
             notice: None,
@@ -263,6 +282,8 @@ impl NookView {
         self.focus = focus;
         self.anchor = anchor;
         self.deferred = deferred;
+        self.before_release = None;
+        self.marquee = None;
         self.layout_changed();
     }
 
@@ -304,6 +325,7 @@ impl NookView {
         if let Some((x, y)) = self.pointer {
             self.hover = self.item_under(x, y);
         }
+        self.marquee_select();
     }
 
     pub fn metrics(&self) -> ItemMetrics {
@@ -690,13 +712,18 @@ impl NookView {
     /// `SelectionMode="Extended"`: a click selects one, Ctrl toggles, Shift selects from the
     /// anchor. Pressing one of several selected items without a modifier keeps the selection
     /// (so they can be dragged together) and selects it alone on [`release`](Self::release).
-    /// A press on no item leaves the selection alone, as WPF's `ListBox` does.
+    /// A press on no item clears the selection unless Ctrl or Shift is held, as on the
+    /// desktop.
     pub fn click(&mut self, i: Option<usize>, ctrl: bool, shift: bool) {
         self.deferred = None;
+        self.before_release = None;
         if self.notice.is_some() {
             return;
         }
         let Some(i) = i.filter(|&i| i < self.items.len()) else {
+            if !ctrl && !shift {
+                self.selected.iter_mut().for_each(|s| *s = false);
+            }
             return;
         };
         let count = self.selected.iter().filter(|s| **s).count();
@@ -720,7 +747,9 @@ impl NookView {
 
     /// The left button came up: finishes a deferred select.
     pub fn release(&mut self) {
+        self.marquee = None;
         if let Some(i) = self.deferred.take().filter(|&i| i < self.items.len()) {
+            self.before_release = Some((i, self.selected.clone()));
             self.select_only(i);
             self.focus = Some(i);
             self.anchor = Some(i);
@@ -742,14 +771,103 @@ impl NookView {
         }
     }
 
-    /// A double-click on item `i` opens it.
+    /// A double-click on item `i` opens it. If its first click narrowed a selection down to
+    /// it (see [`release`](Self::release)), that selection comes back and all of it opens, as
+    /// a double-click on one of several selected files does in Explorer.
     pub fn double_click(&mut self, i: usize) -> Option<Action> {
         self.deferred = None;
+        let before = self.before_release.take();
         if self.notice.is_some() {
             return None;
         }
         let item = self.items.get(i)?;
+        if let Some((kept, selected)) = before
+            && kept == i
+            && selected.len() == self.items.len()
+            && selected[i]
+        {
+            self.selected = selected;
+            return Some(Action::Open(self.selected_paths()));
+        }
         Some(Action::Open(vec![item.info.path.clone()]))
+    }
+
+    // ---- drag-to-select ------------------------------------------------------------------------
+
+    /// The left button went down on empty space at (`x`, `y`): as on the desktop, the
+    /// selection clears (unless Ctrl or Shift is held) and dragging from here draws a box
+    /// that selects every item it touches. With Ctrl the box toggles items; with Shift it
+    /// adds them. The box shows once [`marquee_to`](Self::marquee_to) moves it.
+    pub fn marquee_start(&mut self, x: f64, y: f64, ctrl: bool, shift: bool) {
+        self.click(None, ctrl, shift);
+        if self.notice.is_some() {
+            return;
+        }
+        self.marquee = Some(Marquee {
+            from: (x, y + self.scroll),
+            to: None,
+            base: self.selected.clone(),
+            toggle: ctrl,
+        });
+    }
+
+    /// The pointer moved to (`x`, `y`) while drawing the box.
+    pub fn marquee_to(&mut self, x: f64, y: f64) {
+        if let Some(m) = &mut self.marquee {
+            m.to = Some((x, y));
+            self.marquee_select();
+        }
+    }
+
+    /// The box, in the window's DIPs, while one shows. It may reach past the viewport; the
+    /// renderer clips it.
+    pub fn marquee_rect(&self) -> Option<Rect> {
+        let m = self.marquee.as_ref()?;
+        let (tx, ty) = m.to?;
+        let (fx, fy) = (m.from.0, m.from.1 - self.scroll);
+        Some(rect(
+            fx.min(tx),
+            fy.min(ty),
+            (tx - fx).abs(),
+            (ty - fy).abs(),
+        ))
+    }
+
+    /// Ends the box (the button came up, or the window lost the mouse), keeping what it
+    /// selected.
+    pub fn marquee_end(&mut self) {
+        self.marquee = None;
+    }
+
+    /// Selects what the box touches, over the selection it started from.
+    fn marquee_select(&mut self) {
+        let Some(r) = self.marquee_rect() else {
+            return;
+        };
+        let Some(m) = &self.marquee else {
+            return;
+        };
+        if m.base.len() != self.items.len() {
+            return;
+        }
+        let (base, toggle) = (m.base.clone(), m.toggle);
+        let mut last = None;
+        for (i, was) in base.into_iter().enumerate() {
+            // Items scrolled out of sight count too: the box reaches them in the list.
+            let touched = r.intersects(&self.item_rect(i));
+            self.selected[i] = if toggle {
+                was != touched
+            } else {
+                was || touched
+            };
+            if touched {
+                last = Some(i);
+            }
+        }
+        if let Some(i) = last {
+            self.focus = Some(i);
+            self.anchor = Some(i);
+        }
     }
 
     // ---- keyboard ------------------------------------------------------------------------------

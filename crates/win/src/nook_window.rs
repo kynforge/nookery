@@ -526,6 +526,7 @@ impl NookWindow {
             pointer_from: (0.0, 0.0),
             pressed: None,
             press_at: None,
+            marquee: false,
             title_press: None,
             drag: None,
             drops: VecDeque::new(),
@@ -1030,8 +1031,11 @@ struct State {
     pointer_from: (f64, f64),
     /// What the left button went down on.
     pressed: Option<Hit>,
-    /// Where (client pixels) it went down on an item, to tell a drag from a click.
+    /// Where (client pixels) it went down on an item or empty space, to tell a drag from a
+    /// click.
     press_at: Option<(i32, i32)>,
+    /// The drag-to-select box shows (the pointer went past the drag distance).
+    marquee: bool,
     /// A press on the title, until its release (a click toggles the roll) or a drag.
     title_press: Option<TitlePress>,
     /// What is being dragged over the nook, from `DragEnter` until it leaves or drops.
@@ -1839,6 +1843,26 @@ impl State {
         Some(Effect::DragOut { paths, image })
     }
 
+    /// The pointer moved with the left button down after a press on empty space: past the
+    /// system's drag distance the drag-to-select box shows and follows it.
+    fn maybe_marquee(&mut self, x: i32, y: i32) {
+        let (Some(Hit::Empty), Some((from_x, from_y))) = (self.pressed, self.press_at) else {
+            return;
+        };
+        if !self.marquee {
+            let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+            if (x - from_x).abs() < cx && (y - from_y).abs() < cy {
+                return;
+            }
+            self.marquee = true;
+            self.finish_editor(true);
+            self.set_tip_target(None);
+        }
+        let (x, y) = self.client_to_dips(x, y);
+        self.view.marquee_to(x, y);
+        self.paint();
+    }
+
     // ---- the pointer ---------------------------------------------------------------------------
 
     fn track(&mut self, nonclient: bool) {
@@ -1956,6 +1980,9 @@ impl State {
                 {
                     return Handled::effect(0, drag);
                 }
+                if wparam & MK_LBUTTON_DOWN != 0 {
+                    self.maybe_marquee(x_of(lparam), y_of(lparam));
+                }
                 let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
                 self.track(false);
                 self.pointer_moved(x, y);
@@ -1995,6 +2022,7 @@ impl State {
                 let (x, y) = self.client_to_dips(x_of(lparam), y_of(lparam));
                 self.press_at = None;
                 let pressed = self.pressed.take();
+                self.marquee = false;
                 unsafe { ReleaseCapture() };
                 self.view.release();
                 self.paint();
@@ -2012,6 +2040,8 @@ impl State {
                 // The press is over without a release here (another window took the mouse).
                 self.press_at = None;
                 self.title_press = None;
+                self.marquee = false;
+                self.view.marquee_end();
                 if self.pressed.take().is_some() {
                     self.view.drag_started();
                 }
@@ -2233,7 +2263,7 @@ impl State {
         self.keyboard = false;
         let hit = self.view.hit(x, y);
         self.pressed = Some(hit);
-        self.press_at = matches!(hit, Hit::Item(_)).then(|| {
+        self.press_at = matches!(hit, Hit::Item(_) | Hit::Empty).then(|| {
             let s = self.s();
             ((x * s).round() as i32, (y * s).round() as i32)
         });
@@ -2255,9 +2285,10 @@ impl State {
                 }
             }
             Hit::Item(i) => self.view.click(Some(i), ctrl, shift),
-            Hit::Empty => self.view.click(None, ctrl, shift),
+            Hit::Empty => self.view.marquee_start(x, y, ctrl, shift),
             _ => {}
         }
+        self.marquee = false;
         self.paint();
         Handled {
             result: Some(0),

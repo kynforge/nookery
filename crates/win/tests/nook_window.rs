@@ -1194,6 +1194,29 @@ fn a_double_click_on_an_item_opens_it_and_enter_opens_the_selection() {
 }
 
 #[test]
+fn dragging_on_empty_space_selects_with_a_box_and_a_click_there_clears() {
+    let f = window_with(2, false, false);
+    let h = START.height * f.scale / f.dpi_scale();
+    let (x, y) = first_item_centre();
+    f.send(WM_LBUTTONDOWN, 0, f.client(200.0, h - 30.0));
+    // Within the drag distance, nothing yet.
+    f.send(WM_MOUSEMOVE, MK_LBUTTON, f.client(199.5, h - 30.0));
+    assert!(f.window.probe().selected.is_empty());
+    f.send(WM_MOUSEMOVE, MK_LBUTTON, f.client(x, y));
+    assert_eq!(f.window.probe().selected, vec![0, 1]);
+    f.send(WM_LBUTTONUP, 0, f.client(x, y));
+    assert_eq!(f.window.probe().selected, vec![0, 1]);
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    // Enter opens both, as a double-click on one of them would.
+    f.send(WM_KEYDOWN, 0x0D, 0);
+    assert_eq!(f.calls(), vec![Call::Open(vec![path(0), path(1)])]);
+    // A plain click on empty space clears.
+    f.send(WM_LBUTTONDOWN, 0, f.client(200.0, h - 30.0));
+    f.send(WM_LBUTTONUP, 0, f.client(200.0, h - 30.0));
+    assert!(f.window.probe().selected.is_empty());
+}
+
+#[test]
 fn a_right_click_on_the_title_or_empty_space_opens_the_nook_menu() {
     let f = window_with(2, false, false);
     let h = START.height * f.scale / f.dpi_scale();

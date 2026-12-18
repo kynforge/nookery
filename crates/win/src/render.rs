@@ -89,6 +89,8 @@ const FOLDER_GLYPH_SIZE: f32 = 13.0;
 const FOLDER_GLYPH_OPACITY: f32 = 0.75;
 const CHEVRON_SIZE: f32 = 10.0;
 const EMPTY_OPACITY: f32 = 0.6;
+/// How strongly the drag-to-select box is washed with the accent.
+const MARQUEE_FILL_OPACITY: f32 = 0.25;
 /// A text halo (`NookStyle::text_halo`): the text drawn first in the halo's colour, a DIP
 /// each way, each copy at this opacity, so the copies build a soft rim where they overlap.
 /// Four extra text draws, no blur effect (the software target has none worth its cost).
@@ -579,6 +581,15 @@ impl Renderer {
                 t.PushAxisAlignedClip(&viewport, D2D1_ANTIALIAS_MODE_ALIASED);
                 // An error doesn't leave early: the clips are popped and the frame ended first.
                 failed = self.draw_items(s, p, style, view, icons, icon_source);
+                // The drag-to-select box: the accent, washed inside and solid at the edge.
+                if let Some(m) = view.marquee_rect() {
+                    let accent = tints::accent(view.dark());
+                    let r = d2d(m);
+                    t.FillRectangle(&r, &p.solid(accent, MARQUEE_FILL_OPACITY));
+                    if r.right - r.left > 1.0 && r.bottom - r.top > 1.0 {
+                        t.DrawRectangle(&inset(r, 0.5), &p.solid(accent, 1.0), 1.0, None);
+                    }
+                }
                 t.PopAxisAlignedClip();
             }
             if let Some(text) = view.empty_text()
