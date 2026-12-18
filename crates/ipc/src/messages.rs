@@ -114,9 +114,32 @@ pub enum WindowRequest {
     },
     Welcome,
     Tidy,
+    /// "Find in nooks" (the hotkey), with every nook's items at the time.
+    Find {
+        items: Vec<FindItem>,
+    },
     /// A window this build doesn't know: nothing opens.
     #[serde(other)]
     Unknown,
+}
+
+/// One item "Find in nooks" can find: its name as the nook shows it, and the nook's title.
+/// The main process keeps the paths; [`Command::OpenFound`] names an item by its place in
+/// the list.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct FindItem {
+    pub name: String,
+    pub nook: String,
+}
+
+impl fmt::Debug for FindItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FindItem")
+            .field("name", &Redacted(&self.name))
+            .field("nook", &Redacted(&self.nook))
+            .finish()
+    }
 }
 
 /// What a person can ask the app for.
@@ -182,6 +205,10 @@ pub enum Command {
     /// "Restart now" (About) or "Restart to update" (the tray): the waiting update is installed
     /// and Nookery starts again. Waits through drags, menus, notices and the folder picker.
     RestartToUpdate,
+    /// Opens the item at `index` in the list the last "Find in nooks" was sent.
+    OpenFound {
+        index: u32,
+    },
     /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Refused.
     BringNooksOver,
     /// Not offered: 0.1.4's layout isn't imported (decided 2026-12-11). Refused.
@@ -216,6 +243,7 @@ impl Command {
             Command::SetStartWithWindows(_) => "SetStartWithWindows",
             Command::CheckForUpdatesNow => "CheckForUpdatesNow",
             Command::RestartToUpdate => "RestartToUpdate",
+            Command::OpenFound { .. } => "OpenFound",
             Command::BringNooksOver => "BringNooksOver",
             Command::ShowLeftovers => "ShowLeftovers",
             Command::Unknown => "Unknown",

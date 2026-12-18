@@ -1,0 +1,135 @@
+// "Find in nooks": Nookery's hotkey (Ctrl+Alt+F) opens it. Typing narrows every nook's items
+// to those whose names hold the text; Enter (or a click) opens the one picked, and the window
+// closes. Up and Down move the pick, Esc closes. windows.rs does the matching (present.rs).
+
+import { Palette, LineEdit } from "std-widgets.slint";
+import { NookeryWindow, SecondaryText, CaptionText } from "theme.slint";
+
+// An item found: its name, the nook it's in, and its place in the list the main process sent.
+export struct FoundRow {
+    name: string,
+    nook: string,
+    index: int,
+}
+
+export global FindModel {
+    in property <[FoundRow]> rows;
+    // What shows with no rows: "No item's name holds that", or the hint before typing.
+    in property <string> empty-text;
+    // The row Enter opens.
+    in-out property <int> current: 0;
+    callback search(string);
+    // Opens the item at `index` (a FoundRow's index), then the window closes.
+    callback open(int);
+    callback close();
+}
+
+component FoundItem inherits Rectangle {
+    in property <FoundRow> entry;
+    in property <bool> current;
+    callback clicked();
+    height: 40px;
+    border-radius: 6px;
+    background: root.current ? Palette.selection-background : touch.has-hover ? Palette.alternate-background : transparent;
+    accessible-role: list-item;
+    accessible-label: root.entry.name + ", in " + root.entry.nook;
+    accessible-item-selected: root.current;
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 12px;
+        Text {
+            text: root.entry.name;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            color: root.current ? Palette.selection-foreground : Palette.foreground;
+            accessible-role: none;
+        }
+        Text {
+            text: root.entry.nook;
+            vertical-alignment: center;
+            overflow: elide;
+            max-width: 160px;
+            font-size: 12px;
+            color: root.current ? Palette.selection-foreground : Palette.foreground;
+            opacity: 0.7;
+            accessible-role: none;
+        }
+    }
+}
+
+export component FindWindow inherits NookeryWindow {
+    window-title: "Find in nooks";
+    natural-width: 480px;
+    natural-height: 420px;
+    forward-focus: query;
+    // Each opening starts empty, with the keys in the search box.
+    public function focus-content() {
+        query.text = "";
+        FindModel.current = 0;
+        FindModel.search("");
+        query.focus();
+    }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        query := LineEdit {
+            accessible-label: "Find in nooks";
+            placeholder-text: "Type a name to find it in your nooks";
+            font-size: 16px;
+            edited(text) => {
+                FindModel.current = 0;
+                FindModel.search(text);
+            }
+            accepted => {
+                if FindModel.rows.length > 0 {
+                    FindModel.open(FindModel.rows[FindModel.current].index);
+                }
+            }
+            key-pressed(event) => {
+                if event.text == Key.DownArrow {
+                    FindModel.current = Math.min(FindModel.current + 1, FindModel.rows.length - 1);
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    FindModel.current = Math.max(FindModel.current - 1, 0);
+                    return accept;
+                }
+                if event.text == Key.Escape {
+                    FindModel.close();
+                    return accept;
+                }
+                reject
+            }
+        }
+        if FindModel.rows.length == 0: SecondaryText {
+            text: FindModel.empty-text;
+            vertical-stretch: 1;
+            vertical-alignment: top;
+        }
+        if FindModel.rows.length > 0: Flickable {
+            vertical-stretch: 1;
+            content-y: Math.min(0px, Math.max(self.height - self.content-height, -FindModel.current * 42px + self.height / 2 - 20px));
+            VerticalLayout {
+                alignment: start;
+                spacing: 2px;
+                for row[i] in FindModel.rows: FoundItem {
+                    entry: row;
+                    current: i == FindModel.current;
+                    clicked => {
+                        FindModel.open(row.index);
+                    }
+                }
+            }
+        }
+        CaptionText {
+            text: "Enter opens it · Up and Down pick · Esc closes";
+        }
+    }
+}

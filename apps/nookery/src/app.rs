@@ -100,7 +100,7 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EndMenu, GetCursorPos, GetWindowRect,
     IsWindowVisible, KillTimer, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetTimer, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    RegisterClassExW, SetTimer, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
     WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
@@ -169,6 +169,9 @@ const TEST_MENU_CLOSE_TIMER: usize = 5;
 /// builds one status. Runs only while a change waits to be told.
 const STATUS_TIMER: usize = 7;
 const STATUS_MS: u32 = 50;
+/// The "Find in nooks" hotkey's id, and its keys: Ctrl+Alt+F.
+const FIND_HOTKEY: i32 = 1;
+
 /// Quick-hide fades the nooks out and in: one opacity step this often.
 const FADE_TIMER: usize = 10;
 const FADE_MS: u32 = 15;
@@ -378,6 +381,8 @@ struct Inbox {
     ui: Cell<bool>,
     /// A left-click on the tray icon: Settings.
     tray_click: Cell<bool>,
+    /// The "Find in nooks" hotkey was pressed.
+    find: Cell<bool>,
     /// The update fetch process answered.
     updates: Cell<bool>,
     /// The tray's notification was clicked.
@@ -746,6 +751,8 @@ pub struct App {
     hidden: bool,
     /// Quick-hide's fade: every nook's opacity while it runs.
     fade: Option<u8>,
+    /// The paths the last "Find in nooks" listed, in its order.
+    found: Vec<String>,
     /// Put every window where the layout says on the next sync (monitors changed).
     force_place: bool,
     /// The housekeeping timer runs.
@@ -965,6 +972,7 @@ impl App {
                 hide_extensions: read_hide_extensions(),
                 hidden: false,
                 fade: None,
+                found: Vec::new(),
                 force_place: false,
                 ticking: false,
                 before_tidy: None,
@@ -1005,6 +1013,7 @@ impl App {
         self.save_now();
         self.sync_windows();
         self.apply_quick_hide();
+        self.register_find_hotkey();
         self.repair_start_with_windows();
         self.turn_on_start_with_windows_once();
         self.start_updates(update_failed);
@@ -1445,6 +1454,9 @@ impl App {
         }
         if inbox(|i| &i.tray_click) {
             self.run_tray_command(TrayCommand::Settings);
+        }
+        if inbox(|i| &i.find) {
+            self.open_find();
         }
         if self.signals.show.swap(false, Ordering::SeqCst) {
             // Started again while running (`OnOpenedAgain`): bring the nooks back if they're
@@ -2150,6 +2162,49 @@ impl App {
         }
     }
 
+    /// Ctrl+Alt+F opens "Find in nooks". Another app may hold those keys already: then it's
+    /// logged, and the hotkey isn't there.
+    fn register_find_hotkey(&self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey,
+        };
+        let ok = unsafe {
+            RegisterHotKey(
+                self.hwnd,
+                FIND_HOTKEY,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(b'F'),
+            )
+        };
+        if ok == 0 {
+            log::report(
+                "Couldn't register the Find hotkey (Ctrl+Alt+F); another app may use it.",
+                Some(unsafe { windows_sys::Win32::Foundation::GetLastError() }),
+            );
+        }
+    }
+
+    /// "Find in nooks": every nook's items, in layout order as each nook shows them, go to the
+    /// UI process's Find window. Their paths stay here for [`Command::OpenFound`].
+    fn open_find(&mut self) {
+        let mut paths = Vec::new();
+        let mut items = Vec::new();
+        for nook in &self.engine.layout().nooks {
+            let Some(shown) = self.windows.get(&nook.id) else {
+                continue;
+            };
+            for item in &shown.items {
+                paths.push(item.info.path.clone());
+                items.push(nookery_ipc::FindItem {
+                    name: item.info.name.clone(),
+                    nook: nook.title.clone(),
+                });
+            }
+        }
+        self.found = paths;
+        self.open_window(WindowRequest::Find { items });
+    }
+
     /// The monitors changed: the nooks go where they were the last time the monitors were
     /// like this (a setup seen before), and where they were on the old setup is remembered.
     fn displays_changed(&mut self) {
@@ -2601,6 +2656,17 @@ impl App {
             Command::NewNook => {
                 self.create_nook();
                 Outcome::Done
+            }
+            Command::OpenFound { index } => {
+                let Some(path) = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| self.found.get(i))
+                    .cloned()
+                else {
+                    return refused("there's no such item");
+                };
+                self.open_paths(&[path]);
+                Outcome::Started
             }
             Command::NewFolderView => {
                 let ticket = self.shell.pick_folder("Choose a folder to show in a nook");
@@ -3645,6 +3711,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 pump(hwnd);
             }
         }
+        WM_HOTKEY if wparam == FIND_HOTKEY as WPARAM => {
+            flag(|i| &i.find);
+            pump(hwnd);
+        }
         WM_DISPLAYCHANGE => {
             flag(|i| &i.displays);
             pump(hwnd);
@@ -4198,6 +4268,10 @@ fn couldnt_open(window: &WindowRequest) -> (&'static str, &'static str) {
         WindowRequest::Tidy => (
             "Nookery couldn't open Tidy my desktop",
             "Choose Tidy my desktop… from the tray icon to try again.",
+        ),
+        WindowRequest::Find { .. } => (
+            "Nookery couldn't open Find in nooks",
+            "Press Ctrl+Alt+F to try again.",
         ),
         _ => (
             "Nookery couldn't open its settings",

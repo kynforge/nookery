@@ -502,3 +502,25 @@ fn local_time_reads_this_pcs_clock() {
     assert!((mins(local) - mins(utc)).abs() <= 14 * 60);
     assert!(present::now() > NOW - 400 * 86_400);
 }
+
+#[test]
+fn find_lists_names_starting_with_the_text_first_then_holding_it_then_by_nook() {
+    let item = |name: &str, nook: &str| nookery_ipc::FindItem {
+        name: name.into(),
+        nook: nook.into(),
+    };
+    let items = [
+        item("My report.docx", "Work"),
+        item("Report card.pdf", "School"),
+        item("photo.png", "Reports"),
+        item("song.mp3", "Music"),
+    ];
+    assert_eq!(present::find(&items, "REPORT"), [1, 0, 2]);
+    assert_eq!(present::find(&items, "  "), [0, 1, 2, 3]);
+    assert!(present::find(&items, "zzz").is_empty());
+    assert_eq!(
+        present::find_empty_text(4, "zzz"),
+        "No item in your nooks has that in its name."
+    );
+    assert_eq!(present::find_empty_text(0, ""), "Your nooks are empty.");
+}

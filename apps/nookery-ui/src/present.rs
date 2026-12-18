@@ -302,6 +302,44 @@ pub fn collects() -> Vec<(Option<Category>, String)> {
         .collect()
 }
 
+/// "Find in nooks": the places in `items` whose names hold `query` (ignoring case), names
+/// that start with it first, then those whose nook's title holds it; each group in the
+/// order sent. An empty query gives them all. At most [`FIND_MAX`].
+pub fn find(items: &[nookery_ipc::FindItem], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    let mut starts = Vec::new();
+    let mut holds = Vec::new();
+    let mut in_nook = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let name = item.name.to_lowercase();
+        if name.starts_with(&q) {
+            starts.push(i);
+        } else if name.contains(&q) {
+            holds.push(i);
+        } else if item.nook.to_lowercase().contains(&q) {
+            in_nook.push(i);
+        }
+    }
+    starts.extend(holds);
+    starts.extend(in_nook);
+    starts.truncate(FIND_MAX);
+    starts
+}
+
+/// The most items "Find in nooks" lists.
+pub const FIND_MAX: usize = 200;
+
+/// What "Find in nooks" says when nothing is listed.
+pub fn find_empty_text(items: usize, query: &str) -> String {
+    if items == 0 {
+        "Your nooks are empty.".to_owned()
+    } else if query.trim().is_empty() {
+        String::new()
+    } else {
+        "No item in your nooks has that in its name.".to_owned()
+    }
+}
+
 /// What a nook's page shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NookPage {

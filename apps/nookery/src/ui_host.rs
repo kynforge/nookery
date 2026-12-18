@@ -339,6 +339,10 @@ impl UiHost {
                 args.push("tidy");
                 None
             }
+            WindowRequest::Find { .. } => {
+                args.push("find");
+                None
+            }
             WindowRequest::Unknown => return Ok(()),
         };
         if let Some(id) = nook {

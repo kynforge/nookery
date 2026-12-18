@@ -577,7 +577,8 @@ fn kinds_name_the_message_and_nothing_else() {
 #[test]
 fn tidy_echoes_the_plans_id_and_a_bare_tidy_is_refused() {
     const { assert!(PROTOCOL >= 2, "Tidy changed shape in protocol 2") };
-    assert_eq!(PROTOCOL, 3, "updates came in protocol 3");
+    assert!(PROTOCOL >= 3, "updates came in protocol 3");
+    assert_eq!(PROTOCOL, 4, "auto-sort rules and Find came in protocol 4");
     let json = serde_json::to_value(Command::Tidy { plan: 42 }).unwrap();
     assert_eq!(json, serde_json::json!({"Tidy": {"Plan": 42}}));
     let back: Command = serde_json::from_value(json).unwrap();
