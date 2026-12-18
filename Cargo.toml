@@ -13,7 +13,7 @@ exclude = ["spike"]
 
 [workspace.package]
 # One version for the whole workspace: semantic, with `-rc.N` for release candidates.
-version = "1.0.0"
+version = "1.1.0-rc.1"
 edition = "2024"
 license = "MIT"
 
