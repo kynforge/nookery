@@ -973,8 +973,15 @@ impl Windows {
     }
 
     /// The items "Find in nooks" searches, from the main process's request to open it.
+    /// An open Find window (opened from the command line, before the items came) starts
+    /// again with them.
     pub fn set_found(&self, items: Vec<FindItem>) {
         *self.found.borrow_mut() = items;
+        if self.is_open(Kind::Find)
+            && let Some(Slot::Find(w)) = &self.slots.borrow()[Kind::Find.index()]
+        {
+            w.invoke_focus_content();
+        }
     }
 
     fn setup_find(&self, m: &FindModel<'_>) {
