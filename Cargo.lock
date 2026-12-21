@@ -2573,7 +2573,7 @@ dependencies = [
 
 [[package]]
 name = "nookery"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "embed-resource",
  "nookery-core",
@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "nookery-core"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "indexmap",
  "serde",
@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "nookery-icons"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "log",
  "resvg",
@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "nookery-ipc"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "nookery-core",
  "serde",
@@ -2615,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "nookery-notices"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -2623,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "nookery-ui"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "embed-resource",
  "gif",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "nookery-win"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "nookery-core",
  "serde",
