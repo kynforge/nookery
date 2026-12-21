@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::iter;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use windows::Win32::Foundation::{HWND as WinHwnd, LPARAM as WinLparam, POINT as WinPoint};
 use windows::Win32::Foundation::{LRESULT as WinLresult, WPARAM as WinWparam};
 use windows::Win32::System::Com::{
@@ -37,11 +37,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    EnumWindows, GetWindowThreadProcessId, InsertMenuW, IsWindowVisible, MF_BYPOSITION,
+    EndMenu, EnumWindows, GetWindowThreadProcessId, InsertMenuW, IsWindowVisible, MF_BYPOSITION,
     MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, SW_SHOWNORMAL, SetForegroundWindow,
     SetMenuDefaultItem, TPM_NOANIMATION, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_DRAWITEM, WM_ENDSESSION, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 /// Explorer's commands get ids from here up; Nookery's own lines are below.
@@ -87,8 +87,18 @@ thread_local! {
 
 const OWNER_CLASS: &str = "NookeryShellHostOwner";
 
-/// This thread's hidden owner window (`WS_POPUP`, `WS_EX_TOOLWINDOW`, never shown), made at
-/// first use. Explorer's menus, dialogs and Properties sheets are owned by it.
+/// Set when Windows ends the session, or closes the app to update or restart it (Restart
+/// Manager's `WM_ENDSESSION`): the helper stops serving and exits, whatever it has open.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether Windows has asked the helper to end (see [`ENDING`]).
+pub(super) fn ending() -> bool {
+    ENDING.load(Ordering::SeqCst)
+}
+
+/// This thread's hidden owner window (`WS_POPUP`, `WS_EX_TOOLWINDOW`, never shown), made when
+/// the helper starts. Explorer's menus, dialogs and Properties sheets are owned by it, and it
+/// answers Windows' request to end (`WM_ENDSESSION`).
 pub(super) fn owner() -> HWND {
     let existing = OWNER.with(Cell::get);
     if !existing.is_null() {
@@ -132,6 +142,14 @@ unsafe extern "system" fn owner_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Windows is signing out, or closing the app for an update or a restart, and waits for the
+    // process to go: the helper's loop sees the flag and returns. A menu open now ends first.
+    if msg == WM_ENDSESSION && wparam != 0 {
+        ENDING.store(true, Ordering::SeqCst);
+        // SAFETY: ends this thread's menu, if one is open.
+        unsafe { EndMenu() };
+        return 0;
+    }
     #[cfg(feature = "measure")]
     if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER
         && wparam == crate::measure::MENU_CLOSE_TIMER
@@ -257,9 +275,12 @@ pub(super) fn process_ref() -> Option<windows::core::IUnknown> {
 }
 
 /// Whether the helper should stay past its idle time or its input's end: a top-level window
-/// of its own is visible, or a shell add-on holds the process reference.
+/// of its own is visible, or a shell add-on holds the process reference. Never once Windows
+/// has asked it to end.
 pub(super) fn should_stay() -> bool {
-    PROCESS_REFS.load(Ordering::SeqCst) > OWN_REFS.load(Ordering::SeqCst) || has_visible_window()
+    !ending()
+        && (PROCESS_REFS.load(Ordering::SeqCst) > OWN_REFS.load(Ordering::SeqCst)
+            || has_visible_window())
 }
 
 // ---- Explorer's menu -----------------------------------------------------------------------

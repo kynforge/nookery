@@ -91,6 +91,9 @@ pub fn host_main(args: &[String]) -> i32 {
     #[cfg(feature = "measure")]
     crate::measure::stamp("helper started");
     let _ole = Ole::init();
+    // Made now, not at the first menu, so a sign-out or an update's close (which asks each
+    // top-level window) always finds the window that ends the helper.
+    menu::owner();
     // Dropped before OLE is.
     let _process_ref = menu::process_ref();
     let Some((input, output)) = private_pipes() else {
@@ -156,7 +159,8 @@ fn private_pipes() -> Option<(File, File)> {
 /// with none arriving; either way, only once no top-level window of this process is visible
 /// (a Properties sheet, say) and no shell add-on holds the process. A frame that can't be
 /// read ends it with the error, after the same wait; a reply that can't be written ends it
-/// with the error at once.
+/// with the error at once. When Windows asks the helper to end (`WM_ENDSESSION`), it returns
+/// at once, without answering what is still waiting.
 ///
 /// `input` is read on a thread of its own, so the wait for requests can time out and pump
 /// this thread's messages (the shell's objects live in this thread's apartment). After an idle
@@ -187,6 +191,9 @@ pub fn serve(
     let mut output = BufWriter::new(output);
     let mut deadline = Instant::now() + idle;
     loop {
+        if menu::ending() {
+            return Ok(());
+        }
         match requests.try_recv() {
             Ok(Ok(Some(request))) => {
                 let reply = answer(request);
@@ -513,11 +520,11 @@ impl Event {
     }
 
     /// Waits for the event until `deadline`, pumping this thread's messages meanwhile.
-    /// Whether the event was set.
+    /// Whether the event was set. Gives up early once Windows has asked the helper to end.
     fn wait_pumping(&self, deadline: Instant) -> bool {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if left.is_zero() || menu::ending() {
                 return false;
             }
             let ms = u32::try_from(left.as_millis().max(1)).unwrap_or(u32::MAX - 1);

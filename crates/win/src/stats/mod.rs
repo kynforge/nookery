@@ -33,8 +33,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MF_STRING, MSG, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_NCHITTEST, WM_NCRBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_EXITSIZEMOVE, WM_NCHITTEST, WM_NCRBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
@@ -486,6 +486,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0
             }
             WM_CLOSE => {
+                PostQuitMessage(0);
+                0
+            }
+            // Windows is signing out, or closing the app for an update or a restart, and waits
+            // for the process to go. Its file keeps it on, so it comes back with Nookery.
+            WM_ENDSESSION if wp != 0 => {
                 PostQuitMessage(0);
                 0
             }

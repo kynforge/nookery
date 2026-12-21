@@ -632,6 +632,61 @@ mod switches {
         );
     }
 
+    /// The top-level window of class `class` that belongs to process `pid`.
+    fn window_of(pid: u32, class: &str) -> Option<windows_sys::Win32::Foundation::HWND> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GetWindowThreadProcessId,
+        };
+        let class: Vec<u16> = class.encode_utf16().chain([0]).collect();
+        let mut after = std::ptr::null_mut();
+        loop {
+            let hwnd = unsafe {
+                FindWindowExW(
+                    std::ptr::null_mut(),
+                    after,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                )
+            };
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut owner = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+            if owner == pid {
+                return Some(hwnd);
+            }
+            after = hwnd;
+        }
+    }
+
+    #[test]
+    fn a_helper_with_a_window_open_goes_when_windows_closes_the_app() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+        };
+        /// `ENDSESSION_CLOSEAPP`: Restart Manager closing the app, for an update or a restart.
+        const CLOSE_APP: isize = 1;
+        let (host, woken, _) = shell_host();
+        let ticket = host.test_window(60_000);
+        assert_eq!(
+            shell_replies(&host, &woken, 1),
+            [(ticket, Reply::TestWindow)]
+        );
+        let pid = host.shell_helper_pid().unwrap();
+
+        // As Windows does to each of the app's top-level windows: asks, then tells.
+        let owner = window_of(pid, "NookeryShellHostOwner").expect("the helper's owner window");
+        unsafe {
+            assert_eq!(SendMessageW(owner, WM_QUERYENDSESSION, 0, CLOSE_APP), 1);
+            SendMessageW(owner, WM_ENDSESSION, 1, CLOSE_APP);
+        }
+        assert!(
+            exits_within(pid, Duration::from_secs(5)),
+            "it goes, though its own window still shows"
+        );
+    }
+
     // ---- file operations and the folder picker ------------------------------------------------
     //
     // Sandbox files only, in temporary folders. `NOOKERY_TEST_NO_UI` keeps Explorer's progress,
